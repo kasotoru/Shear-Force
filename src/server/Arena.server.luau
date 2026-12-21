@@ -51,7 +51,9 @@ if existing then
 	existing:Destroy()
 end
 
-local arena = Instance.new("Folder")
+-- The prototype has no Roblox Character to provide a streaming focus.
+local arena = Instance.new("Model")
+arena.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
 arena.Name = ARENA_NAME
 
 for _, entry in Tuning.Arena.Boxes do

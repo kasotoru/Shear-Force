@@ -30,6 +30,11 @@ pcall(function()
 	RunService:UnbindFromRenderStep(RENDER_STEP_NAME)
 end)
 
+-- Wait until the persistent arena arrives before moving over its local collision layout.
+local arena = workspace:WaitForChild("ShearForceArena")
+arena:WaitForChild("Floor")
+arena:WaitForChild("Crate")
+
 local world = World.fromLayout(Tuning.Arena.Boxes)
 local controller = Controller.new(world, Tuning.Arena.SpawnPosition, Tuning.Arena.SpawnFacing)
 local fixed = FixedStep.new()

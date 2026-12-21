@@ -91,7 +91,7 @@ Tuning.Balance = {
 	UprightDecay = 2.0, -- 1/s lean decay while upright with good support
 	StumbleThreshold = 0.35, -- lean that starts a stumble
 	StumbleExit = 0.15, -- lean below which a stumble ends upright
-	FallThreshold = 1.0, -- lean that tips the robot over
+	FallThreshold = 1.3, -- lean that tips the robot over
 	-- Inverted-pendulum tipping: a leaning body falls faster the further it leans (1/s growth while stumbling).
 	TipGrowth = 1.2,
 	StumbleGripFactor = 0.5, -- grip available while stumbling
@@ -105,14 +105,14 @@ Tuning.Balance = {
 	-- (down to StrainCatchLoss of their reach at the limit), and once strain reaches StrainLimit the next
 	-- stumble cannot be held: the robot tips over. This is what stops a run of stumbles going on forever.
 	StrainPerLean = 1.0,
-	StrainLimit = 1.5,
+	StrainLimit = 1.95,
 	StrainRecovery = 0.35, -- strain per second shed while upright
 	StrainCatchLoss = 0.4,
 	-- A catch step aims at where the body is falling to: lean * (RecoveryReach / FallThreshold) studs ahead.
 	-- Lean at FallThreshold therefore needs the full RecoveryReach; more than that is out of leg reach, so the
 	-- robot tips over by itself. There is no fixed number of catch steps and no rule about player input.
 	RecoveryReach = 2.6,
-	UnsupportedLeanRate = 3.0, -- lean per second while no planted foot is within reach
+	UnsupportedLeanRate = 3.9, -- scaled with FallThreshold so running off an edge falls as quickly as before -- lean per second while no planted foot is within reach
 	-- Trips: a swing foot that hits a face below the top of an obstacle.
 	TripMinSpeed = 11, -- below this a caught foot is a scuff
 	TripLeanBase = 0.35,

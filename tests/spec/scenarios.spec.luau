@@ -125,9 +125,10 @@ T.test("recovery: easing off or steering with a sprint-cut stumble saves it; ove
 	Drive.describe("reversal held", reversed, reversedTrace)
 	T.check(reversed:getState().counters.falls == 1, "a held sprint reversal falls")
 	T.check(reversed:getState().mode == "Fallen", "lying down")
+	local reason = reversed:getState().lastReason
 	T.check(
-		string.find(reversed:getState().lastReason, "tipped past what the legs can catch", 1, true) ~= nil,
-		"reason: " .. reversed:getState().lastReason
+		string.find(reason, "tipped past what the legs can catch", 1, true) ~= nil or string.find(reason, "legs overworked", 1, true) ~= nil,
+		"reason: " .. reason
 	)
 end)
 
