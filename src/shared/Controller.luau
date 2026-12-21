@@ -83,6 +83,7 @@ export type State = {
 	demandReason: string,
 	stumbleTime: number,
 	catchSteps: number,
+	strain: number, -- leg strain from catching falls; 0 fresh, Balance.StrainLimit overworked
 	nextPlant: Vector3?, -- intended next contact for the debug display
 	fall: FallState?,
 	getUp: GetUpState?,
@@ -144,6 +145,7 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		demandReason = "",
 		stumbleTime = 0,
 		catchSteps = 0,
+		strain = 0,
 		nextPlant = nil,
 		fall = nil,
 		getUp = nil,
@@ -472,12 +474,15 @@ local function handleSwingEvent(self: Controller, event: Footing.SwingEvent)
 		-- A foot that lands under the fall removes that much of it: the share of the needed distance it covered.
 		local needed = state.lean.Magnitude * leanToDistance()
 		local covered = (event.position - state.position):Dot(state.lean.Unit)
-		local share = math.clamp(covered / needed, 0, 1)
+		-- Strained legs push less: the same footfall removes less of the fall.
+		local fitness = 1 - Balance.StrainCatchLoss * math.clamp(state.strain / Balance.StrainLimit, 0, 1)
+		local share = math.clamp(covered / needed, 0, 1) * fitness
 		local magnitude = state.lean.Magnitude * (1 - share)
+		state.strain += (state.lean.Magnitude - magnitude) * Balance.StrainPerLean
 		state.lean = if magnitude > 1e-6 then state.lean.Unit * magnitude else ZERO
 		state.catchSteps += 1
 		state.counters.catches += 1
-		pushEvent(state, "catch", string.format("covered %.0f%%, lean now %.2f", share * 100, magnitude))
+		pushEvent(state, "catch", string.format("covered %.0f%%, lean now %.2f, strain %.2f", share * 100, magnitude, state.strain))
 	end
 end
 
@@ -581,6 +586,9 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 
 	-- Mode transitions.
 	local leanMagnitude = state.lean.Magnitude
+	if state.mode == "Upright" and leanMagnitude < Balance.StumbleThreshold then
+		state.strain = math.max(0, state.strain - Balance.StrainRecovery * dt)
+	end
 	if state.mode == "Upright" then
 		if leanMagnitude >= Balance.FallThreshold then
 			enterFall(self, state.demandReason ~= "" and state.demandReason or "lean beyond recovery")
@@ -598,6 +606,8 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 		end
 		if state.lean.Magnitude >= Balance.FallThreshold then
 			enterFall(self, "tipped past what the legs can catch (" .. state.lastReason .. ")")
+		elseif state.strain >= Balance.StrainLimit then
+			enterFall(self, "legs overworked: too many catches in a row (" .. state.lastReason .. ")")
 		elseif state.lean.Magnitude < Balance.StumbleExit and not inFlight then
 			state.mode = "Upright"
 			pushEvent(state, "recovered", string.format("after %.2fs", state.stumbleTime))

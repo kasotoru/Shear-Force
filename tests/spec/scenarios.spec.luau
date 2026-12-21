@@ -107,14 +107,15 @@ T.test("recovery: easing off or steering with a sprint-cut stumble saves it; ove
 	end)
 	T.check(steered:getState().counters.stumbles >= 1 and steered:getState().counters.falls == 0, "steering with the fall saves it")
 
-	-- Holding the cut keeps tipping the robot: it never settles, though the legs usually keep catching it.
+	-- Holding the cut keeps tipping the robot: the legs catch it a few times, then run out.
 	local held = Drive.new(LANE)
-	local heldTrace = Drive.run(held, 3.5, FPS, function(t)
+	local heldTrace = Drive.run(held, 4, FPS, function(t)
 		return if t < 1.5 then F else R, true
 	end)
 	Drive.describe("cut held", held, heldTrace)
-	T.check(held:getState().counters.stumbles >= 3, "overcommitting keeps stumbling: " .. held:getState().counters.stumbles)
-	T.check(heldTrace.maxLean > 0.7, "lean builds close to the limit")
+	T.check(held:getState().counters.stumbles >= 2, "overcommitting keeps stumbling: " .. held:getState().counters.stumbles)
+	T.check(held:getState().counters.falls == 1, "and then tips over")
+	T.check(string.find(held:getState().lastReason, "legs overworked", 1, true) ~= nil, "reason: " .. held:getState().lastReason)
 
 	-- A held reversal asks for more than the legs can catch: it tips over by itself.
 	local reversed = Drive.new(LANE)
@@ -417,4 +418,43 @@ T.test("frame-rate parity: the same inputs give the same events at 30, 60 and 14
 		local tolerance = Tuning.Movement.SprintSpeed / 30
 		T.check((o.pos - first.pos).Magnitude < tolerance, string.format("final positions agree within %.2f at %d", tolerance, o.fps))
 	end
+end)
+
+T.test("stumbling cannot go on forever: sustained sprint turning always ends in a fall", function()
+	for _, rate in { 1, 2 } do
+		local c = Drive.new(Vector3.new(0, 0, 38))
+		local trace = Drive.run(c, 12, FPS, function(t)
+			local a = t * rate
+			return Vector3.new(math.cos(a), 0, math.sin(a)), true
+		end)
+		Drive.describe("sprint circle " .. rate .. " rad/s", c, trace)
+		T.check(c:getState().counters.falls >= 1, "fell at " .. rate .. " rad/s")
+		T.check((trace.firstFallAt :: number) < 6, "within a few seconds: " .. tostring(trace.firstFallAt))
+	end
+end)
+
+T.test("leg strain recovers while steady, so separate stumbles are each survivable", function()
+	local c = Drive.new(LANE)
+	-- Run, cut once, ease off, stand a while; repeat, alternating direction to stay in the open.
+	Drive.run(c, 24, FPS, function(t)
+		local cycle = t % 6
+		local round = math.floor(t / 6)
+		local run = if round % 2 == 0 then F else B
+		local cut = if round % 2 == 0 then R else Drive.LEFT
+		if cycle < 1.5 then
+			return run, true
+		end
+		if cycle < 1.9 then
+			return cut, true
+		end
+		return N, false
+	end)
+	local s = c:getState()
+	T.check(s.counters.falls == 0, "no fall across spaced-out stumbles")
+	T.check(s.counters.stumbles >= 2, "several stumbles happened: " .. s.counters.stumbles)
+	T.check(s.strain < 0.2, "strain has eased off while steady: " .. s.strain)
+	local fresh = Drive.new(LANE)
+	T.near(fresh:getState().strain, 0, 1e-9, "a new controller starts fresh")
+	fresh:reset()
+	T.near(fresh:getState().strain, 0, 1e-9, "reset clears strain")
 end)

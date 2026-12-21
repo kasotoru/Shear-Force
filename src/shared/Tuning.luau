@@ -100,6 +100,14 @@ Tuning.Balance = {
 	-- Backstop only: a stumble that has neither been caught nor tipped over by itself after this long falls.
 	RecoveryWindow = 2.5,
 	RecoveryStepTime = 0.18,
+	-- Leg strain: catching a fall is work. Every unit of lean a catch step removes adds StrainPerLean strain.
+	-- Strain eases off only while the robot is upright, steady and not stumbling. Strained legs catch less
+	-- (down to StrainCatchLoss of their reach at the limit), and once strain reaches StrainLimit the next
+	-- stumble cannot be held: the robot tips over. This is what stops a run of stumbles going on forever.
+	StrainPerLean = 1.0,
+	StrainLimit = 1.5,
+	StrainRecovery = 0.35, -- strain per second shed while upright
+	StrainCatchLoss = 0.4,
 	-- A catch step aims at where the body is falling to: lean * (RecoveryReach / FallThreshold) studs ahead.
 	-- Lean at FallThreshold therefore needs the full RecoveryReach; more than that is out of leg reach, so the
 	-- robot tips over by itself. There is no fixed number of catch steps and no rule about player input.
