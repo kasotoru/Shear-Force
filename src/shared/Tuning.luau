@@ -65,8 +65,21 @@ Tuning.Movement = {
 	-- Fraction of grip available with only one planted foot, and when no planted foot is within reach.
 	SingleSupportGrip = 0.8,
 	UnsupportedGrip = 0.4,
-	FacingTurnRateWalk = 10, -- rad/s
+	FacingTurnRateWalk = 10, -- rad/s, the fastest the body can turn
 	FacingTurnRateSprint = 5,
+	-- Turning is a spring, not a constant rate: the turn speed builds up at FacingTurnAccel (rad/s^2), eases out
+	-- as the remaining angle shrinks (FacingTurnStiffness, 1/s) and coasts to a stop when input is released.
+	-- A sprinting body is heavier, so it winds up and unwinds more slowly.
+	FacingTurnAccelWalk = 60,
+	FacingTurnAccelSprint = 26,
+	FacingTurnStiffness = 9,
+	-- Body language while turning (visual only): bank into the turn, twist the torso and lead with the head.
+	BankPerTurnSpeed = 0.0035, -- radians of roll per (rad/s of turn x studs/s of speed)
+	BankMax = 0.35,
+	BankSharpness = 9, -- 1/s smoothing of the bank
+	TorsoTwistPerTurnRate = 0.04, -- radians per rad/s
+	HeadTwistPerTurnRate = 0.04,
+	TwistMax = 0.4,
 	StopSpeed = 0.05, -- below this the robot is treated as standing
 }
 
@@ -93,14 +106,17 @@ Tuning.Footing = {
 Tuning.Balance = {
 	LeanPerExcess = 0.10, -- lean gained per (stud/s^2 of unheld demand) per second
 	UprightDecay = 2.0, -- 1/s lean decay while upright with good support
-	StumbleThreshold = 0.70, -- lean that starts a stumble (it was 0.35; doubled so small slips are only a lean)
+	-- Lean limits depend on speed. Walking: a stumble starts at StumbleThreshold and the robot tips over at
+	-- FallThreshold (0.8 to 1.2). Sprinting: StumbleThresholdSprint to FallThresholdSprint (0.7 to 1.3).
+	StumbleThreshold = 0.80,
 	-- Lean that starts a stumble at sprint speed. The threshold falls from StumbleThreshold at walk speed to this
-	-- at sprint speed, so a sprinter stumbles over a smaller slip (the stumble then spans 0.5 to FallThreshold).
-	StumbleThresholdSprint = 0.50,
+	-- at sprint speed, so a sprinter stumbles over a smaller slip but can hold a bigger lean before falling.
+	StumbleThresholdSprint = 0.70,
 	StumbleSprintSpeed = 15, -- speed (studs/s) from which the sprint threshold applies in full; walk speed uses StumbleThreshold
 	StrainSteadyLean = 0.35, -- leg strain only eases off while upright with lean below this
 	StumbleExit = 0.15, -- lean below which a stumble ends upright
-	FallThreshold = 1.3, -- lean that tips the robot over
+	FallThreshold = 1.2, -- lean that tips a walking robot over (latched when the stumble starts)
+	FallThresholdSprint = 1.3, -- the same at sprint speed; blended over the same speeds as the stumble threshold
 	-- Inverted-pendulum tipping: a leaning body falls faster the further it leans (1/s growth while stumbling).
 	TipGrowth = 1.2,
 	StumbleGripFactor = 0.5, -- grip available while stumbling

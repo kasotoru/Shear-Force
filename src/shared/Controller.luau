@@ -86,6 +86,8 @@ export type State = {
 	position: Vector3, -- planar body centre; Y is the smoothed support height (sole level)
 	velocity: Vector3,
 	facing: Vector3,
+	turnRate: number, -- facing turn speed (rad/s, positive = left)
+	bank: number, -- smoothed roll into the turn (radians, positive = leaning left); visual only
 	lean: Vector3,
 	feet: { Footing.Foot },
 	lastStepped: number,
@@ -94,6 +96,7 @@ export type State = {
 	excess: Vector3,
 	demandReason: string,
 	stumbleTime: number,
+	fallLimit: number, -- lean that tips this stumble over (latched when it starts)
 	catchSteps: number,
 	strain: number, -- leg strain from catching falls; 0 fresh, Balance.StrainLimit overworked
 	nextPlant: Vector3?, -- intended next contact for the debug display
@@ -149,6 +152,8 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		position = Vector3.new(position.X, groundY, position.Z),
 		velocity = ZERO,
 		facing = planar(facing).Unit,
+		turnRate = 0,
+		bank = 0,
 		lean = ZERO,
 		feet = feet,
 		lastStepped = 2,
@@ -157,6 +162,7 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		excess = ZERO,
 		demandReason = "",
 		stumbleTime = 0,
+		fallLimit = Balance.FallThreshold,
 		catchSteps = 0,
 		strain = 0,
 		nextPlant = nil,
@@ -174,6 +180,13 @@ end
 function Controller.stumbleThreshold(speed: number): number
 	local a = math.clamp((speed - Movement.WalkSpeed) / (Balance.StumbleSprintSpeed - Movement.WalkSpeed), 0, 1)
 	return Balance.StumbleThreshold + (Balance.StumbleThresholdSprint - Balance.StumbleThreshold) * a
+end
+
+-- Lean that tips the robot over at this speed: FallThreshold at walk speed and below, FallThresholdSprint from
+-- StumbleSprintSpeed up (a sprinter's longer stride can hold a bigger lean), blended the same way.
+function Controller.fallThreshold(speed: number): number
+	local a = math.clamp((speed - Movement.WalkSpeed) / (Balance.StumbleSprintSpeed - Movement.WalkSpeed), 0, 1)
+	return Balance.FallThreshold + (Balance.FallThresholdSprint - Balance.FallThreshold) * a
 end
 
 function Controller.new(world: World.World, spawnPosition: Vector3, spawnFacing: Vector3): Controller
@@ -396,6 +409,7 @@ local function enterStumble(self: Controller, reason: string)
 	local state = self.state
 	state.mode = "Stumble"
 	state.stumbleTime = 0
+	state.fallLimit = Controller.fallThreshold(state.velocity.Magnitude)
 	state.catchSteps = 0
 	state.lastReason = reason
 	state.counters.stumbles += 1
@@ -404,6 +418,8 @@ end
 
 local function enterFall(self: Controller, reason: string)
 	local state = self.state
+	state.turnRate = 0
+	state.bank = 0
 	local direction = leanDirection(state)
 	local surfaceY = supportHeight(state) or state.position.Y
 	local rest = Fall.LyingAngle
@@ -448,9 +464,9 @@ local function enterFall(self: Controller, reason: string)
 	pushEvent(state, "fall", reason)
 end
 
--- Studs of foot placement needed per unit of lean: lean at FallThreshold needs exactly the full catch reach.
-local function leanToDistance(): number
-	return Balance.RecoveryReach / Balance.FallThreshold
+-- Studs of foot placement needed per unit of lean: lean at this stumble's fall limit needs exactly the full catch reach.
+local function leanToDistance(state: State): number
+	return Balance.RecoveryReach / state.fallLimit
 end
 
 local function planCatchStep(self: Controller): boolean
@@ -480,7 +496,7 @@ local function planCatchStep(self: Controller): boolean
 	local hip = Footing.hipAnchor(state.position, state.facing, chosen.sideSign) + state.velocity * duration
 	-- Aim where the fall will have carried the body by the time the foot lands (lean keeps growing in flight).
 	local anticipated = state.lean.Magnitude * math.exp(Balance.TipGrowth * duration)
-	local desired = hip + direction * (anticipated * leanToDistance())
+	local desired = hip + direction * (anticipated * leanToDistance(state))
 	local query = landingQuery(state, desired, hip, Balance.RecoveryReach)
 	query.pullBack = direction
 	local landing, reason = Footing.findLanding(self.world, query)
@@ -527,7 +543,7 @@ local function handleSwingEvent(self: Controller, event: Footing.SwingEvent)
 	end
 	if event.recovery and state.mode == "Stumble" and state.lean.Magnitude > 1e-4 then
 		-- A foot that lands under the fall removes that much of it: the share of the needed distance it covered.
-		local needed = state.lean.Magnitude * leanToDistance()
+		local needed = state.lean.Magnitude * leanToDistance(state)
 		local covered = (event.position - state.position):Dot(state.lean.Unit)
 		-- Strained legs push less: the same footfall removes less of the fall.
 		local fitness = 1 - Balance.StrainCatchLoss * math.clamp(state.strain / Balance.StrainLimit, 0, 1)
@@ -594,14 +610,25 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	state.lean = planar(state.lean)
 
 	-- Facing follows intent (travel stays separate: a sharp cut slides before the body catches up).
-	local turnRate = Movement.FacingTurnRateWalk
-		+ (Movement.FacingTurnRateSprint - Movement.FacingTurnRateWalk) * Locomotion.speedFraction(speed)
+	local speedFraction = Locomotion.speedFraction(speed)
+	local maxTurn = Movement.FacingTurnRateWalk + (Movement.FacingTurnRateSprint - Movement.FacingTurnRateWalk) * speedFraction
+	local turnAccel = Movement.FacingTurnAccelWalk + (Movement.FacingTurnAccelSprint - Movement.FacingTurnAccelWalk) * speedFraction
 	if stumbling then
-		turnRate *= 0.5
+		maxTurn *= 0.5
+		turnAccel *= 0.5
 	end
-	if hasInput then
-		state.facing = Locomotion.turnToward(state.facing, move, turnRate * dt)
-	end
+	state.facing, state.turnRate = Locomotion.turnSpring(
+		state.facing,
+		if hasInput then move else nil,
+		state.turnRate,
+		maxTurn,
+		turnAccel,
+		Movement.FacingTurnStiffness,
+		dt
+	)
+	-- Bank into the turn, more the faster the body is going; eases in and out.
+	local bankTarget = math.clamp(state.turnRate * speed * Movement.BankPerTurnSpeed, -Movement.BankMax, Movement.BankMax)
+	state.bank += (bankTarget - state.bank) * (1 - math.exp(-Movement.BankSharpness * dt))
 
 	-- Integrate and collide the upright body.
 	local nextPosition = state.position + state.velocity * dt
@@ -645,7 +672,7 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 		state.strain = math.max(0, state.strain - Balance.StrainRecovery * dt)
 	end
 	if state.mode == "Upright" then
-		if leanMagnitude >= Balance.FallThreshold then
+		if leanMagnitude >= Controller.fallThreshold(state.velocity.Magnitude) then
 			enterFall(self, state.demandReason ~= "" and state.demandReason or "lean beyond recovery")
 		elseif leanMagnitude >= Controller.stumbleThreshold(state.velocity.Magnitude) then
 			enterStumble(self, state.demandReason ~= "" and state.demandReason or "lean")
@@ -659,7 +686,7 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 				inFlight = true
 			end
 		end
-		if state.lean.Magnitude >= Balance.FallThreshold then
+		if state.lean.Magnitude >= state.fallLimit then
 			enterFall(self, "tipped past what the legs can catch (" .. state.lastReason .. ")")
 		elseif state.strain >= Balance.StrainLimit then
 			enterFall(self, "legs overworked: too many catches in a row (" .. state.lastReason .. ")")

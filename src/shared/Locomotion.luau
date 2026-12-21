@@ -103,4 +103,43 @@ function Locomotion.turnToward(facing: Vector3, target: Vector3, maxAngle: numbe
 	return Vector3.new(facing.X * c + facing.Z * s, 0, -facing.X * s + facing.Z * c).Unit
 end
 
+-- Spring-damper facing. Instead of turning at a constant rate, the turn speed `omega` (rad/s, positive = toward
+-- -X when facing -Z, i.e. a left turn) is accelerated toward a desired value that
+--   * rises with the remaining angle (stiffness, so the last part of a turn eases out),
+--   * never exceeds maxRate, and
+--   * never exceeds what `accel` can still stop within the remaining angle (so it cannot overshoot).
+-- With no target the turn speed just decays at `accel`. Returns the new facing and omega.
+function Locomotion.turnSpring(
+	facing: Vector3,
+	target: Vector3?,
+	omega: number,
+	maxRate: number,
+	accel: number,
+	stiffness: number,
+	dt: number
+): (Vector3, number)
+	local desiredOmega = 0
+	local remaining = 0
+	local goal: Vector3? = nil
+	if target and target.Magnitude > 1e-6 then
+		local g = target.Unit
+		local cross = facing.Z * g.X - facing.X * g.Z
+		local dot = math.clamp(facing:Dot(g), -1, 1)
+		local e = math.atan2(cross, dot)
+		remaining = math.abs(e)
+		goal = g
+		local speed = math.min(maxRate, stiffness * remaining, math.sqrt(2 * accel * remaining))
+		desiredOmega = if e >= 0 then speed else -speed
+	end
+	local change = math.clamp(desiredOmega - omega, -accel * dt, accel * dt)
+	local newOmega = omega + change
+	local step = newOmega * dt
+	if goal and (remaining < 1e-3 or math.abs(step) >= remaining) and (step >= 0) == (desiredOmega >= 0) then
+		return goal, 0
+	end
+	local c, s = math.cos(step), math.sin(step)
+	local rotated = Vector3.new(facing.X * c + facing.Z * s, 0, -facing.X * s + facing.Z * c)
+	return rotated.Unit, newOmega
+end
+
 return Locomotion

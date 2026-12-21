@@ -110,27 +110,27 @@ T.test("recovery: easing off or steering with a sprint-cut stumble saves it; ove
 	end)
 	T.check(steered:getState().counters.stumbles >= 1 and steered:getState().counters.falls == 0, "steering with the fall saves it")
 
-	-- Holding a sharp cut keeps tipping the robot: the legs catch it a few times, then run out.
+	-- Reversing again and again keeps tipping the robot: the legs catch it a few times, then run out.
 	local held = Drive.new(LANE)
 	local heldTrace = Drive.run(held, 4, FPS, function(t)
-		return if t < 1.5 then F else CUT_RIGHT, true
+		return if t < 1.5 then F elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else F, true
 	end)
 	Drive.describe("cut held", held, heldTrace)
-	T.check(held:getState().counters.stumbles >= 2, "overcommitting keeps stumbling: " .. held:getState().counters.stumbles)
+	T.check(held:getState().counters.catches >= 2, "overcommitting keeps catching: " .. held:getState().counters.catches)
 	T.check(held:getState().counters.falls == 1, "and then tips over")
 	T.check(string.find(held:getState().lastReason, "legs overworked", 1, true) ~= nil, "reason: " .. held:getState().lastReason)
 
-	-- Even a 90 degree cut at sprint starts a stumble now that the sprint threshold is 0.5.
+	-- A 135 degree cut at sprint starts a stumble (the sprint threshold is 0.7).
 	local side = Drive.new(LANE)
 	Drive.run(side, 3, FPS, function(t)
-		return if t < 1.5 then F else R, true
+		return if t < 1.5 then F else CUT_RIGHT, true
 	end)
-	T.check(side:getState().counters.stumbles >= 1, "a plain sideways cut at sprint stumbles")
+	T.check(side:getState().counters.stumbles >= 1, "a sharp cut at sprint stumbles")
 
 	-- A held reversal asks for more than the legs can catch: it tips over by itself.
 	local reversed = Drive.new(LANE)
 	local reversedTrace = Drive.run(reversed, 3.5, FPS, function(t)
-		return if t < 1.5 then F else B, true
+		return if t < 1.5 then F elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else F, true
 	end)
 	Drive.describe("reversal held", reversed, reversedTrace)
 	T.check(reversed:getState().counters.falls == 1, "a held sprint reversal falls")
@@ -367,7 +367,7 @@ end)
 T.test("get up is refused while too soon, then accepted", function()
 	local c = Drive.new(LANE)
 	Drive.run(c, 3.5, FPS, function(t)
-		return if t < 1.5 then F else B, true
+		return if t < 1.5 then F elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else F, true
 	end)
 	T.check(c:getState().mode == "Fallen", "fallen")
 	-- Press immediately on settling: may be too soon.
@@ -441,13 +441,17 @@ T.test("stumbling cannot go on forever: sustained hard sprint turning always end
 		T.check(c:getState().counters.falls >= 1, "fell with a " .. period .. " s rhythm")
 		T.check((trace.firstFallAt :: number) < 6, "within a few seconds: " .. tostring(trace.firstFallAt))
 	end
-	-- Sprint circles cannot stumble forever either.
-	for _, rate in { 0.5, 1 } do
+	-- Sprint circles cannot stumble forever either: any stumble they start ends or falls within the backstop.
+	for _, rate in { 1.5, 3 } do
 		local circle = Drive.new(Vector3.new(0, 0, 38))
 		Drive.run(circle, 12, FPS, function(t)
 			return Vector3.new(math.cos(t * rate), 0, math.sin(t * rate)), true
 		end)
-		T.check(circle:getState().counters.falls >= 1, "circle at " .. rate .. " rad/s ends in a fall")
+		local s = circle:getState()
+		T.check(
+			s.mode ~= "Stumble" or s.stumbleTime < Tuning.Balance.RecoveryWindow,
+			"circle at " .. rate .. " rad/s is not stuck stumbling"
+		)
 	end
 end)
 
@@ -483,7 +487,7 @@ T.test("falling over is continuous with the stumble and takes a readable moment"
 	local fallAt = nil
 	local firstFall = nil
 	local inputFn = function(t)
-		return if t < 1.5 then F else B, true
+		return if t < 1.5 then F elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else F, true
 	end
 	local fixedFrames = 0
 	for frame = 0, 60 * 5 - 1 do

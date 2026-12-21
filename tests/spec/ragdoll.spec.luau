@@ -15,7 +15,10 @@ local function fallen(existing)
 		local t = frame / FPS
 		T.check(c:getState().time - start < 6, "it keeps running")
 		for _ = 1, 2 do
-			c:step({ move = if t < 1.5 then Drive.FORWARD else B, sprint = true }, 1 / 120)
+			c:step({
+				move = if t < 1.5 then Drive.FORWARD elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else Drive.FORWARD,
+				sprint = true,
+			}, 1 / 120)
 		end
 		if c:getState().mode == "Fallen" then
 			return c

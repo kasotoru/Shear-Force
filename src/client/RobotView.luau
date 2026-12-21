@@ -183,12 +183,21 @@ local function uprightPose(
 	local pelvisPos = base + UP * (Rig.HipHeight - crouch)
 	local heading = CFrame.lookAt(pelvisPos, pelvisPos + facing)
 	local tiltRotation = CFrame.fromAxisAngle(tiltAxis, tilt)
-	local upper = CFrame.new(pelvisPos) * tiltRotation * (heading - heading.Position)
+	-- Turning body language (upright and stumbling only): the whole body banks into the turn, the torso twists
+	-- toward it and the head leads further, so the pelvis (the facing) visibly lags behind where the robot looks.
+	local bank, twist, headTwist = 0, 0, 0
+	if options == nil then
+		local movement = Tuning.Movement
+		bank = state.bank
+		twist = math.clamp(state.turnRate * movement.TorsoTwistPerTurnRate, -movement.TwistMax, movement.TwistMax)
+		headTwist = math.clamp(state.turnRate * movement.HeadTwistPerTurnRate, -movement.TwistMax, movement.TwistMax)
+	end
+	local upper = CFrame.new(pelvisPos) * tiltRotation * (heading - heading.Position) * CFrame.Angles(0, 0, bank)
 
 	local pose: { [string]: CFrame } = {}
 	pose.Pelvis = upper
-	pose.Torso = upper * CFrame.new(0, Rig.PelvisSize.Y * 0.5 + Rig.TorsoSize.Y * 0.5, 0)
-	local headCFrame = pose.Torso * CFrame.new(0, Rig.TorsoSize.Y * 0.5 + Rig.HeadSize.Y * 0.5 + 0.05, 0)
+	pose.Torso = upper * CFrame.new(0, Rig.PelvisSize.Y * 0.5 + Rig.TorsoSize.Y * 0.5, 0) * CFrame.Angles(0, twist, 0)
+	local headCFrame = pose.Torso * CFrame.new(0, Rig.TorsoSize.Y * 0.5 + Rig.HeadSize.Y * 0.5 + 0.05, 0) * CFrame.Angles(0, headTwist, 0)
 	pose.Head = headCFrame
 	pose.Visor = headCFrame * CFrame.new(0, 0.1, -Rig.HeadSize.Z * 0.5 - 0.02)
 

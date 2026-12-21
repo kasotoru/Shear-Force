@@ -136,7 +136,42 @@ T.test("fixed step: equal simulated time at different frame rates", function()
 	end
 end)
 
-T.test("stumble threshold: 0.70 at walk speed, 0.50 from 15 studs/s, blended between", function()
+T.test("facing spring: smooth start, bounded rate, no overshoot, eases into the target", function()
+	local facing, omega = Vector3.new(0, 0, -1), 0
+	local target = Vector3.new(-1, 0, 0) -- 90 degrees to the left
+	local maxRate, accel, stiffness, dt = 8, 40, 9, 1 / 120
+	local firstOmega, previous, peak = nil, 0, 0
+	local settled = nil
+	for i = 1, 240 do
+		facing, omega = Locomotion.turnSpring(facing, target, omega, maxRate, accel, stiffness, dt)
+		firstOmega = firstOmega or omega
+		T.check(math.abs(omega - previous) <= accel * dt + 1e-9, "turn speed changes smoothly")
+		T.check(math.abs(omega) <= maxRate + 1e-9, "turn speed is capped")
+		T.check(facing:Dot(target) <= 1 + 1e-9 and facing.X <= 1e-9, "never swings past the target")
+		peak = math.max(peak, omega)
+		previous = omega
+		if settled == nil and facing:Dot(target) > 0.9999 then
+			settled = i * dt
+		end
+	end
+	T.check((firstOmega :: number) < maxRate * 0.1, "starts gently instead of at full rate")
+	T.check(peak > maxRate * 0.5, "builds up to a real turn speed: " .. peak)
+	T.check(settled ~= nil and (settled :: number) < 1.2, "arrives in about a second: " .. tostring(settled))
+	T.near(omega, 0, 1e-6, "ends at rest")
+	-- Release the input mid-turn: the turn coasts to a stop instead of cutting off.
+	local f, w = Vector3.new(0, 0, -1), 0
+	for _ = 1, 20 do
+		f, w = Locomotion.turnSpring(f, target, w, maxRate, accel, stiffness, dt)
+	end
+	local before = w
+	f, w = Locomotion.turnSpring(f, nil, w, maxRate, accel, stiffness, dt)
+	T.check(w > 0 and w < before, "turn speed decays rather than stops dead")
+	-- Right turns have the opposite sign.
+	local _, right = Locomotion.turnSpring(Vector3.new(0, 0, -1), Vector3.new(1, 0, 0), 0, maxRate, accel, stiffness, dt)
+	T.check(right < 0, "right turn is negative")
+end)
+
+T.test("lean limits: stumble 0.8 / fall 1.2 walking, 0.7 / 1.3 from 15 studs/s, blended between", function()
 	local walk = Tuning.Balance.StumbleThreshold
 	local sprint = Tuning.Balance.StumbleThresholdSprint
 	T.near(Controller.stumbleThreshold(0), walk, 1e-9, "standing")
@@ -145,7 +180,12 @@ T.test("stumble threshold: 0.70 at walk speed, 0.50 from 15 studs/s, blended bet
 	T.near(Controller.stumbleThreshold(Tuning.Movement.SprintSpeed), sprint, 1e-9, "sprint")
 	local middle = Controller.stumbleThreshold((Tuning.Movement.WalkSpeed + Tuning.Balance.StumbleSprintSpeed) / 2)
 	T.near(middle, (walk + sprint) / 2, 1e-9, "halfway")
-	T.near(walk, 0.7, 1e-9, "walk value")
-	T.near(sprint, 0.5, 1e-9, "sprint value")
-	T.near(Tuning.Balance.FallThreshold, 1.3, 1e-9, "the fall point is unchanged")
+	T.near(walk, 0.8, 1e-9, "walk stumble value")
+	T.near(sprint, 0.7, 1e-9, "sprint stumble value")
+	local sprintSpeed = Tuning.Balance.StumbleSprintSpeed
+	T.near(Controller.fallThreshold(0), 1.2, 1e-9, "walk fall value")
+	T.near(Controller.fallThreshold(Tuning.Movement.WalkSpeed), 1.2, 1e-9, "walking fall")
+	T.near(Controller.fallThreshold(sprintSpeed), 1.3, 1e-9, "sprint fall value")
+	T.near(Controller.fallThreshold(Tuning.Movement.SprintSpeed), 1.3, 1e-9, "full sprint fall")
+	T.near(Controller.fallThreshold((Tuning.Movement.WalkSpeed + sprintSpeed) / 2), 1.25, 1e-9, "halfway fall")
 end)
