@@ -634,7 +634,7 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 
 	-- Mode transitions.
 	local leanMagnitude = state.lean.Magnitude
-	if state.mode == "Upright" and leanMagnitude < Balance.StumbleThreshold then
+	if state.mode == "Upright" and leanMagnitude < Balance.StrainSteadyLean then
 		state.strain = math.max(0, state.strain - Balance.StrainRecovery * dt)
 	end
 	if state.mode == "Upright" then

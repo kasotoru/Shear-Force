@@ -93,7 +93,8 @@ Tuning.Footing = {
 Tuning.Balance = {
 	LeanPerExcess = 0.10, -- lean gained per (stud/s^2 of unheld demand) per second
 	UprightDecay = 2.0, -- 1/s lean decay while upright with good support
-	StumbleThreshold = 0.35, -- lean that starts a stumble
+	StumbleThreshold = 0.70, -- lean that starts a stumble (it was 0.35; doubled so small slips are only a lean)
+	StrainSteadyLean = 0.35, -- leg strain only eases off while upright with lean below this
 	StumbleExit = 0.15, -- lean below which a stumble ends upright
 	FallThreshold = 1.3, -- lean that tips the robot over
 	-- Inverted-pendulum tipping: a leaning body falls faster the further it leans (1/s growth while stumbling).

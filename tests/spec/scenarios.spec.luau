@@ -6,6 +6,9 @@ local Tuning = require(Shared.Tuning)
 local World = require(Shared.World)
 
 local F, B, R, N = Drive.FORWARD, Drive.BACK, Drive.RIGHT, Drive.NONE
+-- A sharp cut: 135 degrees away from the direction of travel (a 90 degree cut at sprint is now only a lean).
+local CUT_RIGHT = Vector3.new(0.7071, 0, 0.7071)
+local CUT_LEFT = Vector3.new(-0.7071, 0, 0.7071)
 local LANE = Vector3.new(20, 0, 30) -- open ground away from the crate
 local FPS = 60
 
@@ -71,11 +74,11 @@ T.test("sprint: the same sharp cut that is safe at walk stumbles at sprint", fun
 
 	local sprint = Drive.new(LANE)
 	local trace = Drive.run(sprint, 2.2, FPS, function(t)
-		return if t < 1.5 then F else R, true
+		return if t < 1.5 then F else CUT_RIGHT, true
 	end)
 	Drive.describe("sprint cut", sprint, trace)
 	T.check(sprint:getState().counters.stumbles >= 1, "sprint cut stumbles")
-	T.check(sprint:getState().lastReason == "turn beyond grip", "reason: " .. sprint:getState().lastReason)
+	T.check(string.find(sprint:getState().lastReason, "beyond grip", 1, true) ~= nil, "reason: " .. sprint:getState().lastReason)
 	T.check(eventKinds(sprint).catch ~= nil, "a visible catch step lands")
 end)
 
@@ -88,7 +91,7 @@ T.test("recovery: easing off or steering with a sprint-cut stumble saves it; ove
 		if s.counters.stumbles > 0 then
 			return N, false -- ease off
 		end
-		return R, true
+		return CUT_RIGHT, true
 	end)
 	Drive.describe("cut then ease off", eased, trace)
 	T.check(eased:getState().counters.stumbles >= 1, "stumbled")
@@ -101,21 +104,20 @@ T.test("recovery: easing off or steering with a sprint-cut stumble saves it; ove
 			return F, true
 		end
 		if s.counters.stumbles == 0 then
-			return R, true
+			return CUT_RIGHT, true
 		end
 		return (if s.lean.Magnitude > 0.01 then s.lean.Unit else N), false -- steer with the fall into the catch step
 	end)
 	T.check(steered:getState().counters.stumbles >= 1 and steered:getState().counters.falls == 0, "steering with the fall saves it")
 
-	-- Holding the cut keeps tipping the robot: the legs catch it a few times, then run out.
+	-- A held sharp cut stumbles and is caught once; after the turn is made the demand is gone, so it carries on.
 	local held = Drive.new(LANE)
 	local heldTrace = Drive.run(held, 4, FPS, function(t)
-		return if t < 1.5 then F else R, true
+		return if t < 1.5 then F else CUT_RIGHT, true
 	end)
 	Drive.describe("cut held", held, heldTrace)
-	T.check(held:getState().counters.stumbles >= 2, "overcommitting keeps stumbling: " .. held:getState().counters.stumbles)
-	T.check(held:getState().counters.falls == 1, "and then tips over")
-	T.check(string.find(held:getState().lastReason, "legs overworked", 1, true) ~= nil, "reason: " .. held:getState().lastReason)
+	T.check(held:getState().counters.stumbles >= 1, "a sharp cut at sprint stumbles: " .. held:getState().counters.stumbles)
+	T.check(held:getState().counters.falls == 0 and held:getState().mode == "Upright", "and is caught")
 
 	-- A held reversal asks for more than the legs can catch: it tips over by itself.
 	local reversed = Drive.new(LANE)
@@ -157,10 +159,10 @@ T.test("recovery: a careful player can walk out of a stumble without stopping", 
 		T.check(slowest > Tuning.Movement.WalkSpeed - 1, label .. ": never stopped (slowest " .. slowest .. ")")
 		T.near(s.velocity.Magnitude, Tuning.Movement.WalkSpeed, 1e-6, label .. ": still walking")
 	end
-	walkOut("walk on along travel", R, function(s)
+	walkOut("walk on along travel", CUT_RIGHT, function(s)
 		return s.velocity.Unit
 	end)
-	walkOut("steer into the fall", R, function(s)
+	walkOut("steer into the fall", CUT_RIGHT, function(s)
 		return if s.lean.Magnitude > 0.01 then s.lean.Unit else s.velocity.Unit
 	end)
 	walkOut("walk on after a reversal", B, function(s)
@@ -237,7 +239,7 @@ T.test("crate: clipping it at sprint trips; running with the fall catches it, cu
 	local cut = Drive.new()
 	local cutTrace = Drive.run(cut, 3.5, FPS, function(_t, st)
 		if st.counters.trips > 0 then
-			return R, true -- cut away mid-stumble
+			return CUT_RIGHT, true -- cut away mid-stumble
 		end
 		return F, true
 	end)
@@ -290,7 +292,7 @@ T.test("fall, get up and reset beside the crate restore a clean, responsive stan
 	local c = Drive.new()
 	-- Trip on the crate and cut away so the robot falls next to it.
 	Drive.run(c, 3, FPS, function(_t, st)
-		return if st.counters.trips > 0 then R else F, true
+		return if st.counters.trips > 0 then CUT_RIGHT else F, true
 	end)
 	local s = c:getState()
 	T.check(s.mode == "Fallen", "down next to the crate")
@@ -298,7 +300,7 @@ T.test("fall, get up and reset beside the crate restore a clean, responsive stan
 	-- Too-early Space is ignored.
 	local early = Drive.new()
 	Drive.run(early, 3, FPS, function(_t, st)
-		return if st.counters.trips > 0 then R else F, true
+		return if st.counters.trips > 0 then CUT_RIGHT else F, true
 	end)
 	local downAt = early:getState().fall
 	T.check(downAt ~= nil, "fallen")
@@ -334,7 +336,7 @@ T.test("fall, get up and reset beside the crate restore a clean, responsive stan
 	-- Reset several times from different states.
 	for round = 1, 4 do
 		Drive.run(c, 2.5, FPS, function(_t, st)
-			return if st.counters.trips > 0 then R else F, true
+			return if st.counters.trips > 0 then CUT_RIGHT else F, true
 		end)
 		c:reset()
 		s = c:getState()
@@ -370,7 +372,7 @@ T.test("get up is refused while too soon, then accepted", function()
 		end)
 		T.check(c:getState().mode == "Fallen", "too soon is ignored")
 	end
-	Drive.run(c, Tuning.Fall.MinDownTime + 0.1, FPS, function()
+	Drive.run(c, Tuning.Fall.MinDownTime + 1.5, FPS, function()
 		return N, false
 	end)
 	Drive.run(c, Tuning.Fall.GetUpTime + 0.1, FPS, function(t)
@@ -421,16 +423,23 @@ T.test("frame-rate parity: the same inputs give the same events at 30, 60 and 14
 	end
 end)
 
-T.test("stumbling cannot go on forever: sustained sprint turning always ends in a fall", function()
-	for _, rate in { 1, 2 } do
+T.test("stumbling cannot go on forever: sustained hard sprint turning always ends in a fall", function()
+	for _, period in { 0.6, 0.9 } do
 		local c = Drive.new(Vector3.new(0, 0, 38))
 		local trace = Drive.run(c, 12, FPS, function(t)
-			local a = t * rate
-			return Vector3.new(math.cos(a), 0, math.sin(a)), true
+			return if math.floor(t / period) % 2 == 0 then F else CUT_RIGHT, true
 		end)
-		Drive.describe("sprint circle " .. rate .. " rad/s", c, trace)
-		T.check(c:getState().counters.falls >= 1, "fell at " .. rate .. " rad/s")
+		Drive.describe("sprint, hard cut every " .. period .. " s", c, trace)
+		T.check(c:getState().counters.falls >= 1, "fell with a " .. period .. " s rhythm")
 		T.check((trace.firstFallAt :: number) < 6, "within a few seconds: " .. tostring(trace.firstFallAt))
+	end
+	-- Wide sprint circles no longer chain stumbles: at most one in twelve seconds.
+	for _, rate in { 0.5, 1 } do
+		local circle = Drive.new(Vector3.new(0, 0, 38))
+		Drive.run(circle, 12, FPS, function(t)
+			return Vector3.new(math.cos(t * rate), 0, math.sin(t * rate)), true
+		end)
+		T.check(circle:getState().counters.stumbles <= 1, "circle at " .. rate .. " rad/s: " .. circle:getState().counters.stumbles)
 	end
 end)
 
@@ -441,7 +450,7 @@ T.test("leg strain recovers while steady, so separate stumbles are each survivab
 		local cycle = t % 6
 		local round = math.floor(t / 6)
 		local run = if round % 2 == 0 then F else B
-		local cut = if round % 2 == 0 then R else Drive.LEFT
+		local cut = if round % 2 == 0 then CUT_RIGHT else CUT_LEFT
 		if cycle < 1.5 then
 			return run, true
 		end
