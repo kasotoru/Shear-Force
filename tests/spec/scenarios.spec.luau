@@ -79,7 +79,7 @@ T.test("sprint: the same sharp cut that is safe at walk stumbles at sprint", fun
 	T.check(eventKinds(sprint).catch ~= nil, "a visible catch step lands")
 end)
 
-T.test("recovery: easing off a sprint-cut stumble stays upright, holding the cut tips over", function()
+T.test("recovery: easing off or steering with a sprint-cut stumble saves it; overcommitting does not", function()
 	local eased = Drive.new(LANE)
 	local trace = Drive.run(eased, 3.5, FPS, function(t, s)
 		if t < 1.5 then
@@ -100,20 +100,91 @@ T.test("recovery: easing off a sprint-cut stumble stays upright, holding the cut
 		if t < 1.5 then
 			return F, true
 		end
-		if s.counters.stumbles > 0 and s.mode == "Stumble" then
-			return s.lean.Unit, false -- steer with the fall into the catch step
+		if s.counters.stumbles == 0 then
+			return R, true
 		end
-		return if s.counters.stumbles > 0 then N else R, s.counters.stumbles == 0
+		return (if s.lean.Magnitude > 0.01 then s.lean.Unit else N), false -- steer with the fall into the catch step
 	end)
-	T.check(steered:getState().counters.falls == 0, "steering into the catch step also saves it")
+	T.check(steered:getState().counters.stumbles >= 1 and steered:getState().counters.falls == 0, "steering with the fall saves it")
 
+	-- Holding the cut keeps tipping the robot: it never settles, though the legs usually keep catching it.
 	local held = Drive.new(LANE)
 	local heldTrace = Drive.run(held, 3.5, FPS, function(t)
 		return if t < 1.5 then F else R, true
 	end)
 	Drive.describe("cut held", held, heldTrace)
-	T.check(held:getState().counters.falls == 1, "overcommitting falls")
-	T.check(held:getState().mode == "Fallen", "lying down")
+	T.check(held:getState().counters.stumbles >= 3, "overcommitting keeps stumbling: " .. held:getState().counters.stumbles)
+	T.check(heldTrace.maxLean > 0.7, "lean builds close to the limit")
+
+	-- A held reversal asks for more than the legs can catch: it tips over by itself.
+	local reversed = Drive.new(LANE)
+	local reversedTrace = Drive.run(reversed, 3.5, FPS, function(t)
+		return if t < 1.5 then F else B, true
+	end)
+	Drive.describe("reversal held", reversed, reversedTrace)
+	T.check(reversed:getState().counters.falls == 1, "a held sprint reversal falls")
+	T.check(reversed:getState().mode == "Fallen", "lying down")
+	T.check(
+		string.find(reversed:getState().lastReason, "tipped past what the legs can catch", 1, true) ~= nil,
+		"reason: " .. reversed:getState().lastReason
+	)
+end)
+
+T.test("recovery: a careful player can walk out of a stumble without stopping", function()
+	local function walkOut(label: string, startInput: Vector3, steer: (any) -> Vector3)
+		local c = Drive.new(LANE)
+		local slowest = math.huge
+		local began = false
+		local trace = Drive.run(c, 4, FPS, function(t, s)
+			if t < 1.5 then
+				return F, true
+			end
+			if s.counters.stumbles > 0 then
+				began = true
+			end
+			if not began then
+				return startInput, true -- overcommit until the stumble starts
+			end
+			slowest = math.min(slowest, s.velocity.Magnitude)
+			return steer(s), false -- then carry on carefully at walk speed
+		end)
+		Drive.describe(label, c, trace)
+		local s = c:getState()
+		T.check(s.counters.stumbles == 1 and s.counters.falls == 0, label .. ": one stumble, no fall")
+		T.check(s.mode == "Upright", label .. ": upright")
+		T.check(slowest > Tuning.Movement.WalkSpeed - 1, label .. ": never stopped (slowest " .. slowest .. ")")
+		T.near(s.velocity.Magnitude, Tuning.Movement.WalkSpeed, 1e-6, label .. ": still walking")
+	end
+	walkOut("walk on along travel", R, function(s)
+		return s.velocity.Unit
+	end)
+	walkOut("steer into the fall", R, function(s)
+		return if s.lean.Magnitude > 0.01 then s.lean.Unit else s.velocity.Unit
+	end)
+	walkOut("walk on after a reversal", B, function(s)
+		return s.velocity.Unit
+	end)
+end)
+
+T.test("stumble end does not depend on what the player does: a caught trip recovers however input is held", function()
+	for label, input in
+		{
+			sprint = { F, true },
+			walk = { F, false },
+			release = { N, false },
+		}
+	do
+		local c = Drive.new()
+		Drive.run(c, 3.2, FPS, function(_t, s)
+			if s.counters.trips == 0 then
+				return F, true
+			end
+			return input[1], input[2]
+		end)
+		local s = c:getState()
+		T.check(s.counters.trips == 1, label .. ": tripped")
+		T.check(s.counters.falls == 0 and s.mode == "Upright", label .. ": recovered, mode " .. s.mode)
+	end
 end)
 
 T.test("recovery: one reversal tap recovers, repeated reversals fall", function()
@@ -284,7 +355,7 @@ end)
 T.test("get up is refused while too soon, then accepted", function()
 	local c = Drive.new(LANE)
 	Drive.run(c, 3.5, FPS, function(t)
-		return if t < 1.5 then F else R, true
+		return if t < 1.5 then F else B, true
 	end)
 	T.check(c:getState().mode == "Fallen", "fallen")
 	-- Press immediately on settling: may be too soon.

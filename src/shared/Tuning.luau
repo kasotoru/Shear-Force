@@ -87,27 +87,23 @@ Tuning.Footing = {
 }
 
 Tuning.Balance = {
-	LeanPerExcess = 0.09, -- lean gained per (stud/s^2 of unheld demand) per second
+	LeanPerExcess = 0.10, -- lean gained per (stud/s^2 of unheld demand) per second
 	UprightDecay = 2.0, -- 1/s lean decay while upright with good support
 	StumbleThreshold = 0.35, -- lean that starts a stumble
 	StumbleExit = 0.15, -- lean below which a stumble ends upright
 	FallThreshold = 1.0, -- lean that tips the robot over
-	TipGrowth = 1.2, -- 1/s lean growth while stumbling: the fall gathers pace until caught
+	-- Inverted-pendulum tipping: a leaning body falls faster the further it leans (1/s growth while stumbling).
+	TipGrowth = 1.2,
 	StumbleGripFactor = 0.5, -- grip available while stumbling
-	StumbleFightGain = 0.45, -- fraction of LeanPerExcess applied to demand that fights an ongoing stumble
 	StumbleCoastDecel = 6, -- deceleration when input is released mid-stumble ("ease off")
-	StumbleControl = 0.35, -- fraction of normal acceleration applied while stumbling
-	RecoveryWindow = 1.1, -- seconds a stumble may last before it becomes a fall
+	StumbleControl = 0.6, -- fraction of normal acceleration applied while stumbling
+	-- Backstop only: a stumble that has neither been caught nor tipped over by itself after this long falls.
+	RecoveryWindow = 2.5,
 	RecoveryStepTime = 0.18,
+	-- A catch step aims at where the body is falling to: lean * (RecoveryReach / FallThreshold) studs ahead.
+	-- Lean at FallThreshold therefore needs the full RecoveryReach; more than that is out of leg reach, so the
+	-- robot tips over by itself. There is no fixed number of catch steps and no rule about player input.
 	RecoveryReach = 2.6,
-	CatchDistance = 1.5, -- how far toward the lean a catch step aims
-	CatchReduction = 0.4, -- lean removed by a catch step that lands toward the lean
-	MaxCatchSteps = 3,
-	-- After a recovery the robot is shaken for a while: catch steps remove less lean and a stumble starts at a
-	-- lower lean, so back-to-back overcommits compound into a fall. 1 right after recovering, fading to 0.
-	ShakenTime = 1.5,
-	ShakenCatchLoss = 0.6, -- fraction of CatchReduction lost when fully shaken
-	ShakenThresholdLoss = 0.4, -- fraction of StumbleThreshold lost when fully shaken
 	UnsupportedLeanRate = 3.0, -- lean per second while no planted foot is within reach
 	-- Trips: a swing foot that hits a face below the top of an obstacle.
 	TripMinSpeed = 11, -- below this a caught foot is a scuff

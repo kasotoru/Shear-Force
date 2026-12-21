@@ -83,7 +83,6 @@ export type State = {
 	demandReason: string,
 	stumbleTime: number,
 	catchSteps: number,
-	shaken: number, -- 1 just after recovering from a stumble, fading to 0 over Balance.ShakenTime
 	nextPlant: Vector3?, -- intended next contact for the debug display
 	fall: FallState?,
 	getUp: GetUpState?,
@@ -145,7 +144,6 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		demandReason = "",
 		stumbleTime = 0,
 		catchSteps = 0,
-		shaken = 0,
 		nextPlant = nil,
 		fall = nil,
 		getUp = nil,
@@ -393,6 +391,11 @@ local function enterFall(self: Controller, reason: string)
 	pushEvent(state, "fall", reason)
 end
 
+-- Studs of foot placement needed per unit of lean: lean at FallThreshold needs exactly the full catch reach.
+local function leanToDistance(): number
+	return Balance.RecoveryReach / Balance.FallThreshold
+end
+
 local function planCatchStep(self: Controller): boolean
 	local state = self.state
 	local direction = leanDirection(state)
@@ -418,7 +421,9 @@ local function planCatchStep(self: Controller): boolean
 	end
 	local duration = Balance.RecoveryStepTime
 	local hip = Footing.hipAnchor(state.position, state.facing, chosen.sideSign) + state.velocity * duration
-	local desired = hip + direction * Balance.CatchDistance
+	-- Aim where the fall will have carried the body by the time the foot lands (lean keeps growing in flight).
+	local anticipated = state.lean.Magnitude * math.exp(Balance.TipGrowth * duration)
+	local desired = hip + direction * (anticipated * leanToDistance())
 	local query = landingQuery(state, desired, hip, Balance.RecoveryReach)
 	query.pullBack = direction
 	local landing, reason = Footing.findLanding(self.world, query)
@@ -463,16 +468,16 @@ local function handleSwingEvent(self: Controller, event: Footing.SwingEvent)
 		applyTrip(self, event)
 		return
 	end
-	if event.recovery and state.mode == "Stumble" then
-		local towardLean = (event.position - state.position):Dot(leanDirection(state)) > -0.2
-		if towardLean then
-			local reduction = Balance.CatchReduction * (1 - Balance.ShakenCatchLoss * state.shaken)
-			local magnitude = math.max(0, state.lean.Magnitude - reduction)
-			state.lean = if magnitude > 0 then state.lean.Unit * magnitude else ZERO
-			state.catchSteps += 1
-			state.counters.catches += 1
-			pushEvent(state, "catch", string.format("lean %.2f", magnitude))
-		end
+	if event.recovery and state.mode == "Stumble" and state.lean.Magnitude > 1e-4 then
+		-- A foot that lands under the fall removes that much of it: the share of the needed distance it covered.
+		local needed = state.lean.Magnitude * leanToDistance()
+		local covered = (event.position - state.position):Dot(state.lean.Unit)
+		local share = math.clamp(covered / needed, 0, 1)
+		local magnitude = state.lean.Magnitude * (1 - share)
+		state.lean = if magnitude > 1e-6 then state.lean.Unit * magnitude else ZERO
+		state.catchSteps += 1
+		state.counters.catches += 1
+		pushEvent(state, "catch", string.format("covered %.0f%%, lean now %.2f", share * 100, magnitude))
 	end
 end
 
@@ -496,13 +501,14 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	local excess: Vector3
 	if stumbling then
 		grip *= Balance.StumbleGripFactor
-		-- Velocity responds weakly while stumbling; released input coasts instead of braking hard.
-		local applied =
+		-- The legs are busy catching: velocity responds less, and released input coasts instead of braking hard.
+		local result =
 			Locomotion.step(state.velocity, desired, grip, dt, Balance.StumbleControl, if hasInput then nil else Balance.StumbleCoastDecel)
-		-- Fighting the lean is judged against the full request the player is making.
-		local full = Locomotion.step(state.velocity, desired, grip, dt, 1, if hasInput then nil else Balance.StumbleCoastDecel)
-		state.velocity = applied.velocity
-		excess = full.excess
+		state.velocity = result.velocity
+		excess = result.excess
+		if excess.Magnitude > 1e-3 then
+			state.demandReason = "input beyond grip during a stumble"
+		end
 	else
 		local result = Locomotion.step(state.velocity, desired, grip, dt, 1)
 		state.velocity = result.velocity
@@ -515,8 +521,7 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	state.excess = excess
 
 	-- Lean: momentum the feet could not hold carries the body the other way.
-	local gain = if stumbling then Balance.LeanPerExcess * Balance.StumbleFightGain else Balance.LeanPerExcess
-	state.lean -= excess * (gain * dt)
+	state.lean -= excess * (Balance.LeanPerExcess * dt)
 	if stumbling then
 		state.lean *= math.exp(Balance.TipGrowth * dt)
 	elseif state.support >= Movement.SingleSupportGrip then
@@ -575,15 +580,11 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	end
 
 	-- Mode transitions.
-	if state.mode == "Upright" and state.shaken > 0 then
-		state.shaken = math.max(0, state.shaken - dt / Balance.ShakenTime)
-	end
 	local leanMagnitude = state.lean.Magnitude
-	local stumbleThreshold = Balance.StumbleThreshold * (1 - Balance.ShakenThresholdLoss * state.shaken)
 	if state.mode == "Upright" then
 		if leanMagnitude >= Balance.FallThreshold then
 			enterFall(self, state.demandReason ~= "" and state.demandReason or "lean beyond recovery")
-		elseif leanMagnitude >= stumbleThreshold then
+		elseif leanMagnitude >= Balance.StumbleThreshold then
 			enterStumble(self, state.demandReason ~= "" and state.demandReason or "lean")
 		end
 	end
@@ -596,21 +597,14 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 			end
 		end
 		if state.lean.Magnitude >= Balance.FallThreshold then
-			enterFall(self, "lean beyond recovery after " .. state.lastReason)
-		elseif state.lean.Magnitude < Balance.StumbleExit and not inFlight and state.excess.Magnitude < 1e-3 then
-			-- Upright again only once the player stops fighting the fall.
+			enterFall(self, "tipped past what the legs can catch (" .. state.lastReason .. ")")
+		elseif state.lean.Magnitude < Balance.StumbleExit and not inFlight then
 			state.mode = "Upright"
-			state.shaken = 1
 			pushEvent(state, "recovered", string.format("after %.2fs", state.stumbleTime))
 		elseif state.stumbleTime > Balance.RecoveryWindow then
 			enterFall(self, "no support regained within the recovery window")
 		elseif not inFlight then
-			if state.catchSteps < Balance.MaxCatchSteps then
-				planCatchStep(self)
-			else
-				-- Catch steps used up: keep the feet under the body while the fall plays out.
-				startGaitStep(self, true)
-			end
+			planCatchStep(self)
 		end
 	end
 end

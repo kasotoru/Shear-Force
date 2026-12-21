@@ -192,7 +192,7 @@ function DebugView.update(self: DebugView, state: Controller.State, fps: number)
 			Tuning.Balance.StumbleThreshold,
 			Tuning.Balance.FallThreshold
 		),
-		string.format("support   %.2f  shaken %.2f", state.support, state.shaken),
+		string.format("support   %.2f", state.support),
 		feet[1],
 		feet[2],
 		"reason    " .. state.lastReason,
