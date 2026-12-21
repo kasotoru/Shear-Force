@@ -67,6 +67,9 @@ Tuning.Movement = {
 	-- of the braking along the old direction that still applies while turning at the same or a higher speed.
 	TurnAuthority = 2.0,
 	TurnSpeedKeep = 0.2,
+	-- The same two at full sprint speed (blended by speed): a sprinting body turns heavily.
+	TurnAuthoritySprint = 1.0,
+	TurnSpeedKeepSprint = 0.3,
 	SingleSupportGrip = 0.8,
 	UnsupportedGrip = 0.4,
 	FacingTurnRateWalk = 10, -- rad/s, the fastest the body can turn
@@ -92,10 +95,8 @@ Tuning.Footing = {
 	StepTimeSprint = 0.2, -- swing duration at sprint speed
 	MaxStepReach = 2.3, -- planar distance from the hip (projected to landing time) a foot may land
 	StepUpMax = 1.3, -- highest step up onto a surface
-	StepUpAtSprint = 0.5, -- highest step up while running at trip speed (the crate top is 1.0)
 	StepDownMax = 1.6,
-	FlightTrigger = 1.6, -- a planted foot this far from its hip may leave while the other is still swinging (a run)
-	StepTrigger = 0.3, -- planted foot error from its ideal spot that starts a step while moving
+	StepTrigger = 0.45, -- planted foot error from its ideal spot that starts a step while moving
 	SettleTrigger = 0.3, -- error that starts a tidy-up step while standing
 	StanceLead = 0.5, -- landing lead ahead of the projected hip, as a fraction of travel during the swing
 	MaxLead = 1.8,

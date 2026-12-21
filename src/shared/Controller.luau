@@ -277,16 +277,6 @@ local function updateSupport(state: State)
 	end
 	-- A foot in flight is support about to arrive; only a robot with nothing planted in reach and nothing
 	-- swinging (every landing refused) is unsupported.
-	-- Both feet swinging in a run is brief, normal flight: it counts as one foot's worth of support.
-	local stepping = 0
-	for _, foot in state.feet do
-		if foot.state == "Stepping" then
-			stepping += 1
-		end
-	end
-	if reachable == 0 and stepping == 2 then
-		reachable = 1
-	end
 	state.supported = reachable > 0 or inFlight
 	if reachable >= 2 then
 		state.support = 1
@@ -340,9 +330,6 @@ local function landingQuery(state: State, desired: Vector3, hip: Vector3, reach:
 		reach = reach,
 		along = state.facing,
 		pullBack = travel,
-		-- A sprinting foot cannot plant on something a stride-length swing could not lift over: it is aimed at
-		-- the floor, and the swing meets the low obstacle's face instead (the trip).
-		stepUp = if state.velocity.Magnitude >= Balance.TripMinSpeed then FootTuning.StepUpAtSprint else nil,
 	}
 end
 
@@ -377,22 +364,14 @@ local function startGaitStep(self: Controller, moving: boolean)
 			errors[index] = Footing.planarDistance(foot.position, hip)
 		end
 	end
-	-- One foot in the air at a time, except in a run: a planted foot that has nearly run out of leg leaves while
-	-- the other is still swinging (never during a catch step), so no foot is left behind further than it reaches.
-	local airborne = false
+	-- One foot in the air at a time.
 	for _, foot in state.feet do
-		if foot.state == "Recovering" then
+		if foot.state ~= "Planted" then
 			state.nextPlant = foot.target
 			return
-		elseif foot.state ~= "Planted" then
-			airborne = true
-			state.nextPlant = foot.target
 		end
 	end
-	if airborne and math.max(errors[1], errors[2]) < FootTuning.FlightTrigger then
-		return
-	end
-	local trigger = if airborne then FootTuning.FlightTrigger elseif moving then FootTuning.StepTrigger else FootTuning.SettleTrigger
+	local trigger = if moving then FootTuning.StepTrigger else FootTuning.SettleTrigger
 	local choice = if errors[1] >= errors[2] then 1 else 2
 	if choice == state.lastStepped and errors[3 - choice] > trigger then
 		choice = 3 - choice

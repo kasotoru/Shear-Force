@@ -85,11 +85,15 @@ function Locomotion.step(velocity: Vector3, desired: Vector3, grip: number, dt: 
 		local travel = velocity / speed
 		local along = held:Dot(travel)
 		local turning = desiredMagnitude >= speed - 1e-3
+		-- A sprinting body is heavy: it redirects less and sheds more speed in a turn than a walking one.
+		local heavy = Locomotion.speedFraction(speed)
+		local authority = Movement.TurnAuthority + (Movement.TurnAuthoritySprint - Movement.TurnAuthority) * heavy
+		local keep = Movement.TurnSpeedKeep + (Movement.TurnSpeedKeepSprint - Movement.TurnSpeedKeep) * heavy
 		local wanted = held
 		if turning and along < 0 then
-			wanted = held - travel * (along * (1 - Movement.TurnSpeedKeep))
+			wanted = held - travel * (along * (1 - keep))
 		end
-		local limit = grip * Movement.TurnAuthority
+		local limit = grip * authority
 		heldApplied = if wanted.Magnitude > limit then wanted.Unit * limit else wanted
 	end
 	local newVelocity = velocity + (free + heldApplied) * dt

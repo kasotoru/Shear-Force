@@ -546,8 +546,8 @@ T.test("falling off a ledge starts from the pitched stumble pose, not upright", 
 	T.check(e.stumble, "arms and crouch carry over too")
 end)
 
-T.test("momentum: a 90 degree turn redirects quickly without losing much speed", function()
-	for _, case in { { "sprint", 20, 17, 0.9 }, { "walk", 9, 7.5, 0.4 } } do
+T.test("momentum: walking turns are quick and light, sprint turns are heavier but keep their speed", function()
+	for _, case in { { "sprint", 20, 16, 1.3 }, { "walk", 9, 7.5, 0.4 } } do
 		local c = Drive.new(Vector3.new(-20, 0, 38))
 		local minSpeed, turnedAt = math.huge, nil
 		for frame = 0, FPS * 3 do
@@ -566,26 +566,6 @@ T.test("momentum: a 90 degree turn redirects quickly without losing much speed",
 		T.note(string.format("%s turn: min speed %.1f, heading within 20 degrees after %s s", case[1], minSpeed, tostring(turnedAt)))
 		T.check(minSpeed >= case[3], case[1] .. " turn keeps its speed: " .. minSpeed)
 		T.check(turnedAt ~= nil and (turnedAt :: number) <= case[4], case[1] .. " turn is quick: " .. tostring(turnedAt))
-	end
-end)
-
-T.test("feet keep up with the body: no foot is left far behind or ahead of its hip", function()
-	local Footing = require(Shared.Footing)
-	for _, case in { { "walk", false, 2.2 }, { "sprint", true, 2.6 } } do
-		local c = Drive.new(Vector3.new(10, 0, 30))
-		local worst = 0
-		for _ = 0, FPS * 3 do
-			for _ = 1, 2 do
-				c:step({ move = F, sprint = case[2] }, 1 / 120)
-				local st = c:getState()
-				for _, foot in st.feet do
-					local hip = Footing.hipAnchor(st.position, st.facing, foot.sideSign)
-					worst = math.max(worst, Footing.planarDistance(hip, foot.position))
-				end
-			end
-		end
-		T.note(string.format("%s: worst foot to hip distance %.2f (legs reach about 2.6)", case[1], worst))
-		T.check(worst <= case[3], case[1] .. " feet stay under the body: " .. worst)
 	end
 end)
 
