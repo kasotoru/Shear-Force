@@ -568,3 +568,40 @@ T.test("momentum: a 90 degree turn redirects quickly without losing much speed",
 		T.check(turnedAt ~= nil and (turnedAt :: number) <= case[4], case[1] .. " turn is quick: " .. tostring(turnedAt))
 	end
 end)
+
+T.test("feet keep up with the body: no foot is left far behind or ahead of its hip", function()
+	local Footing = require(Shared.Footing)
+	for _, case in { { "walk", false, 2.2 }, { "sprint", true, 2.6 } } do
+		local c = Drive.new(Vector3.new(10, 0, 30))
+		local worst = 0
+		for _ = 0, FPS * 3 do
+			for _ = 1, 2 do
+				c:step({ move = F, sprint = case[2] }, 1 / 120)
+				local st = c:getState()
+				for _, foot in st.feet do
+					local hip = Footing.hipAnchor(st.position, st.facing, foot.sideSign)
+					worst = math.max(worst, Footing.planarDistance(hip, foot.position))
+				end
+			end
+		end
+		T.note(string.format("%s: worst foot to hip distance %.2f (legs reach about 2.6)", case[1], worst))
+		T.check(worst <= case[3], case[1] .. " feet stay under the body: " .. worst)
+	end
+end)
+
+T.test("stumble transition is smooth: the blend rises over its time, not in one step", function()
+	local c = Drive.new(LANE)
+	local previous, largest, sawPartial = 0, 0, false
+	Drive.run(c, 3, FPS, function(t, st)
+		local b = st.stumbleBlend
+		largest = math.max(largest, math.abs(b - previous))
+		previous = b
+		if b > 0.05 and b < 0.95 then
+			sawPartial = true
+		end
+		return if t < 1.5 then F else CUT_RIGHT, true
+	end)
+	T.check(c:getState().counters.stumbles >= 1, "a stumble happened")
+	T.check(sawPartial, "the blend passed through partial values")
+	T.check(largest <= 1 / (Tuning.Balance.StumbleBlendIn * FPS) + 1e-6 + 0.01, "no frame jumps the blend: " .. largest)
+end)

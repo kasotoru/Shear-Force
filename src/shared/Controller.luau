@@ -86,6 +86,7 @@ export type State = {
 	position: Vector3, -- planar body centre; Y is the smoothed support height (sole level)
 	velocity: Vector3,
 	facing: Vector3,
+	stumbleBlend: number, -- 0 upright .. 1 fully stumbling; eases in and out so the change of state is not a snap
 	turnRate: number, -- facing turn speed (rad/s, positive = left)
 	bank: number, -- smoothed roll into the turn (radians, positive = leaning left); visual only
 	lean: Vector3,
@@ -152,6 +153,7 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		position = Vector3.new(position.X, groundY, position.Z),
 		velocity = ZERO,
 		facing = planar(facing).Unit,
+		stumbleBlend = 0,
 		turnRate = 0,
 		bank = 0,
 		lean = ZERO,
@@ -275,6 +277,16 @@ local function updateSupport(state: State)
 	end
 	-- A foot in flight is support about to arrive; only a robot with nothing planted in reach and nothing
 	-- swinging (every landing refused) is unsupported.
+	-- Both feet swinging in a run is brief, normal flight: it counts as one foot's worth of support.
+	local stepping = 0
+	for _, foot in state.feet do
+		if foot.state == "Stepping" then
+			stepping += 1
+		end
+	end
+	if reachable == 0 and stepping == 2 then
+		reachable = 1
+	end
 	state.supported = reachable > 0 or inFlight
 	if reachable >= 2 then
 		state.support = 1
@@ -328,6 +340,9 @@ local function landingQuery(state: State, desired: Vector3, hip: Vector3, reach:
 		reach = reach,
 		along = state.facing,
 		pullBack = travel,
+		-- A sprinting foot cannot plant on something a stride-length swing could not lift over: it is aimed at
+		-- the floor, and the swing meets the low obstacle's face instead (the trip).
+		stepUp = if state.velocity.Magnitude >= Balance.TripMinSpeed then FootTuning.StepUpAtSprint else nil,
 	}
 end
 
@@ -362,14 +377,22 @@ local function startGaitStep(self: Controller, moving: boolean)
 			errors[index] = Footing.planarDistance(foot.position, hip)
 		end
 	end
-	-- One foot in the air at a time.
+	-- One foot in the air at a time, except in a run: a planted foot that has nearly run out of leg leaves while
+	-- the other is still swinging (never during a catch step), so no foot is left behind further than it reaches.
+	local airborne = false
 	for _, foot in state.feet do
-		if foot.state ~= "Planted" then
+		if foot.state == "Recovering" then
 			state.nextPlant = foot.target
 			return
+		elseif foot.state ~= "Planted" then
+			airborne = true
+			state.nextPlant = foot.target
 		end
 	end
-	local trigger = if moving then FootTuning.StepTrigger else FootTuning.SettleTrigger
+	if airborne and math.max(errors[1], errors[2]) < FootTuning.FlightTrigger then
+		return
+	end
+	local trigger = if airborne then FootTuning.FlightTrigger elseif moving then FootTuning.StepTrigger else FootTuning.SettleTrigger
 	local choice = if errors[1] >= errors[2] then 1 else 2
 	if choice == state.lastStepped and errors[3 - choice] > trigger then
 		choice = 3 - choice
@@ -568,6 +591,11 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 		move = move.Unit
 	end
 	local hasInput = move.Magnitude > 1e-3
+	-- Everything a stumble changes is eased in by this blend (and out again), not switched on at the threshold.
+	local blendTime = if stumbling then Balance.StumbleBlendIn else Balance.StumbleBlendOut
+	local blendStep = dt / blendTime
+	state.stumbleBlend += math.clamp((if stumbling then 1 else 0) - state.stumbleBlend, -blendStep, blendStep)
+	local blend = state.stumbleBlend
 	local targetSpeed = if input.sprint then Movement.SprintSpeed else Movement.WalkSpeed
 	local desired = planar(move) * targetSpeed
 
@@ -575,18 +603,24 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	local speed = state.velocity.Magnitude
 	local grip = Locomotion.grip(speed, state.support)
 	local excess: Vector3
+	grip *= 1 + (Balance.StumbleGripFactor - 1) * blend
 	if stumbling then
-		grip *= Balance.StumbleGripFactor
 		-- The legs are busy catching: velocity responds less, and released input coasts instead of braking hard.
-		local result =
-			Locomotion.step(state.velocity, desired, grip, dt, Balance.StumbleControl, if hasInput then nil else Balance.StumbleCoastDecel)
+		local result = Locomotion.step(
+			state.velocity,
+			desired,
+			grip,
+			dt,
+			1 + (Balance.StumbleControl - 1) * blend,
+			if hasInput then nil else Balance.StumbleCoastDecel
+		)
 		state.velocity = result.velocity
 		excess = result.excess
 		if excess.Magnitude > 1e-3 then
 			state.demandReason = "input beyond grip during a stumble"
 		end
 	else
-		local result = Locomotion.step(state.velocity, desired, grip, dt, 1)
+		local result = Locomotion.step(state.velocity, desired, grip, dt, 1 + (Balance.StumbleControl - 1) * blend)
 		state.velocity = result.velocity
 		excess = result.excess
 		if excess.Magnitude > 1e-3 then
@@ -598,10 +632,11 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 
 	-- Lean: momentum the feet could not hold carries the body the other way.
 	state.lean -= excess * (Balance.LeanPerExcess * dt)
+	-- Upright lean decays; a stumbling body tips. The rate slides between the two instead of jumping.
 	if stumbling then
-		state.lean *= math.exp(Balance.TipGrowth * dt)
+		state.lean *= math.exp((-Balance.UprightDecay + (Balance.TipGrowth + Balance.UprightDecay) * blend) * dt)
 	elseif state.support >= Movement.SingleSupportGrip then
-		state.lean *= math.exp(-Balance.UprightDecay * dt)
+		state.lean *= math.exp(-Balance.UprightDecay * (1 - blend) * dt)
 	end
 	if not state.supported then
 		state.lean += travelDirection(state) * (Balance.UnsupportedLeanRate * dt)
@@ -613,10 +648,8 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	local speedFraction = Locomotion.speedFraction(speed)
 	local maxTurn = Movement.FacingTurnRateWalk + (Movement.FacingTurnRateSprint - Movement.FacingTurnRateWalk) * speedFraction
 	local turnAccel = Movement.FacingTurnAccelWalk + (Movement.FacingTurnAccelSprint - Movement.FacingTurnAccelWalk) * speedFraction
-	if stumbling then
-		maxTurn *= 0.5
-		turnAccel *= 0.5
-	end
+	maxTurn *= 1 - 0.5 * blend
+	turnAccel *= 1 - 0.5 * blend
 	state.facing, state.turnRate = Locomotion.turnSpring(
 		state.facing,
 		if hasInput then move else nil,

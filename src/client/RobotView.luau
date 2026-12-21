@@ -174,7 +174,7 @@ local function uprightPose(
 	local leanMagnitude = state.lean.Magnitude
 	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(state.lean.Unit) else right
 	local tilt = math.min(leanMagnitude * Tuning.Balance.TorsoPitchPerLean, 0.9)
-	local crouch = if state.mode == "Stumble" then 0.25 else 0
+	local crouch = 0.25 * state.stumbleBlend
 	if options then
 		tiltAxis = options.tiltAxis or tiltAxis
 		tilt = options.tilt or tilt
@@ -204,7 +204,7 @@ local function uprightPose(
 	-- Arms: counter-swing with the stride; flail outward while stumbling.
 	local speed = state.velocity.Magnitude
 	local swing = math.sin(self.phase) * math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1) * 0.9
-	local flail = if state.mode == "Stumble" then 0.9 + 0.2 * math.sin(self.phase * 3) else 0.08
+	local flail = 0.08 + (0.9 + 0.2 * math.sin(self.phase * 3) - 0.08) * state.stumbleBlend
 	if options and options.flail then
 		flail = options.flail
 	end

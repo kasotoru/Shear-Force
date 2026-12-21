@@ -101,6 +101,7 @@ export type LandingQuery = {
 	reach: number,
 	along: Vector3, -- planar unit direction the foot points (footprint probes)
 	pullBack: Vector3, -- planar unit direction used to search shorter/longer candidates
+	stepUp: number?, -- highest step up this landing may make (default Footing.StepUpMax)
 }
 
 -- Choose a valid landing near query.desired. Returns the landing or nil with a reason.
@@ -114,7 +115,7 @@ function Footing.findLanding(world: World.World, query: LandingQuery): (Vector3?
 		if distance > query.reach then
 			candidate = query.hip + Vector3.new(fromHip.X, 0, fromHip.Z).Unit * query.reach
 		end
-		local y = probeFootprint(world, candidate.X, candidate.Z, query.along, query.supportY + Foot.StepUpMax)
+		local y = probeFootprint(world, candidate.X, candidate.Z, query.along, query.supportY + (query.stepUp or Foot.StepUpMax))
 		if y == nil then
 			reason = "no flat ground under the foot"
 		elseif y < query.supportY - Foot.StepDownMax then
