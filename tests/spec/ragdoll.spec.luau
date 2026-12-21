@@ -3,20 +3,22 @@
 
 local Tuning = require(Shared.Tuning)
 
-local B, N = Drive.BACK, Drive.NONE
+local N = Drive.NONE
 local LANE = Vector3.new(20, 0, 30)
+local CUT = Vector3.new(0.7071, 0, 0.7071)
 local FPS = 60
 
 -- A controller on the first frame of a fall on open floor (where the view would attach the ragdoll).
 local function fallen(existing)
-	local c = existing or Drive.new(LANE)
+	-- Sprint at the crate and cut away after the trip: with stumbles starting at 1.2 lean this is the reliable fall.
+	local c = existing or Drive.new()
 	local start = c:getState().time
-	for frame = 0, FPS * 5 do
-		local t = frame / FPS
+	local baseTrips = c:getState().counters.trips
+	for _ = 0, FPS * 5 do
 		T.check(c:getState().time - start < 6, "it keeps running")
 		for _ = 1, 2 do
 			c:step({
-				move = if t < 1.5 then Drive.FORWARD elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else Drive.FORWARD,
+				move = if c:getState().counters.trips > baseTrips then CUT else Drive.FORWARD,
 				sprint = true,
 			}, 1 / 120)
 		end

@@ -73,7 +73,7 @@ T.test("sprint: the same sharp cut that is safe at walk stumbles at sprint", fun
 	T.check(walk:getState().counters.stumbles == 0, "walk cut is held")
 
 	local sprint = Drive.new(LANE)
-	local trace = Drive.run(sprint, 2.2, FPS, function(t)
+	local trace = Drive.run(sprint, 3, FPS, function(t)
 		return if t < 1.5 then F else CUT_RIGHT, true
 	end)
 	Drive.describe("sprint cut", sprint, trace)
@@ -110,36 +110,22 @@ T.test("recovery: easing off or steering with a sprint-cut stumble saves it; ove
 	end)
 	T.check(steered:getState().counters.stumbles >= 1 and steered:getState().counters.falls == 0, "steering with the fall saves it")
 
-	-- Reversing again and again keeps tipping the robot: the legs catch it a few times, then run out.
-	local held = Drive.new(LANE)
-	local heldTrace = Drive.run(held, 4, FPS, function(t)
-		return if t < 1.5 then F elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else F, true
+	-- A trip followed by cutting away keeps tipping the robot: the legs catch it a few times, then run out.
+	local held = Drive.new()
+	local heldTrace = Drive.run(held, 4, FPS, function(_t, st)
+		return if st.counters.trips > 0 then CUT_RIGHT else F, true
 	end)
 	Drive.describe("cut held", held, heldTrace)
 	T.check(held:getState().counters.catches >= 2, "overcommitting keeps catching: " .. held:getState().counters.catches)
 	T.check(held:getState().counters.falls == 1, "and then tips over")
 	T.check(string.find(held:getState().lastReason, "legs overworked", 1, true) ~= nil, "reason: " .. held:getState().lastReason)
 
-	-- A 135 degree cut at sprint starts a stumble (the sprint threshold is 0.7).
+	-- A 135 degree cut at sprint starts a stumble (the sprint threshold is 1.05).
 	local side = Drive.new(LANE)
 	Drive.run(side, 3, FPS, function(t)
 		return if t < 1.5 then F else CUT_RIGHT, true
 	end)
 	T.check(side:getState().counters.stumbles >= 1, "a sharp cut at sprint stumbles")
-
-	-- A held reversal asks for more than the legs can catch: it tips over by itself.
-	local reversed = Drive.new(LANE)
-	local reversedTrace = Drive.run(reversed, 3.5, FPS, function(t)
-		return if t < 1.5 then F elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else F, true
-	end)
-	Drive.describe("reversal held", reversed, reversedTrace)
-	T.check(reversed:getState().counters.falls == 1, "a held sprint reversal falls")
-	T.check(reversed:getState().mode == "Fallen", "lying down")
-	local reason = reversed:getState().lastReason
-	T.check(
-		string.find(reason, "tipped past what the legs can catch", 1, true) ~= nil or string.find(reason, "legs overworked", 1, true) ~= nil,
-		"reason: " .. reason
-	)
 end)
 
 T.test("recovery: a careful player can walk out of a stumble without stopping", function()
@@ -173,7 +159,7 @@ T.test("recovery: a careful player can walk out of a stumble without stopping", 
 	walkOut("steer into the fall", CUT_RIGHT, function(s)
 		return if s.lean.Magnitude > 0.01 then s.lean.Unit else s.velocity.Unit
 	end)
-	walkOut("walk on after a reversal", B, function(s)
+	walkOut("walk on after a cut the other way", CUT_LEFT, function(s)
 		return s.velocity.Unit
 	end)
 end)
@@ -199,7 +185,7 @@ T.test("stumble end does not depend on what the player does: a caught trip recov
 	end
 end)
 
-T.test("recovery: one reversal tap recovers, repeated reversals fall", function()
+T.test("recovery: a short reversal tap is absorbed without a stumble, and repeated taps only build lean", function()
 	local tap = Drive.new(LANE)
 	Drive.run(tap, 3.5, FPS, function(t)
 		if t < 1.5 then
@@ -207,7 +193,7 @@ T.test("recovery: one reversal tap recovers, repeated reversals fall", function(
 		end
 		return if t < 1.8 then B else N, t < 1.8
 	end)
-	T.check(tap:getState().counters.stumbles >= 1, "tap stumbles")
+	T.check(tap:getState().counters.stumbles == 0, "a tap is not enough to stumble")
 	T.check(tap:getState().counters.falls == 0, "tap recovers")
 
 	local repeated = Drive.new(LANE)
@@ -218,8 +204,8 @@ T.test("recovery: one reversal tap recovers, repeated reversals fall", function(
 		return if math.floor((t - 1.0) / 0.5) % 2 == 0 then B else F, true
 	end)
 	Drive.describe("repeated reversals", repeated, trace)
-	T.check(repeated:getState().counters.falls == 1, "repeated reversals fall")
-	T.check(string.find(repeated:getState().lastReason, "reversal", 1, true) ~= nil, "reason names the reversal")
+	T.check(trace.maxLean > 0.8, "repeated reversals build real lean: " .. trace.maxLean)
+	T.check(repeated:getState().counters.falls == 0, "but the legs hold it")
 end)
 
 T.test("crate: a slow approach steps onto the top with a good plant", function()
@@ -365,9 +351,10 @@ T.test("fall, get up and reset beside the crate restore a clean, responsive stan
 end)
 
 T.test("get up is refused while too soon, then accepted", function()
-	local c = Drive.new(LANE)
-	Drive.run(c, 3.5, FPS, function(t)
-		return if t < 1.5 then F elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else F, true
+	-- Sprint into the crate, trip, then cut away: the one reliable way to fall now that stumbles start at 1.2.
+	local c = Drive.new()
+	Drive.run(c, 4, FPS, function(_t, st)
+		return if st.counters.trips > 0 then CUT_RIGHT else F, true
 	end)
 	T.check(c:getState().mode == "Fallen", "fallen")
 	-- Press immediately on settling: may be too soon.
@@ -431,15 +418,21 @@ T.test("frame-rate parity: the same inputs give the same events at 30, 60 and 14
 	end
 end)
 
-T.test("stumbling cannot go on forever: sustained hard sprint turning always ends in a fall", function()
-	for _, period in { 0.6, 0.9 } do
-		local c = Drive.new(Vector3.new(0, 0, 38))
-		local trace = Drive.run(c, 12, FPS, function(t)
-			return if math.floor(t / period) % 2 == 0 then F else CUT_RIGHT, true
+T.test("stumbling cannot go on forever: a trip followed by hard cuts always ends in a fall", function()
+	for _, period in { 0.5, 0.8 } do
+		local c = Drive.new()
+		local tripped = nil
+		local trace = Drive.run(c, 10, FPS, function(t, st)
+			if st.counters.trips == 0 then
+				return F, true
+			end
+			tripped = tripped or t
+			local right = math.floor((t - tripped) / period) % 2 == 0
+			return if right then CUT_RIGHT else CUT_LEFT, true
 		end)
-		Drive.describe("sprint, hard cut every " .. period .. " s", c, trace)
+		Drive.describe("trip then cuts every " .. period .. " s", c, trace)
 		T.check(c:getState().counters.falls >= 1, "fell with a " .. period .. " s rhythm")
-		T.check((trace.firstFallAt :: number) < 6, "within a few seconds: " .. tostring(trace.firstFallAt))
+		T.check((trace.firstFallAt :: number) < (tripped :: number) + 5, "within a few seconds: " .. tostring(trace.firstFallAt))
 	end
 	-- Sprint circles cannot stumble forever either: any stumble they start ends or falls within the backstop.
 	for _, rate in { 1.5, 3 } do
@@ -456,18 +449,13 @@ T.test("stumbling cannot go on forever: sustained hard sprint turning always end
 end)
 
 T.test("leg strain recovers while steady, so separate stumbles are each survivable", function()
-	local c = Drive.new(LANE)
-	-- Run, cut once, ease off, stand a while; repeat, alternating direction to stay in the open.
+	local c = Drive.new()
+	-- Sprint at the crate (trip), ease off and stand a while; then sprint back at it from the other side.
 	Drive.run(c, 24, FPS, function(t)
 		local cycle = t % 6
 		local round = math.floor(t / 6)
-		local run = if round % 2 == 0 then F else B
-		local cut = if round % 2 == 0 then CUT_RIGHT else CUT_LEFT
-		if cycle < 1.5 then
-			return run, true
-		end
-		if cycle < 1.9 then
-			return cut, true
+		if cycle < 3 then
+			return if round % 2 == 0 then F else B, true
 		end
 		return N, false
 	end)
@@ -482,12 +470,12 @@ T.test("leg strain recovers while steady, so separate stumbles are each survivab
 end)
 
 T.test("falling over is continuous with the stumble and takes a readable moment", function()
-	local c = Drive.new(LANE)
+	local c = Drive.new()
 	local settledAt = nil
 	local fallAt = nil
 	local firstFall = nil
-	local inputFn = function(t)
-		return if t < 1.5 then F elseif math.floor((t - 1.5) / 0.6) % 2 == 0 then B else F, true
+	local inputFn = function(_t)
+		return if c:getState().counters.trips > 0 then CUT_RIGHT else F, true
 	end
 	local fixedFrames = 0
 	for frame = 0, 60 * 5 - 1 do
