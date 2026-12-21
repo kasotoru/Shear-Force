@@ -1,0 +1,241 @@
+--!strict
+-- Graybox robot presentation. Every limb is an anchored, non-colliding, non-queryable primitive posed each
+-- frame from Controller state, so the gait never fights the movement owner: collision is the logical body
+-- cylinder in Controller, drawn here only as an optional debug outline.
+--
+-- Upright and Stumble: pelvis over the support height, torso pitched toward the lean, legs solved with
+-- two-bone IK to the simulated foot contacts, arms counter-swinging (and flailing out while stumbling).
+-- Fallen and GettingUp: the upright pose rotated rigidly about the support point along the fall direction.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("ShearForce")
+local Tuning = require(Shared:WaitForChild("Tuning"))
+local Controller = require(Shared:WaitForChild("Controller"))
+
+local Rig = Tuning.Rig
+local MODEL_NAME = "ShearForceRobot"
+local UP = Vector3.new(0, 1, 0)
+
+local RobotView = {}
+RobotView.__index = RobotView
+
+export type RobotView = typeof(setmetatable(
+	{} :: {
+		model: Model,
+		parts: { [string]: BasePart },
+		order: { BasePart },
+		names: { string },
+		collider: BasePart,
+		phase: number,
+	},
+	RobotView
+))
+
+local BODY_COLOR = Color3.fromRGB(196, 200, 206)
+local LIMB_COLOR = Color3.fromRGB(120, 126, 136)
+local ACCENT_LEFT = Color3.fromRGB(70, 140, 220)
+local ACCENT_RIGHT = Color3.fromRGB(230, 120, 60)
+
+local function makePart(model: Model, name: string, size: Vector3, color: Color3, shape: Enum.PartType?): Part
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Size = size
+	part.Color = color
+	part.Material = Enum.Material.SmoothPlastic
+	part.Shape = shape or Enum.PartType.Block
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.CanTouch = false
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	part.Parent = model
+	return part
+end
+
+function RobotView.removeStale()
+	local stale = workspace:FindFirstChild(MODEL_NAME)
+	if stale then
+		stale:Destroy()
+	end
+end
+
+function RobotView.new(): RobotView
+	RobotView.removeStale()
+	local model = Instance.new("Model")
+	model.Name = MODEL_NAME
+	local parts: { [string]: BasePart } = {}
+	local thick = Rig.LegThickness
+	parts.Pelvis = makePart(model, "Pelvis", Rig.PelvisSize, LIMB_COLOR)
+	parts.Torso = makePart(model, "Torso", Rig.TorsoSize, BODY_COLOR)
+	parts.Head = makePart(model, "Head", Rig.HeadSize, BODY_COLOR)
+	parts.Visor = makePart(model, "Visor", Vector3.new(Rig.HeadSize.X * 0.8, 0.25, 0.1), Color3.fromRGB(40, 220, 255))
+	parts.Visor.Material = Enum.Material.Neon
+	parts.LeftArm = makePart(model, "LeftArm", Rig.ArmSize, ACCENT_LEFT)
+	parts.RightArm = makePart(model, "RightArm", Rig.ArmSize, ACCENT_RIGHT)
+	for _, side in { "Left", "Right" } do
+		local color = if side == "Left" then ACCENT_LEFT else ACCENT_RIGHT
+		parts[side .. "Thigh"] = makePart(model, side .. "Thigh", Vector3.new(thick, thick, Rig.ThighLength), LIMB_COLOR)
+		parts[side .. "Shin"] = makePart(model, side .. "Shin", Vector3.new(thick, thick, Rig.ShinLength), LIMB_COLOR)
+		parts[side .. "Foot"] = makePart(model, side .. "Foot", Rig.FootSize, color)
+	end
+	local collider: BasePart = makePart(
+		model,
+		"BodyCollider",
+		Vector3.new(Rig.BodyHeight - Rig.BodyClearance, Rig.BodyRadius * 2, Rig.BodyRadius * 2),
+		Color3.fromRGB(255, 60, 60),
+		Enum.PartType.Cylinder
+	)
+	collider.Transparency = 1
+	model.PrimaryPart = parts.Pelvis
+	model.Parent = workspace
+
+	local names = {}
+	local order = {}
+	for name, part in parts do
+		table.insert(names, name)
+		table.insert(order, part)
+	end
+	table.insert(names, "BodyCollider")
+	table.insert(order, collider)
+	return setmetatable({ model = model, parts = parts, order = order, names = names, collider = collider, phase = 0 }, RobotView)
+end
+
+function RobotView.setColliderVisible(self: RobotView, visible: boolean)
+	self.collider.Transparency = if visible then 0.75 else 1
+end
+
+-- CFrame for a box of length along its Z axis spanning a to b.
+local function segment(a: Vector3, b: Vector3, forwardHint: Vector3): CFrame
+	local mid = (a + b) * 0.5
+	local direction = b - a
+	if direction.Magnitude < 1e-4 then
+		return CFrame.new(mid)
+	end
+	local up = forwardHint
+	if math.abs(direction.Unit:Dot(up)) > 0.99 then
+		up = UP
+	end
+	return CFrame.lookAt(mid, b, up)
+end
+
+-- Two-bone IK: knee position for a leg from hip to ankle bending toward `bend`.
+local function solveKnee(hip: Vector3, ankle: Vector3, bend: Vector3): Vector3
+	local a, b = Rig.ThighLength, Rig.ShinLength
+	local toAnkle = ankle - hip
+	local d = math.clamp(toAnkle.Magnitude, 1e-3, a + b - 1e-3)
+	local dir = toAnkle.Unit
+	local along = (a * a - b * b + d * d) / (2 * d)
+	local height = math.sqrt(math.max(0, a * a - along * along))
+	local perpendicular = bend - dir * bend:Dot(dir)
+	if perpendicular.Magnitude < 1e-4 then
+		perpendicular = UP:Cross(dir)
+	end
+	return hip + dir * along + perpendicular.Unit * height
+end
+
+-- Upright pose in world space for a body at `base` (support point) with optional overrides.
+local function uprightPose(self: RobotView, state: Controller.State, base: Vector3, feetWorld: { Vector3 }?): { [string]: CFrame }
+	local facing = state.facing
+	local right = Vector3.new(-facing.Z, 0, facing.X)
+	local leanMagnitude = state.lean.Magnitude
+	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(state.lean.Unit) else right
+	local tilt = math.min(leanMagnitude * Tuning.Balance.TorsoPitchPerLean, 0.9)
+	local crouch = if state.mode == "Stumble" then 0.25 else 0
+	local pelvisPos = base + UP * (Rig.HipHeight - crouch)
+	local heading = CFrame.lookAt(pelvisPos, pelvisPos + facing)
+	local tiltRotation = CFrame.fromAxisAngle(tiltAxis, tilt)
+	local upper = CFrame.new(pelvisPos) * tiltRotation * (heading - heading.Position)
+
+	local pose: { [string]: CFrame } = {}
+	pose.Pelvis = upper
+	pose.Torso = upper * CFrame.new(0, Rig.PelvisSize.Y * 0.5 + Rig.TorsoSize.Y * 0.5, 0)
+	local headCFrame = pose.Torso * CFrame.new(0, Rig.TorsoSize.Y * 0.5 + Rig.HeadSize.Y * 0.5 + 0.05, 0)
+	pose.Head = headCFrame
+	pose.Visor = headCFrame * CFrame.new(0, 0.1, -Rig.HeadSize.Z * 0.5 - 0.02)
+
+	-- Arms: counter-swing with the stride; flail outward while stumbling.
+	local speed = state.velocity.Magnitude
+	local swing = math.sin(self.phase) * math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1) * 0.9
+	local flail = if state.mode == "Stumble" then 0.9 + 0.2 * math.sin(self.phase * 3) else 0.08
+	for _, sideSign in { -1, 1 } do
+		local name = if sideSign < 0 then "LeftArm" else "RightArm"
+		local shoulder = pose.Torso
+			* CFrame.new(sideSign * (Rig.TorsoSize.X * 0.5 + Rig.ArmSize.X * 0.5 + 0.05), Rig.TorsoSize.Y * 0.5 - 0.2, 0)
+		local rotation = CFrame.Angles(swing * sideSign, 0, flail * sideSign)
+		pose[name] = shoulder * rotation * CFrame.new(0, -Rig.ArmSize.Y * 0.5, 0)
+	end
+
+	-- Legs to the foot contacts.
+	for index, sideSign in { -1, 1 } do
+		local side = if sideSign < 0 then "Left" else "Right"
+		local sole = if feetWorld then feetWorld[index] else state.feet[index].position
+		local ankle = sole + UP * Rig.FootSize.Y
+		local hip = (upper * CFrame.new(sideSign * Rig.StanceHalfWidth, -Rig.PelvisSize.Y * 0.5, 0)).Position
+		local knee = solveKnee(hip, ankle, facing + UP * 0.1)
+		pose[side .. "Thigh"] = segment(hip, knee, facing)
+		pose[side .. "Shin"] = segment(knee, ankle, facing)
+		pose[side .. "Foot"] = CFrame.lookAt(sole + UP * (Rig.FootSize.Y * 0.5), sole + UP * (Rig.FootSize.Y * 0.5) + facing)
+	end
+
+	local colliderBase = base + UP * Rig.BodyClearance
+	local colliderLength = Rig.BodyHeight - Rig.BodyClearance
+	pose.BodyCollider = CFrame.new(colliderBase + UP * (colliderLength * 0.5)) * CFrame.Angles(0, 0, math.pi / 2)
+	return pose
+end
+
+local function rotateAbout(pose: { [string]: CFrame }, pivot: Vector3, rotation: CFrame)
+	local about = CFrame.new(pivot) * rotation * CFrame.new(-pivot)
+	for name, cframe in pose do
+		pose[name] = about * cframe
+	end
+end
+
+function RobotView.update(self: RobotView, state: Controller.State, dt: number)
+	local speed = state.velocity.Magnitude
+	-- Arm swing phase advances with distance travelled (one cycle per two strides, roughly).
+	self.phase = (self.phase + dt * (2 + speed * 0.9)) % (math.pi * 2)
+
+	local pose: { [string]: CFrame }
+	if state.mode == "Fallen" or state.mode == "GettingUp" then
+		local base: Vector3
+		local direction: Vector3
+		local angle: number
+		if state.mode == "Fallen" then
+			local fall = state.fall :: Controller.FallState
+			base, direction, angle = fall.pivot, fall.direction, fall.angle
+		else
+			local getUp = state.getUp :: Controller.GetUpState
+			local u = math.clamp(getUp.elapsed / Tuning.Fall.GetUpTime, 0, 1)
+			local eased = 1 - (1 - u) * (1 - u)
+			base, direction, angle = state.position, getUp.direction, getUp.fromAngle * (1 - eased)
+		end
+		local right = Vector3.new(-direction.Z, 0, direction.X)
+		local feetWorld = {
+			base - right * Rig.StanceHalfWidth,
+			base + right * Rig.StanceHalfWidth,
+		}
+		pose = uprightPose(self, state, base, feetWorld)
+		-- Lift the pivot slightly as the body goes flat so limbs rest on the surface rather than in it.
+		local lift = math.sin(angle) * (Rig.TorsoSize.Z * 0.5)
+		rotateAbout(pose, base, CFrame.fromAxisAngle(right, -angle))
+		for name, cframe in pose do
+			pose[name] = cframe + UP * lift
+		end
+	else
+		pose = uprightPose(self, state, state.position, nil)
+	end
+
+	local cframes = table.create(#self.order)
+	for index, name in self.names do
+		cframes[index] = pose[name] or self.order[index].CFrame
+	end
+	workspace:BulkMoveTo(self.order, cframes, Enum.BulkMoveMode.FireCFrameChanged)
+end
+
+function RobotView.destroy(self: RobotView)
+	self.model:Destroy()
+end
+
+return RobotView

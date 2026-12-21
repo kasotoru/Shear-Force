@@ -1,0 +1,9 @@
+# Shear-Force toolchain pin (https://github.com/rojo-rbx/rokit).
+# `rokit install` in the repository root installs these versions.
+# Versions match the sibling Game Dev checkout; actionlint is omitted because Shear-Force has no CI workflows yet.
+[tools]
+rojo = "rojo-rbx/rojo@7.7.1"
+StyLua = "JohnnyMorganz/StyLua@2.6.0"
+selene = "Kampfkarren/selene@0.32.0"
+luau-lsp = "JohnnyMorganz/luau-lsp@1.70.1"
+luau = "luau-lang/luau@0.748.0"

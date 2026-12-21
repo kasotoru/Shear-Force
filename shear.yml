@@ -1,0 +1,9 @@
+# Globals injected by tools/run_tests.py into tests/spec/*.spec.luau and tests/support/drive.luau.
+name: shear
+globals:
+  T:
+    any: true
+  Shared:
+    any: true
+  Drive:
+    any: true

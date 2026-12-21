@@ -1,0 +1,106 @@
+--!strict
+-- Planar velocity integration. Pure: no engine access beyond Vector3.
+--
+-- The requested velocity change is split into a "free" part (speeding up along the current travel
+-- direction) and a "held" part (turning, braking, reversing) that the feet must hold through friction.
+-- The held part is applied up to the current grip. Demand beyond grip is returned as `excess`: it does not
+-- change velocity, it pushes the body off balance, and Controller turns it into lean.
+--
+-- Easing off is safe: releasing all input, or only asking for less speed in the same direction, is a
+-- controlled stop that brakes as hard as the grip allows and never produces excess.
+
+local Tuning = require(script.Parent.Tuning)
+
+local Movement = Tuning.Movement
+
+local Locomotion = {}
+
+local ZERO = Vector3.new(0, 0, 0)
+local CONTROLLED_ALIGNMENT = 0.95
+
+function Locomotion.planar(v: Vector3): Vector3
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+function Locomotion.speedFraction(speed: number): number
+	return math.clamp(speed / Movement.SprintSpeed, 0, 1)
+end
+
+-- Grip (studs/s^2) at this speed with this support quality (1 = both feet planted).
+function Locomotion.grip(speed: number, supportFactor: number): number
+	local a = Locomotion.speedFraction(speed)
+	return (Movement.GripAtRest + (Movement.GripAtSprint - Movement.GripAtRest) * a) * supportFactor
+end
+
+export type StepResult = {
+	velocity: Vector3,
+	excess: Vector3, -- unheld acceleration demand (studs/s^2), in the direction the feet were asked to push
+	requested: Vector3, -- requested acceleration before grip
+}
+
+-- Advance planar velocity toward `desired` over dt. `accelScale` scales the acceleration and braking rates
+-- (stumbling robots control less); `brakeCap` optionally caps braking (the coast while easing off a stumble).
+function Locomotion.step(velocity: Vector3, desired: Vector3, grip: number, dt: number, accelScale: number, brakeCap: number?): StepResult
+	local delta = desired - velocity
+	local deltaMagnitude = delta.Magnitude
+	if deltaMagnitude < 1e-6 or dt <= 0 then
+		return { velocity = desired, excess = ZERO, requested = ZERO }
+	end
+
+	local speed = velocity.Magnitude
+	local desiredMagnitude = desired.Magnitude
+	local moving = speed > Movement.StopSpeed
+	local braking = moving and (desiredMagnitude < speed - 1e-3 or desired:Dot(velocity) < 0)
+	local rate = (if braking then Movement.Braking else Movement.Acceleration) * accelScale
+	if braking and brakeCap then
+		rate = math.min(rate, brakeCap)
+	end
+	local requested = delta.Unit * math.min(deltaMagnitude / dt, rate)
+
+	local free = requested
+	local held = ZERO
+	if moving then
+		local travel = velocity / speed
+		local along = requested:Dot(travel)
+		free = travel * math.max(0, along)
+		held = requested - free
+	end
+
+	local heldApplied = held
+	local excess = ZERO
+	local heldMagnitude = held.Magnitude
+	if heldMagnitude > grip then
+		heldApplied = held.Unit * grip
+		local controlled = desiredMagnitude < 1e-3 or (moving and desired.Unit:Dot(velocity / speed) > CONTROLLED_ALIGNMENT)
+		if not controlled then
+			excess = held - heldApplied
+		end
+	end
+
+	local newVelocity = velocity + (free + heldApplied) * dt
+	-- Never overshoot the request on a single tick.
+	if (desired - newVelocity):Dot(delta) < 0 then
+		newVelocity = desired
+	end
+	return { velocity = Locomotion.planar(newVelocity), excess = excess, requested = requested }
+end
+
+-- Rotate a planar unit facing toward `target` by at most maxAngle radians.
+function Locomotion.turnToward(facing: Vector3, target: Vector3, maxAngle: number): Vector3
+	if target.Magnitude < 1e-6 then
+		return facing
+	end
+	local goal = target.Unit
+	local cross = facing.Z * goal.X - facing.X * goal.Z -- positive: goal is clockwise from facing seen from above
+	local dot = math.clamp(facing:Dot(goal), -1, 1)
+	local angle = math.acos(dot)
+	if angle <= maxAngle then
+		return goal
+	end
+	local step = if cross >= 0 then maxAngle else -maxAngle
+	-- Rotation about +Y by -step keeps the sign convention of `cross`.
+	local c, s = math.cos(step), math.sin(step)
+	return Vector3.new(facing.X * c + facing.Z * s, 0, -facing.X * s + facing.Z * c).Unit
+end
+
+return Locomotion

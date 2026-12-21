@@ -4,21 +4,97 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-01/PROMPT.
 
 ## 1. Repository and workflow
 
-- Origin is `https://github.com/kasotoru/Shear-Force.git`. The inspected baseline was `main` at `f76df4a` with a title-only README. Verify the current branch, HEAD, status, and tracked files.
-- This is a separate Roblox project. Keep its sources and place in the Shear-Force workflow.
-- Edit on disk and keep Rojo on **34872**. **Do not use the Roblox Studio GUI, click Play, Run, or Start Server, or run a Studio playtest.** If a Studio-only change is needed, provide one self-contained Edit-mode Command Bar snippet and exactly three brief manual steps.
-- The intended Rojo layout is `src/shared` for tuning and testable movement logic, `src/server` for arena and robot lifecycle, and `src/client` for input, camera, and local feedback. Follow the active prompt and current sources.
+- Origin is `https://github.com/kasotoru/Shear-Force.git`. The original baseline was `main` at `f76df4a` with a title-only README. Pass 1 branch `claude/pass-01-movement` starts from `origin/codex/pass-01-handoff` at `17306be` (bootstrap docs), because the docs had not yet landed on `main`.
+- This is a separate Roblox project. Keep its sources and place in the Shear-Force workflow. Nothing here depends on TFM or Chassis Theory; the sibling `Game Dev` checkout was only read for its rokit pins and StyLua style.
+- Edit on disk and keep Rojo on **34872**. **Do not use the Roblox Studio GUI, click Play, Run, or Start Server, or run a Studio playtest.** If a Studio-only change is needed, provide one self-contained Edit-mode Command Bar snippet and exactly three brief manual steps. Pass 1 needs none.
+- Rojo layout: `src/shared` → `ReplicatedStorage.ShearForce` (tuning and the pure movement simulation), `src/server` → `ServerScriptService.ShearForce` (arena), `src/client` → `StarterPlayer.StarterPlayerScripts.ShearForceClient` (input, camera, robot view, debug). `default.project.json` also sets `Players.CharacterAutoLoads = false` and `StarterPlayer.EnableMouseLockOption = false` so the default character and Shift-lock do not compete with the robot.
 
 ## 2. Current task
 
-**Pass 1 is authorized and implementation is pending.** Build a single-player graybox with a controllable robot, momentum-based movement, procedural foot contacts, a low crate, and readable stumble, fall, and recovery behavior. Use intact legs for this pass. Hits, injuries, pickups, and throwing belong to later passes.
+**Pass 1 is implemented and awaiting Founder verification.** It is a single-player graybox with a controllable robot, momentum-based movement, procedural foot contacts, a low crate, and stumble, fall, and recovery behavior. Hits, injuries, pickups, and throwing belong to later passes. Stop here until the Founder has tested this slice.
 
-Planned keyboard controls are WASD for movement, mouse for camera, Left Shift for sprint, and Space for recovery when down. The prompt defines the acceptance checks.
+### Setup
+
+```powershell
+rokit install
+python tools/check.py
+rojo serve default.project.json --port 34872
+```
+
+Then connect the Rojo plugin in the Shear-Force place and play solo.
+
+### Controls
+
+WASD camera-relative movement · mouse orbits the camera (cursor locked; **M** frees it) · **Left Shift** sprint · **Space** get up when down · **R** reset to spawn · **F3** debug display. Bindings are `Tuning.Bindings`.
+
+### How it works
+
+- **One movement owner.** `Controller` (shared, pure Luau and Vector3) owns velocity, facing, lean, both feet, and the mode: `Upright`, `Stumble`, `Fallen`, or `GettingUp`. The client steps it through `FixedStep` at 120 Hz whatever the frame rate, then poses the robot and camera.
+- **Velocity.** `Locomotion` moves planar velocity toward the camera-relative intent with time-based acceleration (30) and braking (45). Speeding up along the travel direction is free. Turning, braking, and reversing must be held by **grip**, which falls from 60 at rest to 12 at sprint and scales with support (single support 0.8, no reachable support 0.4). Releasing input, or asking for less speed in the same direction, is a controlled stop that never adds lean.
+- **Lean.** Demand beyond grip becomes lean in the direction momentum carries the body. Lean also comes from trips, body impacts, and missing support. While upright it decays. At 0.35 a stumble starts; at 1.0 the robot falls.
+- **Feet.** `Footing` keeps each foot `Planted`, `Stepping`, or `Recovering`. Landings come from the hip projected to landing time plus a lead, and are validated against the `World`: flat ground under the whole foot, step-up of 1.3 or less, step-down of 1.6 or less, and within reach (2.3). The swing arc is planned at lift-off from the ground profile under the path. A foot can only lift `LiftRate × swing time`, so a short sprint swing cannot clear the crate the way a walking swing can. Swinging feet are retargeted toward the moving body each tick, and each tick's swing segment is swept against the arena. A hit on a face below its top edge **catches** the foot. Above 11 studs/s that is a **trip**; below it, a scuff.
+- **Stumble.** The torso pitches toward the lean, arms flail, and up to 3 quick catch steps (0.18 s) aim toward the lean, each removing 0.4 lean when it lands. A stumble ends only when lean is under 0.15 **and** the player is no longer fighting it. Easing off coasts instead of braking hard. Steering with the fall produces no unheld demand. Fighting the fall, having no reachable catch foothold, or outlasting the 1.1 s recovery window ends in a fall. After a recovery the robot is **shaken** for 1.5 s: catches are weaker and the stumble threshold is lower, so back-to-back overcommits compound.
+- **Fall and get-up.** A constrained knockdown tips the body about its support point (θ'' = 22·sin θ) along the lean, slides with friction, stops against walls and crate sides, bounces once, and props up short of flat when it lands across the crate. Space after 0.8 s searches for a stand spot: flat ground under both feet, the leg volume clear (so never inside the crate), and the body cylinder clear, trying rings at 1, 2, and 3 studs when the spot under the body is blocked. The 0.6 s get-up ends in a fresh stance: velocity, lean, swing targets, and stumble state are cleared.
+- **Reset (R).** Rebuilds the state at the spawn pad facing down the lane, clears the fixed-step accumulator, and snaps the camera behind. Counters persist for review.
+- **No duplicates.** `Main` binds one render step and tears everything down on `script.Destroying`, for example after a Rojo live sync. Each view module removes leftovers by name on start. Reset reuses the same controller and connections.
+- **Presentation.** Every limb is an anchored, non-colliding, non-queryable part posed with `BulkMoveTo`, and legs use two-bone IK to the simulated contacts. Collision is the logical body cylinder (radius 1.0, starting 1.2 above the support height), drawn as a translucent red cylinder when debug is on.
+
+### Test scene
+
+The floor is 80 × 80 with its top at Y = 0, inside 4-stud walls. The spawn pad is at (0, 0, 30), facing −Z down a marked 6-stud lane. The **crate** sits at the origin: 5 wide (X) × 1 tall × 2.5 deep (Z), top at Y = 1.0, near face at Z = +1.25. There is open floor on every side for turns. All of it is `Tuning.Arena.Boxes`; the server builds parts from that table and the client builds its collision `World` from the same table. During play only, the server hides any pre-existing Workspace part that overlaps the arena (such as a template Baseplate or SpawnLocation) and prints which ones. The saved place is not changed.
+
+Rig starting values (`Tuning.Rig`): hip height 2.4, thigh and shin 1.6 each, stance half-width 0.55, foot 0.7 × 0.3 × 1.1, torso 2 × 2 × 1.2, head 1.1 × 1 × 1.1, arms 0.45 × 2 × 0.45, body collider radius 1.0 and height 5.6.
+
+### Changed paths
+
+- `rokit.toml` — pins rojo 7.7.1, StyLua 2.6.0, selene 0.32.0, luau-lsp 1.70.1, and luau 0.748.0, matching `../Game Dev/rokit.toml` (actionlint is left out because there is no CI here).
+- `default.project.json`, `.luaurc` (strict), `tests/.luaurc` (nonstrict), `.stylua.toml`, `.styluaignore`, `selene.toml`, `shear.yml`, `.gitignore`.
+- `src/shared/` — `Tuning`, `World`, `Locomotion`, `Footing`, `Controller`, `FixedStep`.
+- `src/server/Arena.server.luau`.
+- `src/client/` — `Main.client`, `Input`, `CameraRig`, `RobotView`, `DebugView`.
+- `tests/support/` — `Vector3` shim, `framework`, scenario `drive`. `tests/spec/` — `units.spec`, `scenarios.spec`.
+- `tools/` — `check.py`, `run_tests.py`, `update_luau_types.py`, `luau/globalTypes.None.d.luau` (luau-lsp Roblox definitions, downloaded 2026-12-21).
+- `README.md`, `HANDOFF.md`.
 
 ## 3. Evidence and continuity
 
-- **STATIC.** This brief and repo baseline were inspected. No gameplay or Rojo build evidence exists for Pass 1 yet.
-- **SCRIPT-RUNTIME.** Claude records targeted offline checks and results here as they become available.
-- **FOUNDER VERIFICATION.** Live movement feel, foot contact, crate collisions, and recovery timing await the Founder's verification.
+Commands were run on Windows from the repo root on 2026-12-21.
 
-At handoff, record baseline, changed paths, actual bindings, tuning locations, validation commands and results, limitations, and the next Founder checks. Stop at Pass 1.
+- `rokit install`: exit 0. The tools resolve through the rokit shims as Rojo 7.7.1, stylua 2.6.0, selene 0.32.0, and luau-lsp 1.70.1, plus luau 0.748.0 from rokit tool storage. Note that `C:\Users\Lumi\bin\luau.exe` (unpinned) comes before the rokit shim on PATH, so the scripts call `~/.rokit/bin/luau` explicitly.
+- `python tools/check.py`: **8 passed, 0 failed.**
+  - **STATIC** `rojo build` → `tmp/build/ShearForce.rbxl` (about 40 KB).
+  - **STATIC** `rojo sourcemap` wiring. All 13 expected instances have the right classes: 6 shared ModuleScripts, the `Arena` Script, the `Main` LocalScript, and 4 client ModuleScripts.
+  - **STATIC** `stylua --check src tests` passes, `selene src tests` reports 0 errors and 0 warnings, and `luau-lsp analyze` (strict, Roblox definitions, 12 files) reports no diagnostics. A negative control with an injected error made that step fail.
+  - **STATIC** `git diff --check` plus a scan of new files: no trailing whitespace. Committed files are LF; the CRLF working copies come from `core.autocrlf`.
+  - **SCRIPT-RUNTIME (offline Luau CLI, Vector3 shim, analytic box collision): 23/23 specs pass.** The specs cover World queries, acceleration and braking times, the controlled stop, grip at walk versus sprint, facing turn rate, edge and void landing rejection, walk versus sprint swing clearance with the caught sprint foot, and the fixed-step time total. Scenario measurements at 60 fps:
+    - Jog with release and direction changes: upright, stops to 0, feet alternate, planted feet slide 0.
+    - Straight sprint: reaches 20, lean 0.00.
+    - Sprint 90° cut: stumbles ("turn beyond grip") with catch steps. Easing off recovers; steering with the fall recovers; holding the cut falls ("no support regained within the recovery window"). The same cut at walk produces no stumble.
+    - Single reversal tap recovers. Repeated 0.5 s reversals fall after 2 stumbles.
+    - Walk at the crate plants a foot on the top (Y = 1.00) with no trip.
+    - Sprint into the crate: 1 trip ("swing foot caught on Crate edge"), 3 catches, recovered while running on. Cutting away mid-trip falls.
+    - Near pass at X = 4: no contact and no stumble. A diagonal walk across a crate corner does not fall.
+    - Ledge with no floor: no foot is placed over the void, and the fall starts 3.4 studs past the edge (about leg reach).
+    - Fall beside the crate, then Space: stands clear of the crate with a fresh stance and walks at 9. Four resets from mid-run states each return a clean spawn state. Space pressed too early is ignored.
+    - The same script at 30, 60, and 144 fps gives identical event sequences and identical final positions.
+  - Rojo serve smoke test: port 34872 was free. `rojo serve default.project.json --port 34872` answered `/api/rojo` as project `ShearForce`, server 7.7.1. I stopped it afterwards and the port was released.
+- **Evidence gaps.** The offline runs exercise the shared simulation only. Client and server scripts (`Input`, `CameraRig`, `RobotView`, `DebugView`, `Main`, `Arena`) are type-checked and lint-clean but have **not executed anywhere**; there is no offline Roblox engine. Input Action System behaviour, camera feel, pose correctness (IK knee direction, fall rotation, arm swing), BulkMoveTo, and template-part hiding all need a Studio run.
+- **FOUNDER VERIFICATION (pending).** Live movement feel, foot contact appearance, crate collisions, camera behaviour, and fall and recovery timing.
+
+### Founder acceptance checklist (solo play, debug on with F3 when useful)
+
+1. **Jog the lane:** walk from the spawn pad, release, turn left and right at walk. It should settle, feet should alternate and hold still while planted, and there should be no stumble.
+2. **Sprint and cut:** sprint (Shift) down open floor, then press A or D hard. Expect a visible stumble with catch steps. Repeat several sharp reversals (W/S) at sprint and expect a fall.
+3. **Save it:** repeat the cut and release keys (or steer toward the lean) as the stumble starts. It should stay upright. Hold the cut instead and it should tip over.
+4. **Crate:** walk into the crate. A foot should step onto its top. Sprint straight into it: trip, then catch steps (keep running to recover; cut away to fall). Sprint past its end at X ≈ 4: no contact.
+5. **Fall, get up, reset:** fall next to the crate, press Space after about 1 s. It should stand beside the crate, never inside it, with responsive controls. Press R several times from different states: clean stance at the spawn pad each time.
+
+### Assumptions and limitations
+
+- The robot is client-local and single-player. The server builds the arena only and does not see the robot. Multiplayer and Server Authority need rework in a later pass.
+- Collision queries use axis-aligned boxes from `Tuning.Arena.Boxes`, not engine raycasts. Rotated or non-box geometry needs an engine-backed `World` adapter with the same interface (`groundAt`, `sweep`, `pushOut`, `isClear`).
+- The fall is a kinematic constrained knockdown, not a physics ragdoll. The lying pose can clip slightly into the crate edge.
+- Keyboard and mouse only; no gamepad or touch bindings.
+- The hide-overlapping-parts step only looks at direct children of Workspace.
+
+Stop at Pass 1. Later passes can feed hit impulses (as lean) and limb availability (as reach, grip, and catch steps) into the same `Controller`.

@@ -1,0 +1,159 @@
+--!strict
+-- Shear-Force Pass 1 tuning. Every movement, footing, balance, fall, arena and rig number lives here.
+-- Units are studs, seconds and radians. Y is up; the arena floor top is at Y = 0.
+-- The server builds the arena from Arena.Boxes and the client builds its collision World from the same
+-- table, so editing a box here changes both the visible part and the movement queries.
+
+local Tuning = {}
+
+Tuning.Simulation = {
+	-- Fixed simulation step. Movement integrates at this rate whatever the render frame rate is.
+	StepRate = 120,
+	-- Longest frame gap the accumulator will catch up on (avoids a spiral after a hitch).
+	MaxFrameTime = 0.25,
+}
+
+Tuning.Arena = {
+	SpawnPosition = Vector3.new(0, 0, 30), -- planar spawn at floor level; the body stands above it
+	SpawnFacing = Vector3.new(0, 0, -1), -- face down the lane toward the crate
+	-- Axis-aligned boxes. kind: "floor" | "crate" | "wall". Center and size are in studs.
+	Boxes = {
+		{ name = "Floor", kind = "floor", center = Vector3.new(0, -0.5, 0), size = Vector3.new(80, 1, 80) },
+		-- The low crate: top at Y = 1.0, faces at Z = +-1.25 across the lane, ends at X = +-2.5.
+		{ name = "Crate", kind = "crate", center = Vector3.new(0, 0.5, 0), size = Vector3.new(5, 1, 2.5) },
+		{ name = "WallNorth", kind = "wall", center = Vector3.new(0, 2, -40.5), size = Vector3.new(82, 4, 1) },
+		{ name = "WallSouth", kind = "wall", center = Vector3.new(0, 2, 40.5), size = Vector3.new(82, 4, 1) },
+		{ name = "WallEast", kind = "wall", center = Vector3.new(40.5, 2, 0), size = Vector3.new(1, 4, 80) },
+		{ name = "WallWest", kind = "wall", center = Vector3.new(-40.5, 2, 0), size = Vector3.new(1, 4, 80) },
+	},
+	-- Painted lane markers (visual only, never queried).
+	LaneWidth = 6,
+	LaneLength = 64,
+}
+
+Tuning.Rig = {
+	HipHeight = 2.4, -- pelvis above the average planted sole
+	ThighLength = 1.6,
+	ShinLength = 1.6,
+	StanceHalfWidth = 0.55, -- each hip's sideways offset from the body centre
+	FootSize = Vector3.new(0.7, 0.3, 1.1),
+	PelvisSize = Vector3.new(1.5, 0.6, 0.9),
+	TorsoSize = Vector3.new(2.0, 2.0, 1.2),
+	HeadSize = Vector3.new(1.1, 1.0, 1.1),
+	ArmSize = Vector3.new(0.45, 2.0, 0.45),
+	LegThickness = 0.45,
+	-- Logical body collider: an upright cylinder. Its bottom sits BodyClearance above the support height so
+	-- the legs, not the body, deal with anything lower than that (the crate top is 1.0).
+	BodyRadius = 1.0,
+	BodyClearance = 1.2,
+	BodyHeight = 5.6,
+}
+
+Tuning.Movement = {
+	WalkSpeed = 9,
+	SprintSpeed = 20,
+	Acceleration = 30, -- studs/s^2 toward the requested speed along the travel direction
+	Braking = 45, -- studs/s^2 when the request opposes travel or asks for less speed
+	-- Grip: the largest braking or turning acceleration the current footing can hold upright. It falls with
+	-- speed; demand beyond it is not applied as velocity change but pushes the body off balance (lean).
+	GripAtRest = 60,
+	GripAtSprint = 12,
+	-- Fraction of grip available with only one planted foot, and when no planted foot is within reach.
+	SingleSupportGrip = 0.8,
+	UnsupportedGrip = 0.4,
+	FacingTurnRateWalk = 10, -- rad/s
+	FacingTurnRateSprint = 5,
+	StopSpeed = 0.05, -- below this the robot is treated as standing
+}
+
+Tuning.Footing = {
+	StepTimeWalk = 0.34, -- swing duration at walk speed and below
+	StepTimeSprint = 0.2, -- swing duration at sprint speed
+	MaxStepReach = 2.3, -- planar distance from the hip (projected to landing time) a foot may land
+	StepUpMax = 1.3, -- highest step up onto a surface
+	StepDownMax = 1.6,
+	StepTrigger = 0.45, -- planted foot error from its ideal spot that starts a step while moving
+	SettleTrigger = 0.3, -- error that starts a tidy-up step while standing
+	StanceLead = 0.5, -- landing lead ahead of the projected hip, as a fraction of travel during the swing
+	MaxLead = 1.8,
+	BaseArc = 0.35, -- swing lift on flat ground
+	LiftRate = 5.5, -- studs of lift the foot can reach per second of swing: short sprint swings lift less
+	Clearance = 0.12, -- planned sole clearance over edges in the swing path
+	FootRadius = 0.2, -- swing-foot sweep radius for obstacle intercepts
+	FootprintHalfLength = 0.45, -- toe/heel probes: a landing must be flat under the whole foot
+	FlatTolerance = 0.2,
+	-- Retarget the swing foot toward the moving body each tick (the "late" foot that can clip an edge).
+	RetargetSwing = true,
+}
+
+Tuning.Balance = {
+	LeanPerExcess = 0.09, -- lean gained per (stud/s^2 of unheld demand) per second
+	UprightDecay = 2.0, -- 1/s lean decay while upright with good support
+	StumbleThreshold = 0.35, -- lean that starts a stumble
+	StumbleExit = 0.15, -- lean below which a stumble ends upright
+	FallThreshold = 1.0, -- lean that tips the robot over
+	TipGrowth = 1.2, -- 1/s lean growth while stumbling: the fall gathers pace until caught
+	StumbleGripFactor = 0.5, -- grip available while stumbling
+	StumbleFightGain = 0.45, -- fraction of LeanPerExcess applied to demand that fights an ongoing stumble
+	StumbleCoastDecel = 6, -- deceleration when input is released mid-stumble ("ease off")
+	StumbleControl = 0.35, -- fraction of normal acceleration applied while stumbling
+	RecoveryWindow = 1.1, -- seconds a stumble may last before it becomes a fall
+	RecoveryStepTime = 0.18,
+	RecoveryReach = 2.6,
+	CatchDistance = 1.5, -- how far toward the lean a catch step aims
+	CatchReduction = 0.4, -- lean removed by a catch step that lands toward the lean
+	MaxCatchSteps = 3,
+	-- After a recovery the robot is shaken for a while: catch steps remove less lean and a stumble starts at a
+	-- lower lean, so back-to-back overcommits compound into a fall. 1 right after recovering, fading to 0.
+	ShakenTime = 1.5,
+	ShakenCatchLoss = 0.6, -- fraction of CatchReduction lost when fully shaken
+	ShakenThresholdLoss = 0.4, -- fraction of StumbleThreshold lost when fully shaken
+	UnsupportedLeanRate = 3.0, -- lean per second while no planted foot is within reach
+	-- Trips: a swing foot that hits a face below the top of an obstacle.
+	TripMinSpeed = 11, -- below this a caught foot is a scuff
+	TripLeanBase = 0.35,
+	TripLeanAtSprint = 0.4, -- extra lean at sprint speed
+	ScuffLean = 0.1,
+	-- Body impact on a wall or crate side, per stud/s of speed into it above WallImpactSpeed.
+	WallImpactSpeed = 8,
+	WallImpactLean = 0.05,
+	TorsoPitchPerLean = 0.6, -- presentation: radians of torso pitch per unit lean
+}
+
+Tuning.Fall = {
+	StartAngle = 0.35, -- radians of tilt when the knockdown starts
+	StartAngularSpeed = 1.0,
+	TipGravity = 22, -- angular acceleration scale: theta'' = TipGravity * sin(theta)
+	SlideFriction = 14, -- studs/s^2 planar slowdown during the knockdown
+	BounceDamping = 0.35,
+	LyingAngle = math.pi / 2,
+	MinDownTime = 0.8, -- seconds before Space can stand the robot up
+	GetUpTime = 0.6,
+	StandSearchRadii = { 1, 2, 3 }, -- rings searched for a clear spot when standing where it lies is blocked
+	StandSearchDirections = 8,
+}
+
+Tuning.Camera = {
+	Distance = 16,
+	Height = 3.5, -- look-at point above the body base
+	MinPitch = -1.2,
+	MaxPitch = 0.35,
+	StartPitch = -0.35,
+	Sensitivity = 0.004, -- radians per pixel of mouse movement
+	FollowSharpness = 14, -- 1/s exponential follow
+}
+
+Tuning.Bindings = {
+	-- Keyboard and mouse only for Pass 1. Names are Enum.KeyCode members.
+	MoveUp = "W",
+	MoveDown = "S",
+	MoveLeft = "A",
+	MoveRight = "D",
+	Sprint = "LeftShift",
+	Recover = "Space",
+	Reset = "R",
+	DebugToggle = "F3",
+	CursorToggle = "M",
+}
+
+return Tuning
