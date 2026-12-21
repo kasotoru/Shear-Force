@@ -56,13 +56,17 @@ Tuning.Rig = {
 Tuning.Movement = {
 	WalkSpeed = 9,
 	SprintSpeed = 20,
-	Acceleration = 30, -- studs/s^2 toward the requested speed along the travel direction
-	Braking = 45, -- studs/s^2 when the request opposes travel or asks for less speed
+	Acceleration = 42, -- studs/s^2 toward the requested speed along the travel direction
+	Braking = 65, -- studs/s^2 when the request opposes travel or asks for less speed
 	-- Grip: the largest braking or turning acceleration the current footing can hold upright. It falls with
 	-- speed; demand beyond it is not applied as velocity change but pushes the body off balance (lean).
-	GripAtRest = 60,
-	GripAtSprint = 12,
+	GripAtRest = 84,
+	GripAtSprint = 16.8,
 	-- Fraction of grip available with only one planted foot, and when no planted foot is within reach.
+	-- Turning authority: how much harder than its grip the body may be redirected (1 = exactly grip), and the share
+	-- of the braking along the old direction that still applies while turning at the same or a higher speed.
+	TurnAuthority = 2.0,
+	TurnSpeedKeep = 0.2,
 	SingleSupportGrip = 0.8,
 	UnsupportedGrip = 0.4,
 	FacingTurnRateWalk = 10, -- rad/s, the fastest the body can turn
@@ -104,7 +108,7 @@ Tuning.Footing = {
 }
 
 Tuning.Balance = {
-	LeanPerExcess = 0.10, -- lean gained per (stud/s^2 of unheld demand) per second
+	LeanPerExcess = 0.0714, -- lean gained per (stud/s^2 of unheld demand) per second
 	UprightDecay = 2.0, -- 1/s lean decay while upright with good support
 	-- Lean limits depend on speed. Walking: a stumble starts at StumbleThreshold and the robot tips over at
 	-- FallThreshold (0.8 to 1.2). Sprinting: StumbleThresholdSprint to FallThresholdSprint (0.7 to 1.3).

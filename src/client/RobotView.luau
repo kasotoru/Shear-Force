@@ -232,8 +232,25 @@ local function uprightPose(
 	for index, sideSign in { -1, 1 } do
 		local side = if sideSign < 0 then "Left" else "Right"
 		local sole = if feetWorld then feetWorld[index] else state.feet[index].position
-		local ankle = sole + UP * Rig.FootSize.Y
 		local hip = (upper * CFrame.new(sideSign * Rig.StanceHalfWidth, -Rig.PelvisSize.Y * 0.5, 0)).Position
+		local ankle = sole + UP * Rig.FootSize.Y
+		-- The bones have a fixed length: an ankle out of reach is pulled in, and the foot stays attached to it,
+		-- so the leg can never separate or stretch.
+		-- A foot left behind (or ahead) is dragged along the floor toward the hip rather than lifted: only its
+		-- horizontal offset is shortened, so it stays on the ground whenever the leg can reach down to it.
+		local maxReach = (Rig.ThighLength + Rig.ShinLength) * 0.98
+		local offset = ankle - hip
+		if offset.Magnitude > maxReach then
+			local vertical = offset.Y
+			local horizontal = Vector3.new(offset.X, 0, offset.Z)
+			if math.abs(vertical) < maxReach then
+				local allowed = math.sqrt(maxReach * maxReach - vertical * vertical)
+				ankle = hip + Vector3.new(0, vertical, 0) + horizontal.Unit * allowed
+			else
+				ankle = hip + offset.Unit * maxReach
+			end
+			sole = ankle - UP * Rig.FootSize.Y
+		end
 		local knee = solveKnee(hip, ankle, facing + UP * 0.1)
 		pose[side .. "Thigh"] = segment(hip, knee, facing)
 		pose[side .. "Shin"] = segment(knee, ankle, facing)

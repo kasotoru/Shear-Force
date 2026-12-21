@@ -77,6 +77,21 @@ function Locomotion.step(velocity: Vector3, desired: Vector3, grip: number, dt: 
 		end
 	end
 
+	-- Less momentum: the feet can redirect the body harder than they can hold it balanced. The velocity change
+	-- applied may be up to TurnAuthority times the grip (the `excess` above still counts only what grip could hold,
+	-- so the extra turning costs balance exactly as before), and a turn that does not ask for a lower speed does
+	-- not brake along the old direction as much (TurnSpeedKeep is the share of that braking that still applies).
+	if moving and heldMagnitude > 1e-6 then
+		local travel = velocity / speed
+		local along = held:Dot(travel)
+		local turning = desiredMagnitude >= speed - 1e-3
+		local wanted = held
+		if turning and along < 0 then
+			wanted = held - travel * (along * (1 - Movement.TurnSpeedKeep))
+		end
+		local limit = grip * Movement.TurnAuthority
+		heldApplied = if wanted.Magnitude > limit then wanted.Unit * limit else wanted
+	end
 	local newVelocity = velocity + (free + heldApplied) * dt
 	-- Never overshoot the request on a single tick.
 	if (desired - newVelocity):Dot(delta) < 0 then

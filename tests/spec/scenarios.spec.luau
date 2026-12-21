@@ -545,3 +545,26 @@ T.test("falling off a ledge starts from the pitched stumble pose, not upright", 
 	T.check(e.angle < 0.1, "rotation starts from zero: " .. e.angle)
 	T.check(e.stumble, "arms and crouch carry over too")
 end)
+
+T.test("momentum: a 90 degree turn redirects quickly without losing much speed", function()
+	for _, case in { { "sprint", 20, 17, 0.9 }, { "walk", 9, 7.5, 0.4 } } do
+		local c = Drive.new(Vector3.new(-20, 0, 38))
+		local minSpeed, turnedAt = math.huge, nil
+		for frame = 0, FPS * 3 do
+			local t = frame / FPS
+			for _ = 1, 2 do
+				c:step({ move = if t < 1.5 then F else R, sprint = case[2] == 20 }, 1 / 120)
+			end
+			if t >= 1.5 then
+				local v = c:getState().velocity
+				minSpeed = math.min(minSpeed, v.Magnitude)
+				if turnedAt == nil and v.Magnitude > 0.1 and v.Unit:Dot(R) > 0.94 then
+					turnedAt = t - 1.5
+				end
+			end
+		end
+		T.note(string.format("%s turn: min speed %.1f, heading within 20 degrees after %s s", case[1], minSpeed, tostring(turnedAt)))
+		T.check(minSpeed >= case[3], case[1] .. " turn keeps its speed: " .. minSpeed)
+		T.check(turnedAt ~= nil and (turnedAt :: number) <= case[4], case[1] .. " turn is quick: " .. tostring(turnedAt))
+	end
+end)
