@@ -185,7 +185,7 @@ T.test("stumble end does not depend on what the player does: a caught trip recov
 	end
 end)
 
-T.test("recovery: a short reversal tap is absorbed without a stumble, and repeated taps only build lean", function()
+T.test("recovery: a short reversal tap is absorbed without a stumble, repeated reversals fall", function()
 	local tap = Drive.new(LANE)
 	Drive.run(tap, 3.5, FPS, function(t)
 		if t < 1.5 then
@@ -204,8 +204,9 @@ T.test("recovery: a short reversal tap is absorbed without a stumble, and repeat
 		return if math.floor((t - 1.0) / 0.5) % 2 == 0 then B else F, true
 	end)
 	Drive.describe("repeated reversals", repeated, trace)
-	T.check(trace.maxLean > 0.8, "repeated reversals build real lean: " .. trace.maxLean)
-	T.check(repeated:getState().counters.falls == 0, "but the legs hold it")
+	T.check(repeated:getState().counters.stumbles >= 1, "repeated reversals stumble")
+	T.check(repeated:getState().counters.falls == 1, "and then tip over")
+	T.check(string.find(repeated:getState().lastReason, "reversal", 1, true) ~= nil, "reason names the reversal")
 end)
 
 T.test("crate: a slow approach steps onto the top with a good plant", function()
