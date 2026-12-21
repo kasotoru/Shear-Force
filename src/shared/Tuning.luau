@@ -114,11 +114,11 @@ Tuning.Balance = {
 	LeanPerExcess = 0.0714, -- lean gained per (stud/s^2 of unheld demand) per second
 	UprightDecay = 2.0, -- 1/s lean decay while upright with good support
 	-- Lean limits depend on speed. Walking: a stumble starts at StumbleThreshold and the robot tips over at
-	-- FallThreshold (1.1 to 1.7). Sprinting: StumbleThresholdSprint to FallThresholdSprint (0.8 to 1.8).
+	-- FallThreshold (1.1 to 1.7). Sprinting: StumbleThresholdSprint to FallThresholdSprint (0.7 to 1.8).
 	StumbleThreshold = 1.10,
 	-- Lean that starts a stumble at sprint speed. The threshold falls from StumbleThreshold at walk speed to this
 	-- at sprint speed, so a sprinter stumbles over a smaller slip but can hold a bigger lean before falling.
-	StumbleThresholdSprint = 0.80,
+	StumbleThresholdSprint = 0.70,
 	StumbleSprintSpeed = 11, -- speed (studs/s) from which the sprint threshold applies in full; walk speed uses StumbleThreshold
 	StrainSteadyLean = 0.35, -- leg strain only eases off while upright with lean below this
 	StumbleExit = 0.15, -- lean below which a stumble ends upright

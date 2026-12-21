@@ -185,13 +185,13 @@ T.test("stumble end does not depend on what the player does: a caught trip recov
 	end
 end)
 
-T.test("recovery: a short reversal tap is absorbed without a stumble, repeated reversals fall", function()
+T.test("recovery: a very short reversal tap is absorbed without a stumble, repeated reversals fall", function()
 	local tap = Drive.new(LANE)
 	Drive.run(tap, 3.5, FPS, function(t)
 		if t < 1.5 then
 			return F, true
 		end
-		return if t < 1.8 then B else N, t < 1.8
+		return if t < 1.65 then B else N, t < 1.65
 	end)
 	T.check(tap:getState().counters.stumbles == 0, "a tap is not enough to stumble")
 	T.check(tap:getState().counters.falls == 0, "tap recovers")

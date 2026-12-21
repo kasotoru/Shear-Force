@@ -171,7 +171,7 @@ T.test("facing spring: smooth start, bounded rate, no overshoot, eases into the 
 	T.check(right < 0, "right turn is negative")
 end)
 
-T.test("lean limits: stumble 1.1 / fall 1.7 walking, 0.8 / 1.8 from 11 studs/s, blended between", function()
+T.test("lean limits: stumble 1.1 / fall 1.7 walking, 0.7 / 1.8 from 11 studs/s, blended between", function()
 	local walk = Tuning.Balance.StumbleThreshold
 	local sprint = Tuning.Balance.StumbleThresholdSprint
 	T.near(Controller.stumbleThreshold(0), walk, 1e-9, "standing")
@@ -181,7 +181,7 @@ T.test("lean limits: stumble 1.1 / fall 1.7 walking, 0.8 / 1.8 from 11 studs/s, 
 	local middle = Controller.stumbleThreshold((Tuning.Movement.WalkSpeed + Tuning.Balance.StumbleSprintSpeed) / 2)
 	T.near(middle, (walk + sprint) / 2, 1e-9, "halfway")
 	T.near(walk, 1.1, 1e-9, "walk stumble value")
-	T.near(sprint, 0.8, 1e-9, "sprint stumble value")
+	T.near(sprint, 0.7, 1e-9, "sprint stumble value")
 	local sprintSpeed = Tuning.Balance.StumbleSprintSpeed
 	T.near(Controller.fallThreshold(0), 1.7, 1e-9, "walk fall value")
 	T.near(Controller.fallThreshold(Tuning.Movement.WalkSpeed), 1.7, 1e-9, "walking fall")
