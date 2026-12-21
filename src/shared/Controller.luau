@@ -169,6 +169,13 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 	}
 end
 
+-- Lean that starts a stumble at this speed: StumbleThreshold at walk speed and below, StumbleThresholdSprint from
+-- StumbleSprintSpeed up, blended linearly between (so a sprint that has slowed into a turn still counts).
+function Controller.stumbleThreshold(speed: number): number
+	local a = math.clamp((speed - Movement.WalkSpeed) / (Balance.StumbleSprintSpeed - Movement.WalkSpeed), 0, 1)
+	return Balance.StumbleThreshold + (Balance.StumbleThresholdSprint - Balance.StumbleThreshold) * a
+end
+
 function Controller.new(world: World.World, spawnPosition: Vector3, spawnFacing: Vector3): Controller
 	local self = setmetatable({
 		world = world,
@@ -640,7 +647,7 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	if state.mode == "Upright" then
 		if leanMagnitude >= Balance.FallThreshold then
 			enterFall(self, state.demandReason ~= "" and state.demandReason or "lean beyond recovery")
-		elseif leanMagnitude >= Balance.StumbleThreshold then
+		elseif leanMagnitude >= Controller.stumbleThreshold(state.velocity.Magnitude) then
 			enterStumble(self, state.demandReason ~= "" and state.demandReason or "lean")
 		end
 	end

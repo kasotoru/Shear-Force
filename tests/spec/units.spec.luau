@@ -5,6 +5,7 @@ local World = require(Shared.World)
 local Locomotion = require(Shared.Locomotion)
 local Footing = require(Shared.Footing)
 local FixedStep = require(Shared.FixedStep)
+local Controller = require(Shared.Controller)
 
 local world = World.fromLayout(Tuning.Arena.Boxes)
 local DT = 1 / 120
@@ -133,4 +134,18 @@ T.test("fixed step: equal simulated time at different frame rates", function()
 		end
 		T.near(total, 2, 1 / Tuning.Simulation.StepRate + 1e-9, "simulated time at " .. fps .. " fps")
 	end
+end)
+
+T.test("stumble threshold: 0.70 at walk speed, 0.50 from 15 studs/s, blended between", function()
+	local walk = Tuning.Balance.StumbleThreshold
+	local sprint = Tuning.Balance.StumbleThresholdSprint
+	T.near(Controller.stumbleThreshold(0), walk, 1e-9, "standing")
+	T.near(Controller.stumbleThreshold(Tuning.Movement.WalkSpeed), walk, 1e-9, "walking")
+	T.near(Controller.stumbleThreshold(Tuning.Balance.StumbleSprintSpeed), sprint, 1e-9, "fast run")
+	T.near(Controller.stumbleThreshold(Tuning.Movement.SprintSpeed), sprint, 1e-9, "sprint")
+	local middle = Controller.stumbleThreshold((Tuning.Movement.WalkSpeed + Tuning.Balance.StumbleSprintSpeed) / 2)
+	T.near(middle, (walk + sprint) / 2, 1e-9, "halfway")
+	T.near(walk, 0.7, 1e-9, "walk value")
+	T.near(sprint, 0.5, 1e-9, "sprint value")
+	T.near(Tuning.Balance.FallThreshold, 1.3, 1e-9, "the fall point is unchanged")
 end)

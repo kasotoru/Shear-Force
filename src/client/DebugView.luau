@@ -189,7 +189,7 @@ function DebugView.update(self: DebugView, state: Controller.State, fps: number)
 		string.format(
 			"lean      %5.2f  stumble %.2f fall %.2f",
 			state.lean.Magnitude,
-			Tuning.Balance.StumbleThreshold,
+			Controller.stumbleThreshold(state.velocity.Magnitude),
 			Tuning.Balance.FallThreshold
 		),
 		string.format("support   %.2f  leg strain %.2f / %.2f", state.support, state.strain, Tuning.Balance.StrainLimit),

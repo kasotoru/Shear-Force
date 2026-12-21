@@ -110,14 +110,22 @@ T.test("recovery: easing off or steering with a sprint-cut stumble saves it; ove
 	end)
 	T.check(steered:getState().counters.stumbles >= 1 and steered:getState().counters.falls == 0, "steering with the fall saves it")
 
-	-- A held sharp cut stumbles and is caught once; after the turn is made the demand is gone, so it carries on.
+	-- Holding a sharp cut keeps tipping the robot: the legs catch it a few times, then run out.
 	local held = Drive.new(LANE)
 	local heldTrace = Drive.run(held, 4, FPS, function(t)
 		return if t < 1.5 then F else CUT_RIGHT, true
 	end)
 	Drive.describe("cut held", held, heldTrace)
-	T.check(held:getState().counters.stumbles >= 1, "a sharp cut at sprint stumbles: " .. held:getState().counters.stumbles)
-	T.check(held:getState().counters.falls == 0 and held:getState().mode == "Upright", "and is caught")
+	T.check(held:getState().counters.stumbles >= 2, "overcommitting keeps stumbling: " .. held:getState().counters.stumbles)
+	T.check(held:getState().counters.falls == 1, "and then tips over")
+	T.check(string.find(held:getState().lastReason, "legs overworked", 1, true) ~= nil, "reason: " .. held:getState().lastReason)
+
+	-- Even a 90 degree cut at sprint starts a stumble now that the sprint threshold is 0.5.
+	local side = Drive.new(LANE)
+	Drive.run(side, 3, FPS, function(t)
+		return if t < 1.5 then F else R, true
+	end)
+	T.check(side:getState().counters.stumbles >= 1, "a plain sideways cut at sprint stumbles")
 
 	-- A held reversal asks for more than the legs can catch: it tips over by itself.
 	local reversed = Drive.new(LANE)
@@ -433,13 +441,13 @@ T.test("stumbling cannot go on forever: sustained hard sprint turning always end
 		T.check(c:getState().counters.falls >= 1, "fell with a " .. period .. " s rhythm")
 		T.check((trace.firstFallAt :: number) < 6, "within a few seconds: " .. tostring(trace.firstFallAt))
 	end
-	-- Wide sprint circles no longer chain stumbles: at most one in twelve seconds.
+	-- Sprint circles cannot stumble forever either.
 	for _, rate in { 0.5, 1 } do
 		local circle = Drive.new(Vector3.new(0, 0, 38))
 		Drive.run(circle, 12, FPS, function(t)
 			return Vector3.new(math.cos(t * rate), 0, math.sin(t * rate)), true
 		end)
-		T.check(circle:getState().counters.stumbles <= 1, "circle at " .. rate .. " rad/s: " .. circle:getState().counters.stumbles)
+		T.check(circle:getState().counters.falls >= 1, "circle at " .. rate .. " rad/s ends in a fall")
 	end
 end)
 
