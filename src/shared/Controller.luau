@@ -43,6 +43,9 @@ export type FallState = {
 	direction: Vector3, -- planar unit direction of the fall
 	angle: number, -- 0 upright .. LyingAngle flat
 	restAngle: number,
+	entryTilt: number, -- torso pitch (radians) the robot had when it started to fall; the view fades it out
+	entryStumble: boolean, -- whether it was already stumbling (crouched, arms flailing) when it fell
+	footOffsets: { Vector3 }, -- each foot relative to the pivot when the fall began (the view keeps the feet there)
 	angularSpeed: number,
 	slide: Vector3,
 	settled: boolean,
@@ -371,11 +374,19 @@ local function enterFall(self: Controller, reason: string)
 			rest = math.min(rest, Fall.LyingAngle - math.atan((y - surfaceY) / d))
 		end
 	end
+	local pivot = Vector3.new(state.position.X, surfaceY, state.position.Z)
+	local footOffsets = {}
+	for index, foot in state.feet do
+		footOffsets[index] = foot.position - pivot
+	end
 	state.fall = {
-		pivot = Vector3.new(state.position.X, surfaceY, state.position.Z),
+		pivot = pivot,
 		direction = direction,
-		angle = math.max(Fall.StartAngle, math.min(state.lean.Magnitude * 0.35, 0.8)),
+		angle = 0,
 		restAngle = rest,
+		entryTilt = math.min(state.lean.Magnitude * Balance.TorsoPitchPerLean, 0.9),
+		entryStumble = state.mode == "Stumble",
+		footOffsets = footOffsets,
 		angularSpeed = Fall.StartAngularSpeed,
 		slide = state.velocity,
 		settled = false,

@@ -135,14 +135,29 @@ local function solveKnee(hip: Vector3, ankle: Vector3, bend: Vector3): Vector3
 	return hip + dir * along + perpendicular.Unit * height
 end
 
+-- Overrides while falling, so the stumble pose fades out instead of snapping: torso pitch (radians about
+-- tiltAxis), crouch (studs) and arm flail (radians).
+type PoseOptions = { tilt: number?, tiltAxis: Vector3?, crouch: number?, flail: number? }
+
 -- Upright pose in world space for a body at `base` (support point) with optional overrides.
-local function uprightPose(self: RobotView, state: Controller.State, base: Vector3, feetWorld: { Vector3 }?): { [string]: CFrame }
+local function uprightPose(
+	self: RobotView,
+	state: Controller.State,
+	base: Vector3,
+	feetWorld: { Vector3 }?,
+	options: PoseOptions?
+): { [string]: CFrame }
 	local facing = state.facing
 	local right = Vector3.new(-facing.Z, 0, facing.X)
 	local leanMagnitude = state.lean.Magnitude
 	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(state.lean.Unit) else right
 	local tilt = math.min(leanMagnitude * Tuning.Balance.TorsoPitchPerLean, 0.9)
 	local crouch = if state.mode == "Stumble" then 0.25 else 0
+	if options then
+		tiltAxis = options.tiltAxis or tiltAxis
+		tilt = options.tilt or tilt
+		crouch = options.crouch or crouch
+	end
 	local pelvisPos = base + UP * (Rig.HipHeight - crouch)
 	local heading = CFrame.lookAt(pelvisPos, pelvisPos + facing)
 	local tiltRotation = CFrame.fromAxisAngle(tiltAxis, tilt)
@@ -159,6 +174,9 @@ local function uprightPose(self: RobotView, state: Controller.State, base: Vecto
 	local speed = state.velocity.Magnitude
 	local swing = math.sin(self.phase) * math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1) * 0.9
 	local flail = if state.mode == "Stumble" then 0.9 + 0.2 * math.sin(self.phase * 3) else 0.08
+	if options and options.flail then
+		flail = options.flail
+	end
 	for _, sideSign in { -1, 1 } do
 		local name = if sideSign < 0 then "LeftArm" else "RightArm"
 		local shoulder = pose.Torso
@@ -212,11 +230,28 @@ function RobotView.update(self: RobotView, state: Controller.State, dt: number)
 			base, direction, angle = state.position, getUp.direction, getUp.fromAngle * (1 - eased)
 		end
 		local right = Vector3.new(-direction.Z, 0, direction.X)
-		local feetWorld = {
-			base - right * Rig.StanceHalfWidth,
-			base + right * Rig.StanceHalfWidth,
-		}
-		pose = uprightPose(self, state, base, feetWorld)
+		local fall = state.fall :: Controller.FallState
+		-- Carry the stumble over: the feet stay where they were, and the torso pitch, crouch and arm flail fade out
+		-- as the body rotates (torso pitch + body angle stays continuous until the body passes the entry pitch).
+		local fade = if fall.entryTilt > 1e-3 and state.mode == "Fallen" then math.clamp(1 - angle / fall.entryTilt, 0, 1) else 0
+		local stanceOffsets = { -right * Rig.StanceHalfWidth, right * Rig.StanceHalfWidth }
+		local blend = 0
+		if state.mode == "GettingUp" then
+			local getUp = state.getUp :: Controller.GetUpState
+			local u = math.clamp(getUp.elapsed / Tuning.Fall.GetUpTime, 0, 1)
+			blend = 1 - (1 - u) * (1 - u)
+		end
+		local feetWorld = {}
+		for index = 1, 2 do
+			feetWorld[index] = base + fall.footOffsets[index]:Lerp(stanceOffsets[index], blend)
+		end
+		local stumbleFlail = 0.9 + 0.2 * math.sin(self.phase * 3)
+		pose = uprightPose(self, state, base, feetWorld, {
+			tilt = fall.entryTilt * fade,
+			tiltAxis = -right,
+			crouch = if fall.entryStumble then 0.25 * fade else 0,
+			flail = if fall.entryStumble then 0.08 + (stumbleFlail - 0.08) * fade else 0.08,
+		})
 		-- Lift the pivot slightly as the body goes flat so limbs rest on the surface rather than in it.
 		local lift = math.sin(angle) * (Rig.TorsoSize.Z * 0.5)
 		rotateAbout(pose, base, CFrame.fromAxisAngle(right, -angle))

@@ -125,9 +125,10 @@ Tuning.Balance = {
 }
 
 Tuning.Fall = {
-	StartAngle = 0.35, -- radians of tilt when the knockdown starts
-	StartAngularSpeed = 1.0,
-	TipGravity = 22, -- angular acceleration scale: theta'' = TipGravity * sin(theta)
+	-- The knockdown starts from the pose the robot was in (no tilt jump): the body rotates about its feet from 0,
+	-- with the torso pitch, crouch and arm flail of the stumble fading out as it goes.
+	StartAngularSpeed = 0.9, -- rad/s: roughly the rate the stumble was already tipping at
+	TipGravity = 12, -- angular acceleration scale: theta'' = TipGravity * sin(theta); lower is a slower topple
 	SlideFriction = 14, -- studs/s^2 planar slowdown during the knockdown
 	BounceDamping = 0.35,
 	LyingAngle = math.pi / 2,

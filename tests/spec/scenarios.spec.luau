@@ -303,8 +303,8 @@ T.test("fall, get up and reset beside the crate restore a clean, responsive stan
 	local downAt = early:getState().fall
 	T.check(downAt ~= nil, "fallen")
 
-	-- Wait, then request recovery.
-	Drive.run(c, 1.5, FPS, function()
+	-- Wait for it to settle and the minimum time down, then request recovery.
+	Drive.run(c, 2.2, FPS, function()
 		return N, false
 	end)
 	Drive.run(c, 1.2, FPS, function(t)
@@ -458,4 +458,69 @@ T.test("leg strain recovers while steady, so separate stumbles are each survivab
 	T.near(fresh:getState().strain, 0, 1e-9, "a new controller starts fresh")
 	fresh:reset()
 	T.near(fresh:getState().strain, 0, 1e-9, "reset clears strain")
+end)
+
+T.test("falling over is continuous with the stumble and takes a readable moment", function()
+	local c = Drive.new(LANE)
+	local settledAt = nil
+	local fallAt = nil
+	local firstFall = nil
+	local inputFn = function(t)
+		return if t < 1.5 then F else B, true
+	end
+	local fixedFrames = 0
+	for frame = 0, 60 * 5 - 1 do
+		local move, sprint = inputFn(frame / 60)
+		for _ = 1, 2 do
+			c:step({ move = move, sprint = sprint }, 1 / 120)
+		end
+		local s = c:getState()
+		fixedFrames += 1
+		if s.mode == "Fallen" and fallAt == nil then
+			fallAt = s.time
+			local fall = s.fall :: any
+			firstFall = {
+				angle = fall.angle,
+				entryTilt = fall.entryTilt,
+				entryStumble = fall.entryStumble,
+				footOffsets = fall.footOffsets,
+			}
+		end
+		if s.mode == "Fallen" and (s.fall :: any).settled and settledAt == nil then
+			settledAt = s.time
+		end
+	end
+	T.check(firstFall ~= nil, "it fell")
+	local fall = firstFall :: any
+	T.near(fall.angle, 0, 0.1, "the body has barely rotated on the first step of the fall: " .. fall.angle)
+	T.check(fall.entryStumble, "it was a stumble that fell")
+	T.check(#fall.footOffsets == 2, "feet are remembered")
+	local duration = (settledAt :: number) - (fallAt :: number)
+	Drive.describe("fall timing", c, { maxLean = 0, maxSpeed = 0, maxFootHeight = 0 } :: any)
+	T.note(string.format("fall: started %.2fs, settled %.2fs later", fallAt :: number, duration))
+	T.check(duration > 0.6 and duration < 1.4, "from tipping to lying takes a readable moment: " .. duration)
+end)
+
+T.test("falling off a ledge starts from the pitched stumble pose, not upright", function()
+	local ledge = World.fromLayout({
+		{ name = "Floor", kind = "floor", center = Vector3.new(0, -0.5, 10), size = Vector3.new(10, 1, 20) },
+	})
+	local c = Drive.new(Vector3.new(0, 0, 16), ledge)
+	local entry = nil
+	for _ = 1, 60 * 4 do
+		for _ = 1, 2 do
+			c:step({ move = F, sprint = false }, 1 / 120)
+		end
+		local s = c:getState()
+		if s.mode == "Fallen" then
+			local fall = s.fall :: any
+			entry = { angle = fall.angle, tilt = fall.entryTilt, stumble = fall.entryStumble }
+			break
+		end
+	end
+	local e = entry :: any
+	T.check(e ~= nil, "it fell")
+	T.check(e.tilt > 0.5, "torso pitch carried into the fall: " .. e.tilt)
+	T.check(e.angle < 0.1, "rotation starts from zero: " .. e.angle)
+	T.check(e.stumble, "arms and crouch carry over too")
 end)
