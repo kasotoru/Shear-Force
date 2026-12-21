@@ -43,7 +43,7 @@ Bindings live in `Tuning.Bindings` in [src/shared/Tuning.luau](src/shared/Tuning
 |---|---|---|
 | `src/shared` | `ReplicatedStorage.ShearForce` | Tuning and the pure movement simulation (World, Locomotion, Footing, Controller, FixedStep) |
 | `src/server` | `ServerScriptService.ShearForce` | `Arena` builds the graybox arena from `Tuning.Arena` |
-| `src/client` | `StarterPlayer.StarterPlayerScripts.ShearForceClient` | `Main` plus input, camera, robot presentation and debug display |
+| `src/client` | `StarterPlayer.StarterPlayerScripts.ShearForceClient` | `Main` plus input, camera, robot presentation (including the fall ragdoll) and debug display |
 | `tests` | not synced | Offline specs run by `tools/run_tests.py` with the Luau CLI |
 | `tools` | not synced | `check.py`, `run_tests.py`, `update_luau_types.py`, Roblox type definitions |
 

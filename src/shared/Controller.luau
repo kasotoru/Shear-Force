@@ -23,6 +23,7 @@ local Movement = Tuning.Movement
 local Balance = Tuning.Balance
 local Fall = Tuning.Fall
 local Rig = Tuning.Rig
+local Ragdoll = Tuning.Ragdoll
 local FootTuning = Tuning.Footing
 
 local ZERO = Vector3.new(0, 0, 0)
@@ -46,6 +47,9 @@ export type FallState = {
 	entryTilt: number, -- torso pitch (radians) the robot had when it started to fall; the view fades it out
 	entryStumble: boolean, -- whether it was already stumbling (crouched, arms flailing) when it fell
 	footOffsets: { Vector3 }, -- each foot relative to the pivot when the fall began (the view keeps the feet there)
+	external: boolean, -- a physics ragdoll owns the body; the view feeds samples instead of the kinematic knockdown
+	stillTime: number, -- seconds the ragdoll has been below Ragdoll.SettleSpeed
+	externalTime: number, -- seconds since the ragdoll attached
 	angularSpeed: number,
 	slide: Vector3,
 	settled: boolean,
@@ -58,6 +62,11 @@ export type GetUpState = {
 	fromAngle: number,
 	direction: Vector3,
 	elapsed: number,
+}
+
+export type RagdollSample = {
+	position: Vector3, -- pelvis position
+	speed: number, -- fastest main-part speed in studs/s
 }
 
 export type Counters = {
@@ -106,6 +115,7 @@ export type Controller = typeof(setmetatable(
 		spawnFacing: Vector3,
 		state: State,
 		recoverRequested: boolean,
+		ragdollSample: RagdollSample?,
 	},
 	Controller
 ))
@@ -166,6 +176,7 @@ function Controller.new(world: World.World, spawnPosition: Vector3, spawnFacing:
 		spawnFacing = spawnFacing,
 		state = (nil :: any) :: State,
 		recoverRequested = false,
+		ragdollSample = nil,
 	}, Controller)
 	self:reset()
 	self.state.counters.resets = 0
@@ -178,12 +189,35 @@ function Controller.reset(self: Controller)
 	local groundY = self.world:groundAt(self.spawnPosition.X, self.spawnPosition.Z, self.spawnPosition.Y + 50) or 0
 	self.state = standingState(self.world, self.spawnPosition, self.spawnFacing, groundY)
 	self.recoverRequested = false
+	self.ragdollSample = nil
 	if previous then
 		-- Counters survive a reset so a play session can be reviewed; everything that moves does not.
 		self.state.counters = previous.counters
 		self.state.counters.resets += 1
 	end
 	pushEvent(self.state, "reset", "spawn")
+end
+
+-- The view built a physics ragdoll for the current fall: stop the kinematic knockdown and follow the samples.
+-- Returns false when the robot is not in a fall (nothing to attach to).
+function Controller.attachRagdoll(self: Controller): boolean
+	local state = self.state
+	if state.mode ~= "Fallen" or state.fall == nil then
+		return false
+	end
+	local fall = state.fall :: FallState
+	fall.external = true
+	fall.stillTime = 0
+	fall.externalTime = 0
+	fall.angularSpeed = 0
+	-- The ragdoll decides when the body is down: forget anything the kinematic knockdown concluded.
+	fall.settled = false
+	fall.timeDown = 0
+	return true
+end
+
+function Controller.feedRagdoll(self: Controller, position: Vector3, speed: number)
+	self.ragdollSample = { position = position, speed = speed }
 end
 
 -- Space: ask to stand up. Only honoured while Fallen and down long enough; otherwise ignored with a notice.
@@ -387,6 +421,9 @@ local function enterFall(self: Controller, reason: string)
 		entryTilt = math.min(state.lean.Magnitude * Balance.TorsoPitchPerLean, 0.9),
 		entryStumble = state.mode == "Stumble",
 		footOffsets = footOffsets,
+		external = false,
+		stillTime = 0,
+		externalTime = 0,
 		angularSpeed = Fall.StartAngularSpeed,
 		slide = state.velocity,
 		settled = false,
@@ -665,9 +702,8 @@ local function findStandSpot(self: Controller, fall: FallState): (Vector3?, numb
 	return nil, nil
 end
 
-local function stepFallen(self: Controller, dt: number)
+local function stepKinematicFall(self: Controller, fall: FallState, dt: number)
 	local state = self.state
-	local fall = state.fall :: FallState
 	if not fall.settled then
 		fall.angularSpeed += Fall.TipGravity * math.sin(fall.angle) * dt
 		fall.angle += fall.angularSpeed * dt
@@ -702,6 +738,45 @@ local function stepFallen(self: Controller, dt: number)
 	fall.pivot = Vector3.new(corrected.X, groundY, corrected.Z)
 	state.position = fall.pivot
 	state.velocity = fall.slide
+	state.lean = ZERO
+end
+
+-- A physics ragdoll owns the body. The view feeds the pelvis position and the fastest part speed each frame; the
+-- controller follows the pelvis (for the camera and the stand-up spot) and decides when the robot lies still.
+local function stepRagdollFall(self: Controller, fall: FallState, dt: number)
+	local state = self.state
+	fall.externalTime += dt
+	local sample = self.ragdollSample
+	if sample then
+		local groundY = self.world:groundAt(sample.position.X, sample.position.Z, sample.position.Y + 1) or fall.pivot.Y
+		fall.pivot = Vector3.new(sample.position.X, groundY, sample.position.Z)
+		if sample.speed < Ragdoll.SettleSpeed then
+			fall.stillTime += dt
+		else
+			fall.stillTime = 0
+		end
+	end
+	state.position = fall.pivot
+	state.velocity = ZERO
+	if not fall.settled then
+		if fall.stillTime >= Ragdoll.SettleTime or fall.externalTime >= Ragdoll.MaxTime then
+			fall.settled = true
+			fall.stillTime = 0
+			pushEvent(state, "down", "lying")
+		end
+	else
+		fall.timeDown += dt
+	end
+end
+
+local function stepFallen(self: Controller, dt: number)
+	local state = self.state
+	local fall = state.fall :: FallState
+	if fall.external then
+		stepRagdollFall(self, fall, dt)
+	else
+		stepKinematicFall(self, fall, dt)
+	end
 	state.lean = ZERO
 
 	if self.recoverRequested then

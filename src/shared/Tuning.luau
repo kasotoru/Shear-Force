@@ -40,7 +40,11 @@ Tuning.Rig = {
 	PelvisSize = Vector3.new(1.5, 0.6, 0.9),
 	TorsoSize = Vector3.new(2.0, 2.0, 1.2),
 	HeadSize = Vector3.new(1.1, 1.0, 1.1),
-	ArmSize = Vector3.new(0.45, 2.0, 0.45),
+	-- Each arm has two joints: the shoulder (torso to upper arm) and the elbow (upper arm to forearm).
+	ArmThickness = 0.45,
+	UpperArmLength = 1.0,
+	ForeArmLength = 1.0,
+	JointSize = 0.6, -- diameter of the shoulder and elbow joint caps
 	LegThickness = 0.45,
 	-- Logical body collider: an upright cylinder. Its bottom sits BodyClearance above the support height so
 	-- the legs, not the body, deal with anything lower than that (the crate top is 1.0).
@@ -136,6 +140,31 @@ Tuning.Fall = {
 	GetUpTime = 0.6,
 	StandSearchRadii = { 1, 2, 3 }, -- rings searched for a clear spot when standing where it lies is blocked
 	StandSearchDirections = 8,
+}
+
+-- Physics ragdoll used when the robot falls (client-side, built by RobotView/Ragdoll). When Enabled the
+-- Controller hands the knockdown to the physics sample the view feeds back; if it is off, or no ragdoll attaches,
+-- the kinematic knockdown in Tuning.Fall runs instead.
+Tuning.Ragdoll = {
+	Enabled = true,
+	Density = 0.7,
+	Friction = 0.8,
+	Elasticity = 0.05,
+	-- Joint limits in degrees.
+	SpineAngle = 35,
+	NeckAngle = 55,
+	ShoulderAngle = 110,
+	ElbowMin = -5, -- hinge limits: the elbow bends one way only
+	ElbowMax = 150,
+	HipAngle = 75,
+	KneeAngle = 60,
+	AnkleAngle = 35,
+	TwistAngle = 35,
+	-- The robot counts as lying still once its fastest main part stays under SettleSpeed (studs/s) for SettleTime
+	-- (seconds). MaxTime is a backstop so a jittering ragdoll cannot keep the robot down forever.
+	SettleSpeed = 1.0,
+	SettleTime = 0.5,
+	MaxTime = 6,
 }
 
 Tuning.Camera = {

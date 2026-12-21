@@ -5,13 +5,19 @@
 --
 -- Upright and Stumble: pelvis over the support height, torso pitched toward the lean, legs solved with
 -- two-bone IK to the simulated foot contacts, arms counter-swinging (and flailing out while stumbling).
--- Fallen and GettingUp: the upright pose rotated rigidly about the support point along the fall direction.
+-- Arms have two joints each: a shoulder (torso to upper arm) and an elbow (upper arm to forearm), drawn as
+-- small joint caps.
+-- Fallen: a physics ragdoll (Ragdoll.luau) launched from the pose the robot was in, so the fall continues the stumble.
+-- The Controller follows the ragdoll through feedRagdoll. GettingUp: the ragdoll is frozen and blended to a
+-- standing pose. If Tuning.Ragdoll.Enabled is false, or building the ragdoll fails, the old kinematic fall pose
+-- (the upright pose rotated about the support point) is used instead.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Shared = ReplicatedStorage:WaitForChild("ShearForce")
 local Tuning = require(Shared:WaitForChild("Tuning"))
 local Controller = require(Shared:WaitForChild("Controller"))
+local Ragdoll = require(script.Parent:WaitForChild("Ragdoll"))
 
 local Rig = Tuning.Rig
 local MODEL_NAME = "ShearForceRobot"
@@ -28,6 +34,8 @@ export type RobotView = typeof(setmetatable(
 		names: { string },
 		collider: BasePart,
 		phase: number,
+		ragdoll: { Instance }?, -- the constraints and welds Ragdoll.start created, while the ragdoll is active
+		getUpFrom: { [string]: CFrame }?, -- ragdoll pose frozen at the start of a get-up
 	},
 	RobotView
 ))
@@ -72,10 +80,15 @@ function RobotView.new(): RobotView
 	parts.Head = makePart(model, "Head", Rig.HeadSize, BODY_COLOR)
 	parts.Visor = makePart(model, "Visor", Vector3.new(Rig.HeadSize.X * 0.8, 0.25, 0.1), Color3.fromRGB(40, 220, 255))
 	parts.Visor.Material = Enum.Material.Neon
-	parts.LeftArm = makePart(model, "LeftArm", Rig.ArmSize, ACCENT_LEFT)
-	parts.RightArm = makePart(model, "RightArm", Rig.ArmSize, ACCENT_RIGHT)
 	for _, side in { "Left", "Right" } do
 		local color = if side == "Left" then ACCENT_LEFT else ACCENT_RIGHT
+		local armThick = Rig.ArmThickness
+		parts[side .. "UpperArm"] = makePart(model, side .. "UpperArm", Vector3.new(armThick, Rig.UpperArmLength, armThick), color)
+		parts[side .. "ForeArm"] = makePart(model, side .. "ForeArm", Vector3.new(armThick, Rig.ForeArmLength, armThick), color)
+		for _, joint in { "Shoulder", "Elbow" } do
+			local size = Vector3.new(Rig.JointSize, Rig.JointSize, Rig.JointSize)
+			parts[side .. joint] = makePart(model, side .. joint, size, LIMB_COLOR, Enum.PartType.Ball)
+		end
 		parts[side .. "Thigh"] = makePart(model, side .. "Thigh", Vector3.new(thick, thick, Rig.ThighLength), LIMB_COLOR)
 		parts[side .. "Shin"] = makePart(model, side .. "Shin", Vector3.new(thick, thick, Rig.ShinLength), LIMB_COLOR)
 		parts[side .. "Foot"] = makePart(model, side .. "Foot", Rig.FootSize, color)
@@ -99,7 +112,16 @@ function RobotView.new(): RobotView
 	end
 	table.insert(names, "BodyCollider")
 	table.insert(order, collider)
-	return setmetatable({ model = model, parts = parts, order = order, names = names, collider = collider, phase = 0 }, RobotView)
+	return setmetatable({
+		model = model,
+		parts = parts,
+		order = order,
+		names = names,
+		collider = collider,
+		phase = 0,
+		ragdoll = nil,
+		getUpFrom = nil,
+	}, RobotView)
 end
 
 function RobotView.setColliderVisible(self: RobotView, visible: boolean)
@@ -137,7 +159,7 @@ end
 
 -- Overrides while falling, so the stumble pose fades out instead of snapping: torso pitch (radians about
 -- tiltAxis), crouch (studs) and arm flail (radians).
-type PoseOptions = { tilt: number?, tiltAxis: Vector3?, crouch: number?, flail: number? }
+type PoseOptions = { tilt: number?, tiltAxis: Vector3?, crouch: number?, flail: number?, facing: Vector3? }
 
 -- Upright pose in world space for a body at `base` (support point) with optional overrides.
 local function uprightPose(
@@ -147,7 +169,7 @@ local function uprightPose(
 	feetWorld: { Vector3 }?,
 	options: PoseOptions?
 ): { [string]: CFrame }
-	local facing = state.facing
+	local facing = if options and options.facing then options.facing else state.facing
 	local right = Vector3.new(-facing.Z, 0, facing.X)
 	local leanMagnitude = state.lean.Magnitude
 	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(state.lean.Unit) else right
@@ -177,12 +199,24 @@ local function uprightPose(
 	if options and options.flail then
 		flail = options.flail
 	end
+	local runFraction = math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1)
+	local flailAmount = math.clamp((flail - 0.08) / 0.82, 0, 1)
 	for _, sideSign in { -1, 1 } do
-		local name = if sideSign < 0 then "LeftArm" else "RightArm"
+		local side = if sideSign < 0 then "Left" else "Right"
+		-- Shoulder joint on the torso's side; the upper arm hangs from it and swings with the stride.
 		local shoulder = pose.Torso
-			* CFrame.new(sideSign * (Rig.TorsoSize.X * 0.5 + Rig.ArmSize.X * 0.5 + 0.05), Rig.TorsoSize.Y * 0.5 - 0.2, 0)
-		local rotation = CFrame.Angles(swing * sideSign, 0, flail * sideSign)
-		pose[name] = shoulder * rotation * CFrame.new(0, -Rig.ArmSize.Y * 0.5, 0)
+			* CFrame.new(sideSign * (Rig.TorsoSize.X * 0.5 + Rig.ArmThickness * 0.5 + 0.05), Rig.TorsoSize.Y * 0.5 - 0.2, 0)
+		local shoulderTurn = shoulder * CFrame.Angles(swing * sideSign, 0, flail * sideSign)
+		pose[side .. "Shoulder"] = shoulder
+		pose[side .. "UpperArm"] = shoulderTurn * CFrame.new(0, -Rig.UpperArmLength * 0.5, 0)
+		-- Elbow joint at the end of the upper arm; the forearm bends forward only. It bends more on the forward
+		-- swing of a run, and loosely while the arms flail.
+		local elbow = shoulderTurn * CFrame.new(0, -Rig.UpperArmLength, 0)
+		local runBend = 0.15 + runFraction * (0.5 + 0.7 * math.max(0, math.sin(self.phase) * sideSign))
+		local flailBend = 0.7 + 0.5 * math.sin(self.phase * 4 + sideSign)
+		local bend = runBend + (flailBend - runBend) * flailAmount
+		pose[side .. "Elbow"] = elbow
+		pose[side .. "ForeArm"] = elbow * CFrame.Angles(bend, 0, 0) * CFrame.new(0, -Rig.ForeArmLength * 0.5, 0)
 	end
 
 	-- Legs to the foot contacts.
@@ -210,55 +244,154 @@ local function rotateAbout(pose: { [string]: CFrame }, pivot: Vector3, rotation:
 	end
 end
 
-function RobotView.update(self: RobotView, state: Controller.State, dt: number)
+-- Pose for Fallen/GettingUp without physics: the upright pose rotated about the support point.
+local function kinematicFallPose(self: RobotView, state: Controller.State): { [string]: CFrame }
+	local base: Vector3
+	local direction: Vector3
+	local angle: number
+	if state.mode == "Fallen" then
+		local fall = state.fall :: Controller.FallState
+		base, direction, angle = fall.pivot, fall.direction, fall.angle
+	else
+		local getUp = state.getUp :: Controller.GetUpState
+		local u = math.clamp(getUp.elapsed / Tuning.Fall.GetUpTime, 0, 1)
+		local eased = 1 - (1 - u) * (1 - u)
+		base, direction, angle = state.position, getUp.direction, getUp.fromAngle * (1 - eased)
+	end
+	local right = Vector3.new(-direction.Z, 0, direction.X)
+	local fall = state.fall :: Controller.FallState
+	-- Carry the stumble over: the feet stay where they were, and the torso pitch, crouch and arm flail fade out
+	-- as the body rotates (torso pitch + body angle stays continuous until the body passes the entry pitch).
+	local fade = if fall.entryTilt > 1e-3 and state.mode == "Fallen" then math.clamp(1 - angle / fall.entryTilt, 0, 1) else 0
+	local stanceOffsets = { -right * Rig.StanceHalfWidth, right * Rig.StanceHalfWidth }
+	local blend = 0
+	if state.mode == "GettingUp" then
+		local getUp = state.getUp :: Controller.GetUpState
+		local u = math.clamp(getUp.elapsed / Tuning.Fall.GetUpTime, 0, 1)
+		blend = 1 - (1 - u) * (1 - u)
+	end
+	local feetWorld = {}
+	for index = 1, 2 do
+		feetWorld[index] = base + fall.footOffsets[index]:Lerp(stanceOffsets[index], blend)
+	end
+	local stumbleFlail = 0.9 + 0.2 * math.sin(self.phase * 3)
+	local pose = uprightPose(self, state, base, feetWorld, {
+		tilt = fall.entryTilt * fade,
+		tiltAxis = -right,
+		crouch = if fall.entryStumble then 0.25 * fade else 0,
+		flail = if fall.entryStumble then 0.08 + (stumbleFlail - 0.08) * fade else 0.08,
+	})
+	-- Lift the pivot slightly as the body goes flat so limbs rest on the surface rather than in it.
+	local lift = math.sin(angle) * (Rig.TorsoSize.Z * 0.5)
+	rotateAbout(pose, base, CFrame.fromAxisAngle(right, -angle))
+	for name, cframe in pose do
+		pose[name] = cframe + UP * lift
+	end
+	return pose
+end
+
+-- Standing pose a get-up blends toward: feet in a neat stance under the (moving) get-up position.
+local function standingPose(self: RobotView, state: Controller.State): { [string]: CFrame }
+	local getUp = state.getUp :: Controller.GetUpState
+	local base = state.position
+	local right = Vector3.new(-getUp.direction.Z, 0, getUp.direction.X)
+	local feetWorld = {
+		base - right * Rig.StanceHalfWidth,
+		base + right * Rig.StanceHalfWidth,
+	}
+	return uprightPose(self, state, base, feetWorld, { tilt = 0, crouch = 0, flail = 0.08, facing = getUp.direction })
+end
+
+-- Turn the robot into a ragdoll, launched from the pose it was just in. Returns false (and leaves the robot as an
+-- anchored presentation) if anything fails, so the kinematic fall still works.
+function RobotView.beginRagdoll(self: RobotView, controller: Controller.Controller, state: Controller.State): boolean
+	local fall = state.fall :: Controller.FallState
+	local ok, created = pcall(function()
+		local pose = kinematicFallPose(self, state)
+		local right = Vector3.new(-fall.direction.Z, 0, fall.direction.X)
+		-- The kinematic fall rotates about `right` by -angle, so the body tips about -right.
+		local omega = -right * Tuning.Fall.StartAngularSpeed
+		return Ragdoll.start(self.parts, pose, fall.pivot, state.velocity, omega)
+	end)
+	if not ok then
+		warn("[ShearForce] ragdoll failed, using the kinematic fall: " .. tostring(created))
+		Ragdoll.stop(self.parts, {})
+		return false
+	end
+	self.ragdoll = created :: { Instance }
+	self.getUpFrom = nil
+	controller:attachRagdoll()
+	return true
+end
+
+-- Remove the ragdoll. With `freeze`, remember where the parts lay so a get-up can blend from there.
+function RobotView.endRagdoll(self: RobotView, freeze: boolean)
+	local created = self.ragdoll
+	if created == nil then
+		return
+	end
+	local frozen: { [string]: CFrame }? = nil
+	if freeze then
+		frozen = {}
+		for name, part in self.parts do
+			(frozen :: { [string]: CFrame })[name] = part.CFrame
+		end
+	end
+	Ragdoll.stop(self.parts, created)
+	self.ragdoll = nil
+	self.getUpFrom = frozen
+end
+
+function RobotView.update(self: RobotView, controller: Controller.Controller, dt: number)
+	local state = controller:getState()
 	local speed = state.velocity.Magnitude
 	-- Arm swing phase advances with distance travelled (one cycle per two strides, roughly).
 	self.phase = (self.phase + dt * (2 + speed * 0.9)) % (math.pi * 2)
 
+	local mode = state.mode
+	if mode == "Fallen" and Tuning.Ragdoll.Enabled then
+		if self.ragdoll == nil then
+			self:beginRagdoll(controller, state)
+		end
+		if self.ragdoll ~= nil then
+			-- Physics drives the parts; tell the Controller where the pelvis is and how fast the body is moving.
+			local position, partSpeed = Ragdoll.sample(self.parts)
+			controller:feedRagdoll(position, partSpeed)
+			local pivot = (state.fall :: Controller.FallState).pivot
+			local colliderLength = Rig.BodyHeight - Rig.BodyClearance
+			self.collider.CFrame = CFrame.new(pivot + UP * (Rig.BodyClearance + colliderLength * 0.5)) * CFrame.Angles(0, 0, math.pi / 2)
+			return
+		end
+	end
+
 	local pose: { [string]: CFrame }
-	if state.mode == "Fallen" or state.mode == "GettingUp" then
-		local base: Vector3
-		local direction: Vector3
-		local angle: number
-		if state.mode == "Fallen" then
-			local fall = state.fall :: Controller.FallState
-			base, direction, angle = fall.pivot, fall.direction, fall.angle
-		else
+	if mode == "GettingUp" then
+		if self.ragdoll ~= nil then
+			self:endRagdoll(true)
+		end
+		local from = self.getUpFrom
+		if from ~= nil then
 			local getUp = state.getUp :: Controller.GetUpState
 			local u = math.clamp(getUp.elapsed / Tuning.Fall.GetUpTime, 0, 1)
 			local eased = 1 - (1 - u) * (1 - u)
-			base, direction, angle = state.position, getUp.direction, getUp.fromAngle * (1 - eased)
+			pose = standingPose(self, state)
+			for name, target in pose do
+				local start = from[name]
+				if start then
+					pose[name] = start:Lerp(target, eased)
+				end
+			end
+		else
+			pose = kinematicFallPose(self, state)
 		end
-		local right = Vector3.new(-direction.Z, 0, direction.X)
-		local fall = state.fall :: Controller.FallState
-		-- Carry the stumble over: the feet stay where they were, and the torso pitch, crouch and arm flail fade out
-		-- as the body rotates (torso pitch + body angle stays continuous until the body passes the entry pitch).
-		local fade = if fall.entryTilt > 1e-3 and state.mode == "Fallen" then math.clamp(1 - angle / fall.entryTilt, 0, 1) else 0
-		local stanceOffsets = { -right * Rig.StanceHalfWidth, right * Rig.StanceHalfWidth }
-		local blend = 0
-		if state.mode == "GettingUp" then
-			local getUp = state.getUp :: Controller.GetUpState
-			local u = math.clamp(getUp.elapsed / Tuning.Fall.GetUpTime, 0, 1)
-			blend = 1 - (1 - u) * (1 - u)
-		end
-		local feetWorld = {}
-		for index = 1, 2 do
-			feetWorld[index] = base + fall.footOffsets[index]:Lerp(stanceOffsets[index], blend)
-		end
-		local stumbleFlail = 0.9 + 0.2 * math.sin(self.phase * 3)
-		pose = uprightPose(self, state, base, feetWorld, {
-			tilt = fall.entryTilt * fade,
-			tiltAxis = -right,
-			crouch = if fall.entryStumble then 0.25 * fade else 0,
-			flail = if fall.entryStumble then 0.08 + (stumbleFlail - 0.08) * fade else 0.08,
-		})
-		-- Lift the pivot slightly as the body goes flat so limbs rest on the surface rather than in it.
-		local lift = math.sin(angle) * (Rig.TorsoSize.Z * 0.5)
-		rotateAbout(pose, base, CFrame.fromAxisAngle(right, -angle))
-		for name, cframe in pose do
-			pose[name] = cframe + UP * lift
-		end
+	elseif mode == "Fallen" then
+		pose = kinematicFallPose(self, state)
 	else
+		-- Upright or stumbling (including right after a reset): presentation parts again.
+		if self.ragdoll ~= nil then
+			self:endRagdoll(false)
+		end
+		self.getUpFrom = nil
 		pose = uprightPose(self, state, state.position, nil)
 	end
 

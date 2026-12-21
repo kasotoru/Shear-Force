@@ -76,7 +76,7 @@ RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value +
 	end)
 
 	local state = controller:getState()
-	robot:update(state, frameTime)
+	robot:update(controller, frameTime)
 	cameraRig:update(frameTime, state.position)
 	debugView:update(state, math.floor(frameRate + 0.5))
 end)

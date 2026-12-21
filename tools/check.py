@@ -42,6 +42,7 @@ EXPECTED_WIRING = {
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/Input": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/CameraRig": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/RobotView": "ModuleScript",
+    "StarterPlayer/StarterPlayerScripts/ShearForceClient/Ragdoll": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/DebugView": "ModuleScript",
 }
 
