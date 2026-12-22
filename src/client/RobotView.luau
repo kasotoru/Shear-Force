@@ -36,6 +36,7 @@ export type RobotView = typeof(setmetatable(
 		phase: number,
 		ragdoll: { Instance }?, -- the constraints and welds Ragdoll.start created, while the ragdoll is active
 		getUpFrom: { [string]: CFrame }?, -- ragdoll pose frozen at the start of a get-up
+		smoothFeet: { Vector3 }?, -- low-passed foot contacts used for drawing
 	},
 	RobotView
 ))
@@ -43,6 +44,7 @@ export type RobotView = typeof(setmetatable(
 local BODY_COLOR = Color3.fromRGB(196, 200, 206)
 local LIMB_COLOR = Color3.fromRGB(120, 126, 136)
 local JOINT_TRANSPARENCY = 0.5
+local FOOT_SMOOTHING = 26 -- 1/s
 local ACCENT_LEFT = Color3.fromRGB(70, 140, 220)
 local ACCENT_RIGHT = Color3.fromRGB(230, 120, 60)
 
@@ -52,8 +54,8 @@ local function makePart(model: Model, name: string, size: Vector3, color: Color3
 	part.Size = size
 	part.Color = color
 	part.Material = Enum.Material.SmoothPlastic
-	if color == LIMB_COLOR then
-		part.Transparency = JOINT_TRANSPARENCY -- the grey joint and limb segments are half see-through
+	if color == LIMB_COLOR and (shape == Enum.PartType.Ball or name == "Pelvis") then
+		part.Transparency = JOINT_TRANSPARENCY -- the grey joints (and pelvis) are half see-through; the legs are solid
 	end
 	part.Shape = shape or Enum.PartType.Block
 	part.Anchored = true
@@ -379,6 +381,9 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 	self.phase = (self.phase + dt * (2 + speed * 0.9)) % (math.pi * 2)
 
 	local mode = state.mode
+	if mode ~= "Upright" and mode ~= "Stumble" then
+		self.smoothFeet = nil
+	end
 	if mode == "Fallen" and Tuning.Ragdoll.Enabled then
 		if self.ragdoll == nil then
 			self:beginRagdoll(controller, state)
@@ -422,7 +427,20 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 			self:endRagdoll(false)
 		end
 		self.getUpFrom = nil
-		pose = uprightPose(self, state, state.position, nil)
+		-- Draw the feet through a short low-pass so a swing blends into the body's motion instead of
+		-- starting and stopping abruptly (the simulated contacts themselves are unchanged).
+		local smoothed = self.smoothFeet
+		local keep = 1 - math.exp(-FOOT_SMOOTHING * dt)
+		local feetWorld = {}
+		for index, foot in state.feet do
+			local previous: Vector3 = foot.position
+			if smoothed ~= nil and (smoothed[index] - foot.position).Magnitude <= 4 then
+				previous = smoothed[index]
+			end
+			feetWorld[index] = previous:Lerp(foot.position, keep)
+		end
+		self.smoothFeet = feetWorld
+		pose = uprightPose(self, state, state.position, feetWorld)
 	end
 
 	local cframes = table.create(#self.order)

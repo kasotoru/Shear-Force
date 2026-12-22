@@ -32,27 +32,27 @@ Tuning.Arena = {
 }
 
 Tuning.Rig = {
-	-- Sized so the whole robot is about 4.9 studs tall (the game's maximum avatar height is 5) with the legs
-	-- nearly straight when standing.
-	HipHeight = 2.4, -- pelvis above the average planted sole
-	ThighLength = 1.0,
-	ShinLength = 1.0,
-	StanceHalfWidth = 0.5, -- each hip's sideways offset from the body centre
-	FootSize = Vector3.new(0.65, 0.3, 1.0),
-	PelvisSize = Vector3.new(1.4, 0.5, 0.9),
-	TorsoSize = Vector3.new(1.8, 1.4, 1.1),
-	HeadSize = Vector3.new(1.0, 0.8, 1.0),
+	-- Sized so the whole robot is about 7.75 studs tall (the game's maximum avatar height is 8): the previous
+	-- 4.9-stud robot scaled by 1.5, with a longer torso (2.5) and slightly longer arms (1.4 per segment).
+	HipHeight = 3.6, -- pelvis above the average planted sole
+	ThighLength = 1.5,
+	ShinLength = 1.5,
+	StanceHalfWidth = 0.75, -- each hip's sideways offset from the body centre
+	FootSize = Vector3.new(0.98, 0.45, 1.5),
+	PelvisSize = Vector3.new(2.1, 0.75, 1.35),
+	TorsoSize = Vector3.new(2.7, 2.5, 1.65),
+	HeadSize = Vector3.new(1.5, 1.2, 1.5),
 	-- Each arm has two joints: the shoulder (torso to upper arm) and the elbow (upper arm to forearm).
-	ArmThickness = 0.45,
-	UpperArmLength = 0.8,
-	ForeArmLength = 0.8,
-	JointSize = 0.55, -- diameter of the shoulder and elbow joint caps
-	LegThickness = 0.4,
+	ArmThickness = 0.65,
+	UpperArmLength = 1.4,
+	ForeArmLength = 1.4,
+	JointSize = 0.8, -- diameter of the shoulder and elbow joint caps
+	LegThickness = 0.6,
 	-- Logical body collider: an upright cylinder. Its bottom sits BodyClearance above the support height so
 	-- the legs, not the body, deal with anything lower than that (the crate top is 1.0).
-	BodyRadius = 1.0,
+	BodyRadius = 1.4,
 	BodyClearance = 1.2,
-	BodyHeight = 4.9,
+	BodyHeight = 7.7,
 }
 
 Tuning.Movement = {
@@ -75,12 +75,12 @@ Tuning.Movement = {
 	SingleSupportGrip = 0.8,
 	UnsupportedGrip = 0.4,
 	FacingTurnRateWalk = 10, -- rad/s, the fastest the body can turn
-	FacingTurnRateSprint = 5,
+	FacingTurnRateSprint = 10,
 	-- Turning is a spring, not a constant rate: the turn speed builds up at FacingTurnAccel (rad/s^2), eases out
 	-- as the remaining angle shrinks (FacingTurnStiffness, 1/s) and coasts to a stop when input is released.
 	-- A sprinting body is heavier, so it winds up and unwinds more slowly.
 	FacingTurnAccelWalk = 60,
-	FacingTurnAccelSprint = 26,
+	FacingTurnAccelSprint = 60,
 	FacingTurnStiffness = 9,
 	-- Body language while turning (visual only): bank into the turn, twist the torso and lead with the head.
 	BankPerTurnSpeed = 0.0035, -- radians of roll per (rad/s of turn x studs/s of speed)
@@ -200,8 +200,8 @@ Tuning.Ragdoll = {
 }
 
 Tuning.Camera = {
-	Distance = 16,
-	Height = 3.5, -- look-at point above the body base
+	Distance = 22,
+	Height = 5.2, -- look-at point above the body base
 	MinPitch = -1.2,
 	MaxPitch = 0.35,
 	StartPitch = -0.35,
