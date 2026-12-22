@@ -49,6 +49,36 @@ WASD camera-relative movement · mouse aims, the robot always turns to face the 
 - **Legs never stretch.** `RobotView` clamps the ankle to the leg's reach (98% of thigh + shin), dragging a foot that is too far along the floor toward the hip instead of letting the bones stretch or separate. The foot stays attached to the shin. This is a safety net for the moments feet still lag (mid-stumble catches); it is view-only and unverified in Studio.
 - **Presentation.** Every limb is an anchored (until a fall turns it into a ragdoll), non-colliding, non-queryable part posed with `BulkMoveTo`, and legs use two-bone IK to the simulated contacts. Collision is the logical body cylinder (radius 1.0, starting 1.2 above the support height), drawn as a translucent red cylinder when debug is on.
 
+### Pass 1 follow-up: articulation and physical balance (Phases 1-4, branch `claude/pass-01-articulation-balance`)
+
+This section supersedes the older lean, strain and threshold descriptions above wherever they disagree.
+
+**Motion owner per stage.**
+
+| Stage | Owner of body motion |
+| --- | --- |
+| Upright and Stumble, hips (planar velocity) | `Locomotion` (momentum model), run by `Controller` |
+| Upright and Stumble, torso tilt | `TorsoBody` (inverted pendulum on the hips: gravity, compliant upright drive, limited restoring torque), stepped by `Controller` |
+| Feet | `Footing` (planted, swing, retarget) planned by `Controller` |
+| Camera aim, neck, waist | `Posture` (view only; bounded while unstable; cannot topple a planted robot) |
+| Arms | `ArmChain` + `ArmBalance` (view only, driven by tilt) |
+| Fallen | the Roblox ragdoll (`Ragdoll`), started with the measured linear and angular velocity (`fall.linearVelocity`, `fall.angularVelocity = UP x tiltRate`) |
+| Get-up | the blend in `RobotView`, then a fresh `Controller` stance |
+
+**Physics.** `Controller.stepOnFeet` computes `room`, the studs of planted-foot support along the lean (3D, so feet on the crate count), then `TorsoBody.step`. The drive (`Body.DriveKp/DriveKd`) saturates at `Gravity * room / CenterHeight`, so little support means little restoring torque. Braking and turning the feet cannot hold (`excess`) and a missing support push the torso (`ExcessTorque`, `UnsupportedTip`). `state.lean = tilt / TorsoPitchPerLean` is kept for display and arms only. A planted foot under or ahead of the hips during a stumble brakes them (`Balance.CatchBrake`, floor `0.4 x SprintSpeed`) and the hips cannot re-accelerate until the stumble ends (`stumbleCeiling`).
+
+**Catch and fall.** Each tick of a stumble `TorsoBody.arrests` simulates `ArrestHorizon` (1 s) with the current support. If it fails, `planCatch` forecasts, per candidate foot, the capture point at landing time (`TorsoBody.capture`), the best reachable landing (`Footing.findLanding`), the time the foot needs (`FootMaxSpeed`, `CatchMinTime`), and whether the swing is obstructed (`Footing.requiredArc`). A foot already in flight is retargeted if it can still plant. The rear foot (relative to travel) swings; the front foot is the support. The fall is inevitable when the support cannot arrest and no catch is viable, and then only once the torso is at least 45 degrees over (`Balance.MinFallTilt`), or at `Body.HardFallTilt`. The reason is `"<cause> -> no catch: <why>"` with `why` one of: no foothold, out of reach (studs short), too late (past `PointOfNoReturn`), swing blocked.
+
+**Tuning paths.** `Tuning.Body` (physics, catch forecast), `Tuning.Balance` (when a stumble starts, trips, kicks, `CatchBrake`, `MinFallTilt`), `Tuning.Footing` (gait, steps), `Tuning.Rig` (leg and arm sizes, `MaxCrouch`), `Tuning.Posture`, `Tuning.Arm`, `Tuning.Movement` (walk 15, sprint 25, sprint floor 8, `Momentum` 0.5, `ReleaseDecel`).
+
+**F3 diagnostics.** Torso tilt and rate, support room and planted count, grip, arrested, catch viable, distance needed, time, inevitable, and the failed-catch reason. Markers: the capture point and the best reachable landing.
+
+**Legs and torso lead.** The legs are 1.65 + 1.65 and the pelvis crouches (`Legs`) so the legs reach the feet instead of dragging them. A planted foot keeps its yaw (`foot.facing`) until it lifts; a foot steps when its yaw error passes `YawTolerance`. Feet are drawn exactly where the simulation puts them (no smoothing). `Footing.RunLean` and `PushOffLean` pitch the torso along travel, so the torso leads and the feet follow.
+
+**Evidence (2026-12-22).** `python tools/check.py`: 7 of 8 pass (tool versions, rojo build, rojo sourcemap wiring, stylua, selene, luau-lsp strict, offline tests: 74 specs). The eighth, the whitespace scan, fails only on the untracked `assets/sword-pickup/` files, which are not part of this work. SCRIPT-RUNTIME scenarios (60 fps): sprint straight is stable; a 90 degree sprint cut stumbles and is caught (speed never under 10); a trip over the crate at sprint recovers when the player keeps running and falls when they cut away; running off a ledge falls within `MaxStepReach + 2.5` of the edge; repeated 0.4 s reversals stumble and are caught (they no longer fall: with half the momentum the catch steps hold); the same tip is caught on open floor and falls where no floor exists ahead (`balance.spec`); reset clears tilt, tilt rate and the balance info. **Not run anywhere:** client scripts (`RobotView`, `Ragdoll`, `CameraRig`, `DebugView`), the ragdoll handoff with real physics, and every question of feel.
+
+**Remaining Founder checks (about 12 minutes, F3 on):** sprint straight, then cut and brake on open floor: a visible stumble that is usually saved. Sprint into the crate: a trip and catch steps; keep running to recover, cut away to fall. Sprint with the crate blocking where the recovery step would land and expect an attempted catch, then a continuous fall only when the F3 panel shows no viable catch. Aim the camera downward while standing and while walking: the robot must stay up. Fall beside the crate, Space to get up, R to reset several times. Watch the legs for foot slide and for the torso leading the legs.
+
 ### Test scene
 
 The floor is 80 × 80 with its top at Y = 0, inside 4-stud walls. The spawn pad is at (0, 0, 30), facing −Z down a marked 6-stud lane. The **crate** sits at the origin: 5 wide (X) × 1 tall × 2.5 deep (Z), top at Y = 1.0, near face at Z = +1.25. There is open floor on every side for turns. All of it is `Tuning.Arena.Boxes`; the server builds parts from that table and the client builds its collision `World` from the same table. During play only, the server hides any pre-existing Workspace part that overlaps the arena (such as a template Baseplate or SpawnLocation) and prints which ones. The saved place is not changed.
@@ -59,10 +89,10 @@ Rig starting values (`Tuning.Rig`): hip height 3.6, thigh and shin 1.5 each (leg
 
 - `rokit.toml` — pins rojo 7.7.1, StyLua 2.6.0, selene 0.32.0, luau-lsp 1.70.1, and luau 0.748.0, matching `../Game Dev/rokit.toml` (actionlint is left out because there is no CI here).
 - `default.project.json`, `.luaurc` (strict), `tests/.luaurc` (nonstrict), `.stylua.toml`, `.styluaignore`, `selene.toml`, `shear.yml`, `.gitignore`.
-- `src/shared/` — `Tuning`, `World`, `Locomotion`, `Footing`, `Controller`, `FixedStep`.
+- `src/shared/` — `Tuning`, `World`, `Locomotion`, `Footing`, `Controller`, `FixedStep`, `Posture`, `ArmChain`, `ArmBalance`, `Legs`, `TorsoBody`.
 - `src/server/Arena.server.luau`.
 - `src/client/` — `Main.client`, `Input`, `CameraRig`, `RobotView`, `Ragdoll`, `DebugView`.
-- `tests/support/` — `Vector3` shim, `framework`, scenario `drive`. `tests/spec/` — `units.spec`, `scenarios.spec`.
+- `tests/support/` — `Vector3` shim, `framework`, scenario `drive`. `tests/spec/` — `units.spec`, `scenarios.spec`, `gait.spec`, `posture.spec`, `arms.spec`, `balance.spec`, `ragdoll.spec`.
 - `tools/` — `check.py`, `run_tests.py`, `update_luau_types.py`, `luau/globalTypes.None.d.luau` (luau-lsp Roblox definitions, downloaded 2026-12-21).
 - `README.md`, `HANDOFF.md`.
 

@@ -29,7 +29,7 @@ end
 -- Grip (studs/s^2) at this speed with this support quality (1 = both feet planted).
 function Locomotion.grip(speed: number, supportFactor: number): number
 	local a = Locomotion.speedFraction(speed)
-	return (Movement.GripAtRest + (Movement.GripAtSprint - Movement.GripAtRest) * a) * supportFactor
+	return (Movement.GripAtRest + (Movement.GripAtSprint - Movement.GripAtRest) * a) * supportFactor / Movement.Momentum
 end
 
 export type StepResult = {
@@ -51,20 +51,31 @@ function Locomotion.step(velocity: Vector3, desired: Vector3, grip: number, dt: 
 	local desiredMagnitude = desired.Magnitude
 	local moving = speed > Movement.StopSpeed
 	local braking = moving and (desiredMagnitude < speed - 1e-3 or desired:Dot(velocity) < 0)
-	local rate = (if braking then Movement.Braking else Movement.Acceleration) * accelScale
+	-- Acceleration along the travel direction is free and limited by the acceleration rate. Everything else (braking,
+	-- reversing, turning) is "held" by the feet: it is limited by the braking rate, which with less momentum is higher.
+	local freeRate = Movement.Acceleration * accelScale
+	local heldRate = (if braking then Movement.Braking else Movement.Acceleration) / Movement.Momentum * accelScale
 	if braking and brakeCap then
-		rate = math.min(rate, brakeCap)
+		heldRate = math.min(heldRate, brakeCap)
 	end
-	local requested = delta.Unit * math.min(deltaMagnitude / dt, rate)
-
-	local free = requested
-	local held = ZERO
+	if braking and desiredMagnitude < 1e-3 then
+		-- Every key released: roll out instead of a dead stop (firm at speed, a gentle tail as it slows).
+		heldRate = (Movement.ReleaseDecel + Movement.ReleaseDecelPerSpeed * speed) * accelScale
+	end
+	local free: Vector3
+	local held: Vector3
 	if moving then
 		local travel = velocity / speed
-		local along = requested:Dot(travel)
-		free = travel * math.max(0, along)
-		held = requested - free
+		local along = delta:Dot(travel)
+		local freeWanted = travel * math.max(0, along)
+		free = if freeWanted.Magnitude / dt > freeRate then freeWanted.Unit * freeRate else freeWanted / dt
+		local heldWanted = delta - freeWanted
+		held = if heldWanted.Magnitude / dt > heldRate then heldWanted.Unit * heldRate else heldWanted / dt
+	else
+		free = delta.Unit * math.min(deltaMagnitude / dt, freeRate)
+		held = ZERO
 	end
+	local requested = free + held
 
 	local heldApplied = held
 	local excess = ZERO

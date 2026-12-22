@@ -5,7 +5,7 @@
 -- parts back to anchored, non-colliding presentation parts.
 --
 -- The parts are created by this client only, so the client simulates them locally (single-player Pass 1).
--- Joints: spine, neck, two shoulders (ball sockets), two elbows (hinges: they bend one way), two hips, two knees
+-- Joints: spine, neck, two shoulders (ball sockets), two elbows (hinges: they bend one way), two wrists (hinges), two hips, two knees
 -- and two ankles (ball sockets with cone limits). Neighbouring parts do not collide with each other.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -24,8 +24,10 @@ local BODY = {
 	"Head",
 	"LeftUpperArm",
 	"LeftForeArm",
+	"LeftHand",
 	"RightUpperArm",
 	"RightForeArm",
+	"RightHand",
 	"LeftThigh",
 	"LeftShin",
 	"LeftFoot",
@@ -41,6 +43,8 @@ local RIDERS: { [string]: string } = {
 	RightShoulder = "Torso",
 	LeftElbow = "LeftUpperArm",
 	RightElbow = "RightUpperArm",
+	LeftWrist = "LeftForeArm",
+	RightWrist = "RightForeArm",
 }
 
 type Joint = {
@@ -94,6 +98,16 @@ local function buildJoints(): { Joint }
 			CFrame.new(0, -Rig.UpperArmLength * 0.5, 0),
 			side .. "ForeArm",
 			CFrame.new(0, Rig.ForeArmLength * 0.5, 0),
+			true,
+			0
+		)
+		-- Wrist: the same joint location as the standing rig; a hinge about the elbow's axis.
+		add(
+			side .. "Wrist",
+			side .. "ForeArm",
+			CFrame.new(0, -Rig.ForeArmLength * 0.5, 0),
+			side .. "Hand",
+			CFrame.new(0, Rig.HandSize.Y * 0.5, 0),
 			true,
 			0
 		)
@@ -187,8 +201,9 @@ function Ragdoll.start(
 			hinge.Attachment0 = attachmentA
 			hinge.Attachment1 = attachmentB
 			hinge.LimitsEnabled = true
-			hinge.LowerAngle = Settings.ElbowMin
-			hinge.UpperAngle = Settings.ElbowMax
+			local isWrist = string.find(joint.name, "Wrist", 1, true) ~= nil
+			hinge.LowerAngle = if isWrist then Settings.WristMin else Settings.ElbowMin
+			hinge.UpperAngle = if isWrist then Settings.WristMax else Settings.ElbowMax
 			hinge.Restitution = 0
 			hinge.Parent = partA
 			table.insert(created, hinge)

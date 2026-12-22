@@ -24,6 +24,8 @@ export type DebugView = typeof(setmetatable(
 		markers: Folder,
 		contactMarkers: { Part },
 		planMarker: Part,
+		captureMarker: Part,
+		landingMarker: Part,
 		velocityArrow: Part,
 		leanArrow: Part,
 		visible: boolean,
@@ -91,7 +93,7 @@ function DebugView.new(): DebugView
 	local panel = Instance.new("TextLabel")
 	panel.Name = "DebugPanel"
 	panel.Position = UDim2.fromOffset(12, 12)
-	panel.Size = UDim2.fromOffset(420, 200)
+	panel.Size = UDim2.fromOffset(520, 290)
 	panel.BackgroundTransparency = 0.35
 	panel.BackgroundColor3 = Color3.new(0, 0, 0)
 	panel.TextColor3 = Color3.new(1, 1, 1)
@@ -110,6 +112,8 @@ function DebugView.new(): DebugView
 		marker(markers, "RightContact", Vector3.new(0.5, 0.5, 0.5), Color3.fromRGB(60, 255, 120), Enum.PartType.Ball),
 	}
 	local plan = marker(markers, "NextPlant", Vector3.new(0.6, 0.6, 0.6), Color3.fromRGB(255, 220, 40), Enum.PartType.Ball)
+	local capture = marker(markers, "CapturePoint", Vector3.new(0.7, 0.7, 0.7), Color3.fromRGB(255, 70, 70), Enum.PartType.Ball)
+	local landing = marker(markers, "BestLanding", Vector3.new(0.9, 0.2, 0.9), Color3.fromRGB(255, 255, 255), Enum.PartType.Cylinder)
 	local velocityArrow = marker(markers, "Velocity", Vector3.new(0.15, 0.15, 1), Color3.fromRGB(80, 170, 255), Enum.PartType.Block)
 	local leanArrow = marker(markers, "Lean", Vector3.new(0.2, 0.2, 1), Color3.fromRGB(255, 70, 70), Enum.PartType.Block)
 	markers.Parent = workspace
@@ -120,6 +124,8 @@ function DebugView.new(): DebugView
 		markers = markers,
 		contactMarkers = contacts,
 		planMarker = plan,
+		captureMarker = capture,
+		landingMarker = landing,
 		velocityArrow = velocityArrow,
 		leanArrow = leanArrow,
 		visible = false,
@@ -171,6 +177,17 @@ function DebugView.update(self: DebugView, state: Controller.State, fps: number)
 		self.planMarker.Transparency = 1
 	end
 	local base = state.position + UP * 0.3
+	local balance = state.balance
+	local showCapture = state.mode == "Stumble" or state.mode == "Upright"
+	self.captureMarker.Transparency = if showCapture then 0.2 else 1
+	self.captureMarker.Position = balance.capturePoint + UP * 0.1
+	local catchPoint = balance.catchPoint
+	if catchPoint and balance.bestLanding and state.mode == "Stumble" then
+		self.landingMarker.Transparency = 0.2
+		self.landingMarker.CFrame = CFrame.new(balance.bestLanding + UP * 0.1) * CFrame.Angles(0, 0, math.pi / 2)
+	else
+		self.landingMarker.Transparency = 1
+	end
 	placeArrow(self.velocityArrow, base, state.velocity, 0.15)
 	placeArrow(self.leanArrow, base + UP * Tuning.Rig.HipHeight, state.lean, 3)
 
@@ -187,13 +204,32 @@ function DebugView.update(self: DebugView, state: Controller.State, fps: number)
 		string.format("state     %s   (%d fps)", state.mode, fps),
 		string.format("speed     %5.2f  sprint limit %d", state.velocity.Magnitude, Tuning.Movement.SprintSpeed),
 		string.format(
-			"lean      %5.2f  stumble %.2f fall %.2f",
-			state.lean.Magnitude,
-			Controller.stumbleThreshold(state.velocity.Magnitude),
-			if state.mode == "Stumble" then state.fallLimit else Controller.fallThreshold(state.velocity.Magnitude)
+			"torso     tilt %4.1f deg (stumble %4.1f, fall gate %2.0f)  rate %.2f rad/s",
+			math.deg(balance.tilt),
+			math.deg(Controller.stumbleTilt(state.velocity.Magnitude)),
+			math.deg(Tuning.Balance.MinFallTilt),
+			balance.tiltRate
 		),
 		string.format("turning   %5.2f rad/s  bank %5.2f", state.turnRate, state.bank),
-		string.format("support   %.2f  leg strain %.2f / %.2f", state.support, state.strain, Tuning.Balance.StrainLimit),
+		string.format(
+			"support   %d planted in reach, room %.2f studs, grip %.2f   arrested: %s",
+			balance.planted,
+			balance.room,
+			state.support,
+			tostring(balance.arrested)
+		),
+		string.format(
+			"catch     %s%s",
+			if balance.catchViable then "viable" else "FAILED",
+			if balance.catchPoint
+				then string.format(
+					"  needed %.1f studs out, lands in %.2fs",
+					(balance.catchPoint - state.position).Magnitude,
+					balance.catchTime
+				)
+				else ""
+		),
+		string.format("          inevitable: %s   %s", tostring(balance.inevitable), balance.catchReason),
 		feet[1],
 		feet[2],
 		"reason    " .. state.lastReason,

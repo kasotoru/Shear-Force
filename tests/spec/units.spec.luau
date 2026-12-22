@@ -50,7 +50,12 @@ T.test("locomotion: accelerates to walk speed in time and stops by braking", fun
 		v = r.velocity
 		stopT += DT
 	end
-	T.near(stopT, Tuning.Movement.WalkSpeed / Tuning.Movement.Braking, 3 * DT, "time to stop from walk")
+	-- v' = -(a + b v): the roll-out takes ln(1 + b v0 / a) / b, longer than a hard brake would.
+	local move = Tuning.Movement
+	local expected = math.log(1 + move.ReleaseDecelPerSpeed * move.WalkSpeed / move.ReleaseDecel) / move.ReleaseDecelPerSpeed
+	T.near(stopT, expected, 0.05, "roll-out time from walk")
+	T.check(stopT > 1.8 * Tuning.Movement.WalkSpeed / Tuning.Movement.Braking, "slower than the old hard stop")
+	T.note(string.format("walk roll-out %.2fs (was %.2fs)", stopT, Tuning.Movement.WalkSpeed / Tuning.Movement.Braking))
 end)
 
 T.test("locomotion: a sharp turn at sprint exceeds grip, the same turn at walk does not", function()
@@ -171,23 +176,13 @@ T.test("facing spring: smooth start, bounded rate, no overshoot, eases into the 
 	T.check(right < 0, "right turn is negative")
 end)
 
-T.test("lean limits: stumble 1.1 / fall 1.7 walking, 0.7 / 1.8 from 11 studs/s, blended between", function()
-	local walk = Tuning.Balance.StumbleThreshold
-	local sprint = Tuning.Balance.StumbleThresholdSprint
-	T.near(Controller.stumbleThreshold(0), walk, 1e-9, "standing")
-	T.near(Controller.stumbleThreshold(Tuning.Movement.WalkSpeed), walk, 1e-9, "walking")
-	T.near(Controller.stumbleThreshold(Tuning.Balance.StumbleSprintSpeed), sprint, 1e-9, "fast run")
-	T.near(Controller.stumbleThreshold(Tuning.Movement.SprintSpeed), sprint, 1e-9, "sprint")
-	local middle = Controller.stumbleThreshold((Tuning.Movement.WalkSpeed + Tuning.Balance.StumbleSprintSpeed) / 2)
-	T.near(middle, (walk + sprint) / 2, 1e-9, "halfway")
-	T.near(walk, 1.1, 1e-9, "walk stumble value")
-	T.near(sprint, 0.7, 1e-9, "sprint stumble value")
-	local sprintSpeed = Tuning.Balance.StumbleSprintSpeed
-	T.near(Controller.fallThreshold(0), 1.7, 1e-9, "walk fall value")
-	T.near(Controller.fallThreshold(Tuning.Movement.WalkSpeed), 1.7, 1e-9, "walking fall")
-	T.near(Controller.fallThreshold(sprintSpeed), 1.8, 1e-9, "sprint fall value")
-	T.near(Controller.fallThreshold(Tuning.Movement.SprintSpeed), 1.8, 1e-9, "full sprint fall")
-	T.near(Controller.fallThreshold((Tuning.Movement.WalkSpeed + sprintSpeed) / 2), 1.75, 1e-9, "halfway fall")
+T.test("tilt limits: stumble at a few degrees, fall only from 45 degrees of torso tilt", function()
+	local walk = Tuning.Balance.StumbleTilt
+	local sprint = Tuning.Balance.StumbleTiltSprint
+	T.near(Controller.stumbleTilt(0), walk, 1e-9, "standing")
+	T.near(Controller.stumbleTilt(Tuning.Balance.StumbleSprintSpeed), sprint, 1e-9, "fast run")
+	T.near(Controller.stumbleTilt(Tuning.Movement.SprintSpeed), sprint, 1e-9, "sprint")
+	T.check(Controller.minFallLean() * Tuning.Balance.TorsoPitchPerLean >= math.pi / 4 - 1e-9, "no fall under 45 degrees")
 end)
 
 T.test("aim: the robot turns to face the aim direction while idle and while walking sideways", function()
@@ -233,12 +228,12 @@ T.test("gait: feet land on their own side when moving sideways or diagonally wit
 	end
 end)
 
-T.test("stumble: catch steps are quicker the slower the body is", function()
-	local function stepTimeAt(speed: number): number
-		local share = math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1)
-		local B = Tuning.Balance
-		return B.RecoveryStepTimeStill + (B.RecoveryStepTime - B.RecoveryStepTimeStill) * share
-	end
-	T.check(stepTimeAt(0) < stepTimeAt(9) and stepTimeAt(9) < stepTimeAt(20), "monotonic in speed")
-	T.near(stepTimeAt(20), Tuning.Balance.RecoveryStepTime, 1e-9, "sprint value")
+T.test("stumble: a catch step lands sooner the less distance it has to cover", function()
+	local TorsoBody = require(Shared.TorsoBody)
+	local nearTilt, farTilt = Vector3.new(0, 0, -0.15), Vector3.new(0, 0, -0.4)
+	local rate = Vector3.zero
+	local near = TorsoBody.capture(nearTilt, rate).Magnitude
+	local far = TorsoBody.capture(farTilt, rate).Magnitude
+	T.check(far > near, "a more tilted torso needs its foot further out: " .. near .. " vs " .. far)
+	T.check(TorsoBody.authority(2) > TorsoBody.authority(0.5), "more support room, more restoring torque")
 end)

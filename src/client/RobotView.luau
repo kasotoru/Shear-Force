@@ -4,9 +4,8 @@
 -- cylinder in Controller, drawn here only as an optional debug outline.
 --
 -- Upright and Stumble: pelvis over the support height, torso pitched toward the lean, legs solved with
--- two-bone IK to the simulated foot contacts, arms counter-swinging (and flailing out while stumbling).
--- Arms have two joints each: a shoulder (torso to upper arm) and an elbow (upper arm to forearm), drawn as
--- small joint caps.
+-- two-bone IK to the simulated foot contacts, arms pumping with the stride and reaching out to balance against the lean (ArmBalance).
+-- Arms: shoulder, elbow and wrist joints (drawn as small caps) with a hand at the end (ArmChain).
 -- Fallen: a physics ragdoll (Ragdoll.luau) launched from the pose the robot was in, so the fall continues the stumble.
 -- The Controller follows the ragdoll through feedRagdoll. GettingUp: the ragdoll is frozen and blended to a
 -- standing pose. If Tuning.Ragdoll.Enabled is false, or building the ragdoll fails, the old kinematic fall pose
@@ -17,6 +16,11 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Shared = ReplicatedStorage:WaitForChild("ShearForce")
 local Tuning = require(Shared:WaitForChild("Tuning"))
 local Controller = require(Shared:WaitForChild("Controller"))
+local Posture = require(Shared:WaitForChild("Posture"))
+local Legs = require(Shared:WaitForChild("Legs"))
+local Footing = require(Shared:WaitForChild("Footing"))
+local ArmChain = require(Shared:WaitForChild("ArmChain"))
+local ArmBalance = require(Shared:WaitForChild("ArmBalance"))
 local Ragdoll = require(script.Parent:WaitForChild("Ragdoll"))
 
 local Rig = Tuning.Rig
@@ -36,7 +40,12 @@ export type RobotView = typeof(setmetatable(
 		phase: number,
 		ragdoll: { Instance }?, -- the constraints and welds Ragdoll.start created, while the ragdoll is active
 		getUpFrom: { [string]: CFrame }?, -- ragdoll pose frozen at the start of a get-up
-		smoothFeet: { Vector3 }?, -- low-passed foot contacts used for drawing
+		legCrouch: number, -- how far the pelvis has settled so the legs reach their feet (studs), smoothed
+		posture: Posture.State, -- smoothed neck and waist angles that follow the camera aim
+		arms: ArmBalance.State, -- spring state of the arms' balance reaction
+		armPose: ArmBalance.Pose, -- the arm angles drawn this frame (frozen while the robot is down)
+		leanView: Vector3, -- body lean low-passed for drawing
+		pushOff: Vector3, -- lean into the current acceleration (push-off and braking), smoothed; visual only
 	},
 	RobotView
 ))
@@ -44,7 +53,8 @@ export type RobotView = typeof(setmetatable(
 local BODY_COLOR = Color3.fromRGB(196, 200, 206)
 local LIMB_COLOR = Color3.fromRGB(120, 126, 136)
 local JOINT_TRANSPARENCY = 0.5
-local FOOT_SMOOTHING = 26 -- 1/s
+local CROUCH_DROP_SHARPNESS = 30 -- 1/s: the pelvis settles quickly when a leg needs it
+local CROUCH_RISE_SHARPNESS = 12 -- and rises more gently
 local ACCENT_LEFT = Color3.fromRGB(70, 140, 220)
 local ACCENT_RIGHT = Color3.fromRGB(230, 120, 60)
 
@@ -95,6 +105,15 @@ function RobotView.new(): RobotView
 			local size = Vector3.new(Rig.JointSize, Rig.JointSize, Rig.JointSize)
 			parts[side .. joint] = makePart(model, side .. joint, size, LIMB_COLOR, Enum.PartType.Ball)
 		end
+		local wristSize = Vector3.new(Rig.WristSize, Rig.WristSize, Rig.WristSize)
+		parts[side .. "Wrist"] = makePart(model, side .. "Wrist", wristSize, LIMB_COLOR, Enum.PartType.Ball)
+		local hand = makePart(model, side .. "Hand", Rig.HandSize, color)
+		-- One grip transform per hand: the palm centre. Read it with RobotView.getGrip (it follows the ragdoll too).
+		local grip = Instance.new("Attachment")
+		grip.Name = "Grip"
+		grip.Position = Tuning.Arm.GripOffset
+		grip.Parent = hand
+		parts[side .. "Hand"] = hand
 		parts[side .. "Thigh"] = makePart(model, side .. "Thigh", Vector3.new(thick, thick, Rig.ThighLength), LIMB_COLOR)
 		parts[side .. "Shin"] = makePart(model, side .. "Shin", Vector3.new(thick, thick, Rig.ShinLength), LIMB_COLOR)
 		parts[side .. "Foot"] = makePart(model, side .. "Foot", Rig.FootSize, color)
@@ -127,6 +146,12 @@ function RobotView.new(): RobotView
 		phase = 0,
 		ragdoll = nil,
 		getUpFrom = nil,
+		legCrouch = 0,
+		posture = Posture.new(),
+		arms = ArmBalance.new(),
+		armPose = ArmBalance.rest(),
+		leanView = Vector3.zero,
+		pushOff = Vector3.zero,
 	}, RobotView)
 end
 
@@ -164,8 +189,15 @@ local function solveKnee(hip: Vector3, ankle: Vector3, bend: Vector3): Vector3
 end
 
 -- Overrides while falling, so the stumble pose fades out instead of snapping: torso pitch (radians about
--- tiltAxis), crouch (studs) and arm flail (radians).
-type PoseOptions = { tilt: number?, tiltAxis: Vector3?, crouch: number?, flail: number?, facing: Vector3? }
+-- tiltAxis), crouch (studs) and the arm pose.
+type PoseOptions = {
+	tilt: number?,
+	tiltAxis: Vector3?,
+	crouch: number?,
+	arms: ArmBalance.Pose?,
+	facing: Vector3?,
+	posture: Posture.State?,
+}
 
 -- Upright pose in world space for a body at `base` (support point) with optional overrides.
 local function uprightPose(
@@ -177,10 +209,14 @@ local function uprightPose(
 ): { [string]: CFrame }
 	local facing = if options and options.facing then options.facing else state.facing
 	local right = Vector3.new(-facing.Z, 0, facing.X)
-	local leanMagnitude = state.lean.Magnitude
-	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(state.lean.Unit) else right
-	local tilt = math.min(leanMagnitude * Tuning.Balance.TorsoPitchPerLean, 0.9)
+	local lean = if options == nil then self.leanView + self.pushOff else state.lean
+	local leanMagnitude = lean.Magnitude
+	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(lean.Unit) else right
+	local tilt = math.min(leanMagnitude * Tuning.Balance.TorsoPitchPerLean, 1.2)
 	local crouch = 0.25 * state.stumbleBlend
+	if options == nil then
+		crouch += self.legCrouch
+	end
 	if options then
 		tiltAxis = options.tiltAxis or tiltAxis
 		tilt = options.tilt or tilt
@@ -202,36 +238,39 @@ local function uprightPose(
 
 	local pose: { [string]: CFrame } = {}
 	pose.Pelvis = upper
-	pose.Torso = upper * CFrame.new(0, Rig.PelvisSize.Y * 0.5 + Rig.TorsoSize.Y * 0.5, 0) * CFrame.Angles(0, twist, 0)
-	local headCFrame = pose.Torso * CFrame.new(0, Rig.TorsoSize.Y * 0.5 + Rig.HeadSize.Y * 0.5 + 0.05, 0) * CFrame.Angles(0, headTwist, 0)
+	-- Waist: the torso rotates about a pivot on top of the pelvis (yaw, then forward bend); the shoulders hang
+	-- from the torso, while the hips stay on the pelvis. Neck: the head rotates about the top of the torso.
+	local posture = if options and options.posture then options.posture else self.posture
+	if options and options.posture == nil then
+		posture = Posture.new() -- the standing pose a get-up blends toward carries no aim posture
+	end
+	pose.Torso = upper
+		* CFrame.new(0, Rig.PelvisSize.Y * 0.5, 0)
+		* CFrame.Angles(-posture.waistPitch, twist + posture.waistYaw, 0)
+		* CFrame.new(0, Rig.TorsoSize.Y * 0.5, 0)
+	local headCFrame = pose.Torso
+		* CFrame.new(0, Rig.TorsoSize.Y * 0.5, 0)
+		* CFrame.Angles(-posture.neckPitch, headTwist + posture.neckYaw, 0)
+		* CFrame.new(0, Rig.HeadSize.Y * 0.5 + 0.05, 0)
 	pose.Head = headCFrame
 	pose.Visor = headCFrame * CFrame.new(0, 0.1, -Rig.HeadSize.Z * 0.5 - 0.02)
 
-	-- Arms: counter-swing with the stride; flail outward while stumbling.
-	local speed = state.velocity.Magnitude
-	local swing = math.sin(self.phase) * math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1) * 0.9
-	local flail = 0.08 + (0.9 + 0.2 * math.sin(self.phase * 3) - 0.08) * state.stumbleBlend
-	if options and options.flail then
-		flail = options.flail
-	end
-	local runFraction = math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1)
-	local flailAmount = math.clamp((flail - 0.08) / 0.82, 0, 1)
+	-- Arms: the balance reaction (ArmBalance) already carries the run swing and the lean response; the chain
+	-- shoulder -> upper arm -> elbow -> forearm -> wrist -> hand hangs from the torso.
+	local armPoses = if options and options.arms then options.arms else self.armPose
 	for _, sideSign in { -1, 1 } do
 		local side = if sideSign < 0 then "Left" else "Right"
-		-- Shoulder joint on the torso's side; the upper arm hangs from it and swings with the stride.
-		local shoulder = pose.Torso
-			* CFrame.new(sideSign * (Rig.TorsoSize.X * 0.5 + Rig.ArmThickness * 0.5 + 0.05), Rig.TorsoSize.Y * 0.5 - 0.2, 0)
-		local shoulderTurn = shoulder * CFrame.Angles(swing * sideSign, 0, flail * sideSign)
-		pose[side .. "Shoulder"] = shoulder
-		pose[side .. "UpperArm"] = shoulderTurn * CFrame.new(0, -Rig.UpperArmLength * 0.5, 0)
-		-- Elbow joint at the end of the upper arm; the forearm bends forward only. It bends more on the forward
-		-- swing of a run, and loosely while the arms flail.
-		local elbow = shoulderTurn * CFrame.new(0, -Rig.UpperArmLength, 0)
-		local runBend = 0.15 + runFraction * (0.5 + 0.7 * math.max(0, math.sin(self.phase) * sideSign))
-		local flailBend = 0.7 + 0.5 * math.sin(self.phase * 4 + sideSign)
-		local bend = runBend + (flailBend - runBend) * flailAmount
-		pose[side .. "Elbow"] = elbow
-		pose[side .. "ForeArm"] = elbow * CFrame.Angles(bend, 0, 0) * CFrame.new(0, -Rig.ForeArmLength * 0.5, 0)
+		local chain = ArmChain.solve(sideSign, if sideSign < 0 then armPoses.Left else armPoses.Right)
+		local function place(armSegment: ArmChain.Segment): CFrame
+			local rotation = armSegment.rotation
+			return pose.Torso * CFrame.fromMatrix(armSegment.position, rotation.x, rotation.y, rotation.z)
+		end
+		pose[side .. "Shoulder"] = pose.Torso * CFrame.new(chain.shoulder)
+		pose[side .. "UpperArm"] = place(chain.upperArm)
+		pose[side .. "Elbow"] = pose.Torso * CFrame.new(chain.elbow)
+		pose[side .. "ForeArm"] = place(chain.foreArm)
+		pose[side .. "Wrist"] = pose.Torso * CFrame.new(chain.wrist)
+		pose[side .. "Hand"] = place(chain.hand)
 	end
 
 	-- Legs to the foot contacts.
@@ -257,10 +296,12 @@ local function uprightPose(
 			end
 			sole = ankle - UP * Rig.FootSize.Y
 		end
-		local knee = solveKnee(hip, ankle, facing + UP * 0.1)
+		-- Each foot points where it was planted; the knee bends the way the foot points.
+		local footFacing = if options == nil then state.feet[index].facing else facing
+		local knee = solveKnee(hip, ankle, footFacing + UP * 0.1)
 		pose[side .. "Thigh"] = segment(hip, knee, facing)
 		pose[side .. "Shin"] = segment(knee, ankle, facing)
-		pose[side .. "Foot"] = CFrame.lookAt(sole + UP * (Rig.FootSize.Y * 0.5), sole + UP * (Rig.FootSize.Y * 0.5) + facing)
+		pose[side .. "Foot"] = CFrame.lookAt(sole + UP * (Rig.FootSize.Y * 0.5), sole + UP * (Rig.FootSize.Y * 0.5) + footFacing)
 	end
 
 	local colliderBase = base + UP * Rig.BodyClearance
@@ -292,7 +333,7 @@ local function kinematicFallPose(self: RobotView, state: Controller.State): { [s
 	end
 	local right = Vector3.new(-direction.Z, 0, direction.X)
 	local fall = state.fall :: Controller.FallState
-	-- Carry the stumble over: the feet stay where they were, and the torso pitch, crouch and arm flail fade out
+	-- Carry the stumble over: the feet stay where they were, and the torso pitch and crouch fade out
 	-- as the body rotates (torso pitch + body angle stays continuous until the body passes the entry pitch).
 	local fade = if fall.entryTilt > 1e-3 and state.mode == "Fallen" then math.clamp(1 - angle / fall.entryTilt, 0, 1) else 0
 	local stanceOffsets = { -right * Rig.StanceHalfWidth, right * Rig.StanceHalfWidth }
@@ -306,12 +347,18 @@ local function kinematicFallPose(self: RobotView, state: Controller.State): { [s
 	for index = 1, 2 do
 		feetWorld[index] = base + fall.footOffsets[index]:Lerp(stanceOffsets[index], blend)
 	end
-	local stumbleFlail = 0.9 + 0.2 * math.sin(self.phase * 3)
+	-- The aim posture (frozen when the fall began) fades out with the body angle, so the fall starts from the
+	-- bent-over pose the robot was standing in and stays connected.
+	local posture = Posture.scaled(self.posture, if state.mode == "Fallen" then math.clamp(1 - angle / 0.6, 0, 1) else 0)
 	local pose = uprightPose(self, state, base, feetWorld, {
+		posture = posture,
 		tilt = fall.entryTilt * fade,
 		tiltAxis = -right,
 		crouch = if fall.entryStumble then 0.25 * fade else 0,
-		flail = if fall.entryStumble then 0.08 + (stumbleFlail - 0.08) * fade else 0.08,
+		-- The arms hold the pose they were in and relax as the body goes down.
+		arms = if state.mode == "Fallen"
+			then ArmBalance.lerp(ArmBalance.rest(), self.armPose, math.clamp(1 - angle / 0.6, 0, 1))
+			else ArmBalance.rest(),
 	})
 	-- Lift the pivot slightly as the body goes flat so limbs rest on the surface rather than in it.
 	local lift = math.sin(angle) * (Rig.TorsoSize.Z * 0.5)
@@ -331,7 +378,13 @@ local function standingPose(self: RobotView, state: Controller.State): { [string
 		base - right * Rig.StanceHalfWidth,
 		base + right * Rig.StanceHalfWidth,
 	}
-	return uprightPose(self, state, base, feetWorld, { tilt = 0, crouch = 0, flail = 0.08, facing = getUp.direction })
+	return uprightPose(
+		self,
+		state,
+		base,
+		feetWorld,
+		{ tilt = 0, crouch = 0, arms = ArmBalance.rest(), facing = getUp.direction, posture = Posture.new() }
+	)
 end
 
 -- Turn the robot into a ragdoll, launched from the pose it was just in. Returns false (and leaves the robot as an
@@ -340,9 +393,8 @@ function RobotView.beginRagdoll(self: RobotView, controller: Controller.Controll
 	local fall = state.fall :: Controller.FallState
 	local ok, created = pcall(function()
 		local pose = kinematicFallPose(self, state)
-		local right = Vector3.new(-fall.direction.Z, 0, fall.direction.X)
-		-- The kinematic fall rotates about `right` by -angle, so the body tips about -right.
-		local omega = -right * Tuning.Fall.StartAngularSpeed
+		-- The body goes down with the angular velocity the torso physics measured (about the support point).
+		local omega = fall.angularVelocity
 		return Ragdoll.start(self.parts, pose, fall.pivot, state.velocity, omega)
 	end)
 	if not ok then
@@ -374,7 +426,10 @@ function RobotView.endRagdoll(self: RobotView, freeze: boolean)
 	self.getUpFrom = frozen
 end
 
-function RobotView.update(self: RobotView, controller: Controller.Controller, dt: number)
+-- `aim` is the camera look direction: its planar yaw and vertical pitch drive the neck and waist.
+export type Aim = { direction: Vector3, pitch: number }
+
+function RobotView.update(self: RobotView, controller: Controller.Controller, dt: number, aim: Aim?)
 	local state = controller:getState()
 	local speed = state.velocity.Magnitude
 	-- Arm swing phase advances with distance travelled (one cycle per two strides, roughly).
@@ -382,7 +437,7 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 
 	local mode = state.mode
 	if mode ~= "Upright" and mode ~= "Stumble" then
-		self.smoothFeet = nil
+		self.legCrouch = 0
 	end
 	if mode == "Fallen" and Tuning.Ragdoll.Enabled then
 		if self.ragdoll == nil then
@@ -404,6 +459,11 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 		if self.ragdoll ~= nil then
 			self:endRagdoll(true)
 		end
+		Posture.reset(self.posture) -- standing up starts from a neutral head and torso, and relaxed arms
+		ArmBalance.reset(self.arms)
+		self.armPose = ArmBalance.rest()
+		self.leanView = Vector3.zero
+		self.pushOff = Vector3.zero
 		local from = self.getUpFrom
 		if from ~= nil then
 			local getUp = state.getUp :: Controller.GetUpState
@@ -427,19 +487,44 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 			self:endRagdoll(false)
 		end
 		self.getUpFrom = nil
-		-- Draw the feet through a short low-pass so a swing blends into the body's motion instead of
-		-- starting and stopping abruptly (the simulated contacts themselves are unchanged).
-		local smoothed = self.smoothFeet
-		local keep = 1 - math.exp(-FOOT_SMOOTHING * dt)
+		-- Feet are drawn exactly where the simulation planted them: nothing smooths or drags a planted foot, so it
+		-- cannot slide. The pelvis leads and settles just low enough for each leg to reach its foot instead.
 		local feetWorld = {}
+		local hips = {}
 		for index, foot in state.feet do
-			local previous: Vector3 = foot.position
-			if smoothed ~= nil and (smoothed[index] - foot.position).Magnitude <= 4 then
-				previous = smoothed[index]
-			end
-			feetWorld[index] = previous:Lerp(foot.position, keep)
+			feetWorld[index] = foot.position
+			hips[index] = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
 		end
-		self.smoothFeet = feetWorld
+		local needed = Legs.crouchFor(state.position.Y, hips, feetWorld)
+		local crouchSharpness = if needed > self.legCrouch then CROUCH_DROP_SHARPNESS else CROUCH_RISE_SHARPNESS
+		self.legCrouch += (needed - self.legCrouch) * (1 - math.exp(-crouchSharpness * dt))
+		-- Lean for drawing: it rises quickly and falls back more slowly, so a trip or a recovery never snaps the
+		-- torso or arms. The arms react to it in the robot's own frame.
+		local armSettings = Tuning.Arm
+		local leanGoal = state.lean
+		local sharpness = if leanGoal.Magnitude > self.leanView.Magnitude
+			then armSettings.LeanRiseSharpness
+			else armSettings.LeanFallSharpness
+		self.leanView = self.leanView:Lerp(leanGoal, 1 - math.exp(-sharpness * dt))
+		-- Push-off: the torso leans into the body's acceleration (and back when braking), so a start is visible.
+		-- The torso leads: it also leans into the direction of travel in proportion to speed, so the body (not the
+		-- legs) goes first and the feet follow.
+		local pushGoal = state.accel * Tuning.Footing.PushOffLean + state.velocity * (Tuning.Footing.RunLean / Tuning.Movement.SprintSpeed)
+		self.pushOff = self.pushOff:Lerp(pushGoal, 1 - math.exp(-Tuning.Footing.PushOffSharpness * dt))
+		local facing = state.facing
+		ArmBalance.step(
+			self.arms,
+			self.leanView:Dot(facing),
+			self.leanView:Dot(Vector3.new(-facing.Z, 0, facing.X)),
+			state.stumbleBlend,
+			dt
+		)
+		self.armPose = ArmBalance.pose(self.arms, self.phase, math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1))
+		if aim ~= nil then
+			local aimYaw = math.atan2(-aim.direction.X, -aim.direction.Z)
+			local facingYaw = math.atan2(-state.facing.X, -state.facing.Z)
+			Posture.step(self.posture, aimYaw - facingYaw, aim.pitch, state.stumbleBlend, dt)
+		end
 		pose = uprightPose(self, state, state.position, feetWorld)
 	end
 
@@ -448,6 +533,12 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 		cframes[index] = pose[name] or self.order[index].CFrame
 	end
 	workspace:BulkMoveTo(self.order, cframes, Enum.BulkMoveMode.FireCFrameChanged)
+end
+
+-- World transform of a hand's grip (the palm centre), for picking things up later. side is "Left" or "Right".
+function RobotView.getGrip(self: RobotView, side: string): CFrame
+	local grip = self.parts[side .. "Hand"]:FindFirstChild("Grip") :: Attachment
+	return grip.WorldCFrame
 end
 
 function RobotView.destroy(self: RobotView)

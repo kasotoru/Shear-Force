@@ -29,6 +29,9 @@ export type Foot = {
 	duration: number,
 	arc: number,
 	underClear: boolean, -- planned arc could not clear the profile under the path
+	facing: Vector3, -- planar unit direction the foot points now: fixed while planted, turning during a swing
+	startFacing: Vector3,
+	targetFacing: Vector3,
 }
 
 export type SwingEvent = {
@@ -52,7 +55,8 @@ function Footing.hipAnchor(center: Vector3, facing: Vector3, sideSign: number): 
 	return Vector3.new(center.X, 0, center.Z) + right * (sideSign * Rig.StanceHalfWidth)
 end
 
-function Footing.newFoot(side: string, sideSign: number, position: Vector3): Foot
+function Footing.newFoot(side: string, sideSign: number, position: Vector3, facing: Vector3?): Foot
+	local pointing = facing or Vector3.new(0, 0, -1)
 	return {
 		side = side,
 		sideSign = sideSign,
@@ -64,6 +68,9 @@ function Footing.newFoot(side: string, sideSign: number, position: Vector3): Foo
 		duration = 0,
 		arc = 0,
 		underClear = false,
+		facing = pointing,
+		startFacing = pointing,
+		targetFacing = pointing,
 	}
 end
 
@@ -130,6 +137,20 @@ local function smooth(u: number): number
 	return u * u * (3 - 2 * u)
 end
 
+-- Planar facing blended between two unit directions (the foot yaws while it swings, and not while planted).
+function Footing.blendFacing(a: Vector3, b: Vector3, t: number): Vector3
+	local mixed = a:Lerp(b, t)
+	if mixed.Magnitude < 1e-3 then
+		return b
+	end
+	return mixed.Unit
+end
+
+-- Angle in radians between two planar facings.
+function Footing.facingError(a: Vector3, b: Vector3): number
+	return math.acos(math.clamp(a:Dot(b), -1, 1))
+end
+
 -- Sole position along a swing at normalised time u.
 function Footing.swingPoint(start: Vector3, target: Vector3, arc: number, u: number): Vector3
 	local s = smooth(u)
@@ -139,8 +160,9 @@ function Footing.swingPoint(start: Vector3, target: Vector3, arc: number, u: num
 	return Vector3.new(x, y, z)
 end
 
--- Arc needed to clear the terrain under the path, capped by what the foot can lift in `duration`.
-function Footing.planArc(world: World.World, start: Vector3, target: Vector3, duration: number): (number, boolean)
+-- Arc the swing needs to clear the terrain under the path (never less than the base arc), and whether the terrain
+-- actually asks for more than the base arc (something in the way).
+function Footing.requiredArc(world: World.World, start: Vector3, target: Vector3): (number, boolean)
 	local required = Foot.BaseArc
 	local ceiling = math.max(start.Y, target.Y) + Foot.StepUpMax + 1
 	for i = 1, 9 do
@@ -154,17 +176,39 @@ function Footing.planArc(world: World.World, start: Vector3, target: Vector3, du
 			end
 		end
 	end
+	return required, required > Foot.BaseArc + 1e-6
+end
+
+-- Arc needed to clear the terrain under the path, capped by what the foot can lift in `duration`.
+function Footing.planArc(world: World.World, start: Vector3, target: Vector3, duration: number): (number, boolean)
+	local required = Footing.requiredArc(world, start, target)
 	local maxLift = Foot.LiftRate * duration
 	return math.min(required, maxLift), required > maxLift + 1e-6
 end
 
-function Footing.startSwing(world: World.World, foot: Foot, target: Vector3, duration: number, recovery: boolean)
+function Footing.startSwing(world: World.World, foot: Foot, target: Vector3, duration: number, recovery: boolean, targetFacing: Vector3?)
+	foot.startFacing = foot.facing
+	foot.targetFacing = targetFacing or foot.facing
 	foot.state = if recovery then "Recovering" else "Stepping"
 	foot.start = foot.position
 	foot.target = target
 	foot.elapsed = 0
 	foot.duration = duration
 	foot.arc, foot.underClear = Footing.planArc(world, foot.start, target, duration)
+end
+
+-- Re-aim a swing that is already in flight: the foot carries on from where it is now and lands at `target` after
+-- `remaining` more seconds (no jump: the swing is re-based on the foot's current position). Used by catch steps
+-- to keep chasing a fall.
+function Footing.retarget(world: World.World, foot: Foot, target: Vector3, remaining: number, targetFacing: Vector3?)
+	foot.state = "Recovering"
+	foot.start = foot.position
+	foot.startFacing = foot.facing
+	foot.target = target
+	foot.targetFacing = targetFacing or foot.targetFacing
+	foot.elapsed = 0
+	foot.duration = math.max(remaining, 0.02)
+	foot.arc, foot.underClear = Footing.planArc(world, foot.start, target, foot.duration)
 end
 
 -- Advance a swinging foot by dt. Returns an event when it lands or is caught on a face.
@@ -177,6 +221,7 @@ function Footing.advance(world: World.World, foot: Foot, dt: number): SwingEvent
 	local u = math.clamp(foot.elapsed / foot.duration, 0, 1)
 	local previous = foot.position
 	local nextPosition = Footing.swingPoint(foot.start, foot.target, foot.arc, u)
+	foot.facing = Footing.blendFacing(foot.startFacing, foot.targetFacing, smooth(u))
 
 	local hit = world:sweep(previous, nextPosition, Foot.FootRadius)
 	if hit then
@@ -199,6 +244,7 @@ function Footing.advance(world: World.World, foot: Foot, dt: number): SwingEvent
 		elseif landsHigh then
 			-- Came down on a higher surface than planned (the crate top): land on it early.
 			foot.position = Vector3.new(hit.position.X, box.max.Y, hit.position.Z)
+			foot.facing = foot.targetFacing
 			foot.state = "Planted"
 			return { kind = "landed", foot = foot, recovery = recovery, position = foot.position, box = box, normal = UP }
 		end
@@ -207,6 +253,7 @@ function Footing.advance(world: World.World, foot: Foot, dt: number): SwingEvent
 	foot.position = nextPosition
 	if u >= 1 then
 		foot.position = foot.target
+		foot.facing = foot.targetFacing
 		foot.state = "Planted"
 		return { kind = "landed", foot = foot, recovery = recovery, position = foot.position }
 	end

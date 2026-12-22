@@ -4,20 +4,22 @@
 --
 -- Modes
 --   Upright    camera-relative intent drives planar velocity; feet alternate through Footing.
---   Stumble    lean passed StumbleThreshold; the torso pitches and catch steps aim toward the lean. Easing off
---              or steering with the fall lets the catch steps win; fighting it, or having nowhere to step,
---              tips the robot over.
+--   Stumble    the torso is tipped past StumbleTilt; the feet keep trying to catch it, retargeting a swing in
+--              flight if it can still plant. The robot falls only when the current support cannot arrest the
+--              tipping, no reachable step can land in time, and the torso is tipped at least MinFallTilt.
 --   Fallen     a constrained knockdown about the support point, sliding with momentum, then lying still.
 --   GettingUp  Space after MinDownTime, once a clear standing spot is found; ends in a clean stance.
 --
--- Lean is a planar vector: how far the body's momentum has carried it past what the feet can hold. It grows
--- from demand the grip cannot hold (Locomotion excess), from trips, wall impacts and missing support, and it
--- shrinks through upright decay and catch steps.
+-- Balance is physical (TorsoBody.luau): the torso is an inverted pendulum on the hips with a tilt vector and an
+-- angular velocity. Locomotion owns the hips' velocity (the movement vector stays player intent); braking and
+-- turning demand the grip cannot hold, trips, impacts and missing support push the torso, gravity tips it, and a
+-- compliant drive limited by the planted feet's footprints pushes it back. `lean` is just tilt in display units.
 
 local Tuning = require(script.Parent.Tuning)
 local World = require(script.Parent.World)
 local Locomotion = require(script.Parent.Locomotion)
 local Footing = require(script.Parent.Footing)
+local TorsoBody = require(script.Parent.TorsoBody)
 
 local Movement = Tuning.Movement
 local Balance = Tuning.Balance
@@ -25,8 +27,10 @@ local Fall = Tuning.Fall
 local Rig = Tuning.Rig
 local Ragdoll = Tuning.Ragdoll
 local FootTuning = Tuning.Footing
+local Body = Tuning.Body
 
 local ZERO = Vector3.new(0, 0, 0)
+local UP = Vector3.new(0, 1, 0)
 local MAX_EVENTS = 48
 local BODY_HEIGHT_SHARPNESS = 12
 
@@ -52,6 +56,8 @@ export type FallState = {
 	stillTime: number, -- seconds the ragdoll has been below Ragdoll.SettleSpeed
 	externalTime: number, -- seconds since the ragdoll attached
 	angularSpeed: number,
+	linearVelocity: Vector3, -- measured centre-of-mass velocity when the fall began (the ragdoll starts with it)
+	angularVelocity: Vector3, -- measured torso angular velocity (rad/s) when the fall began
 	slide: Vector3,
 	settled: boolean,
 	timeDown: number,
@@ -68,6 +74,23 @@ export type GetUpState = {
 export type RagdollSample = {
 	position: Vector3, -- pelvis position
 	speed: number, -- fastest main-part speed in studs/s
+}
+
+-- What the balance model saw this tick, for the F3 display and the specs.
+export type BalanceInfo = {
+	planted: number, -- planted feet in reach that count as support
+	room: number, -- studs of support along the lean (the limit of the restoring torque)
+	capturePoint: Vector3, -- where a foot would have to land right now to arrest the motion (world)
+	catchPoint: Vector3?, -- the same, forecast to the moment the best catch foot would land
+	bestLanding: Vector3?, -- best reachable landing found for a catch step
+	catchTime: number, -- seconds until that landing
+	catchViable: boolean,
+	catchReason: string, -- why a catch failed ("" when viable or not needed)
+	arrested: boolean, -- the current support alone brings the torso back
+	inevitable: boolean, -- neither support nor a step can stop the fall
+	tilt: number, -- radians from vertical
+	tiltRate: number, -- rad/s
+	comVelocity: Vector3,
 }
 
 export type Counters = {
@@ -90,7 +113,15 @@ export type State = {
 	stumbleBlend: number, -- 0 upright .. 1 fully stumbling; eases in and out so the change of state is not a snap
 	turnRate: number, -- facing turn speed (rad/s, positive = left)
 	bank: number, -- smoothed roll into the turn (radians, positive = leaning left); visual only
-	lean: Vector3,
+	lean: Vector3, -- tilt in display units (tilt / TorsoPitchPerLean)
+	tilt: Vector3, -- torso tilt vector (radians): direction it leans, length = angle
+	tiltRate: Vector3, -- rad/s
+	balance: BalanceInfo,
+	accel: Vector3, -- low-passed planar acceleration (studs/s^2) the gait reads
+	intentTime: number, -- seconds the move input has been held
+	lastLandTime: number,
+	stumbleCeiling: number, -- fastest the hips may go while the legs are busy catching a stumble
+	sprintEngaged: boolean, -- sprinting at or above Movement.MinSprintSpeed: the speed floor applies
 	feet: { Footing.Foot },
 	lastStepped: number,
 	support: number,
@@ -98,9 +129,7 @@ export type State = {
 	excess: Vector3,
 	demandReason: string,
 	stumbleTime: number,
-	fallLimit: number, -- lean that tips this stumble over (latched when it starts)
 	catchSteps: number,
-	strain: number, -- leg strain from catching falls; 0 fresh, Balance.StrainLimit overworked
 	nextPlant: Vector3?, -- intended next contact for the debug display
 	fall: FallState?,
 	getUp: GetUpState?,
@@ -146,7 +175,7 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 	for index, sideSign in { -1, 1 } do
 		local hip = Footing.hipAnchor(position, facing, sideSign)
 		local y = world:groundAt(hip.X, hip.Z, groundY + FootTuning.StepUpMax) or groundY
-		feet[index] = Footing.newFoot(if sideSign < 0 then "Left" else "Right", sideSign, Vector3.new(hip.X, y, hip.Z))
+		feet[index] = Footing.newFoot(if sideSign < 0 then "Left" else "Right", sideSign, Vector3.new(hip.X, y, hip.Z), planar(facing).Unit)
 	end
 	return {
 		mode = "Upright",
@@ -158,6 +187,28 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		turnRate = 0,
 		bank = 0,
 		lean = ZERO,
+		tilt = ZERO,
+		tiltRate = ZERO,
+		balance = {
+			planted = 2,
+			room = 0,
+			capturePoint = Vector3.new(position.X, groundY, position.Z),
+			catchPoint = nil,
+			bestLanding = nil,
+			catchTime = 0,
+			catchViable = true,
+			catchReason = "",
+			arrested = true,
+			inevitable = false,
+			tilt = 0,
+			tiltRate = 0,
+			comVelocity = ZERO,
+		},
+		accel = ZERO,
+		intentTime = 0,
+		lastLandTime = -1,
+		stumbleCeiling = math.huge,
+		sprintEngaged = false,
 		feet = feet,
 		lastStepped = 2,
 		support = 1,
@@ -165,9 +216,7 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		excess = ZERO,
 		demandReason = "",
 		stumbleTime = 0,
-		fallLimit = Balance.FallThreshold,
 		catchSteps = 0,
-		strain = 0,
 		nextPlant = nil,
 		fall = nil,
 		getUp = nil,
@@ -178,18 +227,16 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 	}
 end
 
--- Lean that starts a stumble at this speed: StumbleThreshold at walk speed and below, StumbleThresholdSprint from
--- StumbleSprintSpeed up, blended linearly between (so a sprint that has slowed into a turn still counts).
-function Controller.stumbleThreshold(speed: number): number
+-- Tilt (radians) that starts a stumble at this speed: StumbleTilt at walk speed and below, StumbleTiltSprint from
+-- StumbleSprintSpeed up, blended linearly between. It announces the stumble; it never decides a fall.
+function Controller.stumbleTilt(speed: number): number
 	local a = math.clamp((speed - Movement.WalkSpeed) / (Balance.StumbleSprintSpeed - Movement.WalkSpeed), 0, 1)
-	return Balance.StumbleThreshold + (Balance.StumbleThresholdSprint - Balance.StumbleThreshold) * a
+	return Balance.StumbleTilt + (Balance.StumbleTiltSprint - Balance.StumbleTilt) * a
 end
 
--- Lean that tips the robot over at this speed: FallThreshold at walk speed and below, FallThresholdSprint from
--- StumbleSprintSpeed up (a sprinter's longer stride can hold a bigger lean), blended the same way.
-function Controller.fallThreshold(speed: number): number
-	local a = math.clamp((speed - Movement.WalkSpeed) / (Balance.StumbleSprintSpeed - Movement.WalkSpeed), 0, 1)
-	return Balance.FallThreshold + (Balance.FallThresholdSprint - Balance.FallThreshold) * a
+-- Lean (display units) at which the torso is tipped Balance.MinFallTilt from vertical: no fall happens below it.
+function Controller.minFallLean(): number
+	return Balance.MinFallTilt / Balance.TorsoPitchPerLean
 end
 
 function Controller.new(world: World.World, spawnPosition: Vector3, spawnFacing: Vector3): Controller
@@ -315,19 +362,59 @@ local function travelDirection(state: State): Vector3
 	return state.facing
 end
 
--- Where this foot would ideally land if it swung for `swingTime` from now.
-local function idealLanding(state: State, foot: Footing.Foot, swingTime: number, stepTime: number): (Vector3, Vector3)
-	local hipNow = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
-	local hipAtLanding = hipNow + state.velocity * swingTime
-	local desired = hipAtLanding + leadVector(state.velocity, stepTime)
-	-- Keep each foot on its own side of the body's centreline so the legs do not cross.
+-- Keep each foot on its own side of the body's centreline so the legs do not cross.
+local function keepOnOwnSide(state: State, foot: Footing.Foot, desired: Vector3, hipAtLanding: Vector3): Vector3
 	local right = Footing.right(state.facing)
 	local center = hipAtLanding - right * (foot.sideSign * Rig.StanceHalfWidth)
 	local side = (desired - center):Dot(right) * foot.sideSign
 	if side < FootTuning.MinSideOffset then
 		desired += right * (foot.sideSign * (FootTuning.MinSideOffset - side))
 	end
-	return desired, hipAtLanding
+	-- Nor may it land past the other foot (a body sliding sideways ahead of its trailing foot): the other foot
+	-- steps next instead.
+	for _, other in state.feet do
+		if other ~= foot then
+			local otherPosition = if other.state == "Planted" then other.position else other.target
+			local gap = (desired - otherPosition):Dot(right) * foot.sideSign
+			if gap < FootTuning.MinFootGap then
+				desired += right * (foot.sideSign * (FootTuning.MinFootGap - gap))
+			end
+		end
+	end
+	return desired
+end
+
+-- Where this foot would ideally land if it swung for `swingTime` from now. The body's acceleration is included:
+-- a speeding-up body lands its foot further ahead, a braking one lands it under itself.
+local function idealLanding(state: State, foot: Footing.Foot, swingTime: number, stepTime: number): (Vector3, Vector3)
+	local hipNow = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
+	local hipAtLanding = hipNow + state.velocity * swingTime + state.accel * (0.5 * swingTime * swingTime)
+	-- Never predict the body backwards past a stop: braking ends at rest, it does not reverse.
+	local travelled = hipAtLanding - hipNow
+	if state.velocity.Magnitude > 0.5 and travelled:Dot(state.velocity) < 0 then
+		hipAtLanding = hipNow
+	end
+	local expectedVelocity = state.velocity + state.accel * (0.5 * stepTime)
+	if expectedVelocity:Dot(state.velocity) < 0 then
+		expectedVelocity = ZERO
+	end
+	local desired = hipAtLanding + leadVector(expectedVelocity, stepTime)
+	return keepOnOwnSide(state, foot, desired, hipAtLanding), hipAtLanding
+end
+
+-- Swing duration for the current motion: the speed sets the base cadence, and a body that is accelerating or
+-- braking hard steps up to Footing.AccelCadence quicker.
+local function dynamicStepTime(state: State): number
+	local base = Footing.stepTime(state.velocity.Magnitude)
+	local effort = math.clamp(state.accel.Magnitude / Movement.Acceleration, 0, 1)
+	local time = base * (1 - FootTuning.AccelCadence * effort)
+	-- Feet may not cross, so moving sideways the two feet leapfrog by at most the spread the legs can span: the
+	-- faster the sideways travel, the quicker the small steps.
+	local lateralSpeed = math.abs(state.velocity:Dot(Footing.right(state.facing)))
+	if lateralSpeed > 1 then
+		time = math.min(time, FootTuning.SideSpread / (2 * lateralSpeed))
+	end
+	return math.max(FootTuning.MinStepTime, time)
 end
 
 local function landingQuery(state: State, desired: Vector3, hip: Vector3, reach: number): Footing.LandingQuery
@@ -355,30 +442,86 @@ local function retargetSwings(self: Controller)
 			local landing = Footing.findLanding(self.world, landingQuery(state, desired, hip, FootTuning.MaxStepReach))
 			if landing then
 				foot.target = landing
+				foot.targetFacing = state.facing
 			end
 		end
 	end
 end
 
-local function startGaitStep(self: Controller, moving: boolean)
+-- The short first step: with intent and little speed, the foot that suits the stance and direction swings a
+-- short way toward the intent while the other foot pushes off. Returns true when a step was started.
+local function startFirstStep(self: Controller, intent: Vector3, sprint: boolean): boolean
 	local state = self.state
-	local speed = state.velocity.Magnitude
-	local stepTime = Footing.stepTime(speed)
-	local errors = {}
+	local right = Footing.right(state.facing)
+	local forward = intent:Dot(state.facing)
+	local lateral = intent:Dot(right)
+	-- Forward or backward: the foot that is furthest behind the intent steps. Sideways: the foot on the side of
+	-- travel leads out. A tie alternates from the last foot.
+	local along = {}
 	for index, foot in state.feet do
-		errors[index] = 0
-		if foot.state == "Planted" then
-			-- Error from the hip: a foot that landed ahead or has fallen behind wants to step again.
-			local hip = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
-			errors[index] = Footing.planarDistance(foot.position, hip)
+		along[index] = (foot.position - state.position):Dot(intent)
+	end
+	local first: number
+	if math.abs(along[1] - along[2]) < 0.05 then
+		first = 3 - state.lastStepped
+	elseif math.abs(lateral) > math.abs(forward) then
+		first = if along[1] > along[2] then 1 else 2
+	else
+		first = if along[1] < along[2] then 1 else 2
+	end
+	local length = if sprint then FootTuning.FirstStepLengthSprint else FootTuning.FirstStepLengthWalk
+	for _, choice in { first, 3 - first } do
+		local foot = state.feet[choice]
+		local hipNow = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
+		local hipAtLanding = hipNow + state.velocity * FootTuning.FirstStepTime
+		local desired = keepOnOwnSide(state, foot, hipAtLanding + intent * length, hipAtLanding)
+		local query = landingQuery(state, desired, hipAtLanding, FootTuning.MaxStepReach)
+		query.pullBack = intent
+		local landing = Footing.findLanding(self.world, query)
+		if landing and (landing - foot.position):Dot(intent) >= FootTuning.FirstStepMinProgress then
+			Footing.startSwing(self.world, foot, landing, FootTuning.FirstStepTime, false, state.facing)
+			state.lastStepped = choice
+			state.nextPlant = landing
+			state.counters.steps += 1
+			return true
 		end
 	end
+	return false
+end
+
+local function startGaitStep(self: Controller, moving: boolean, intent: Vector3?, sprint: boolean)
+	local state = self.state
+	local speed = state.velocity.Magnitude
+	local stepTime = dynamicStepTime(state)
 	-- One foot in the air at a time.
 	for _, foot in state.feet do
 		if foot.state ~= "Planted" then
 			state.nextPlant = foot.target
 			return
 		end
+	end
+	if
+		intent ~= nil
+		and speed < FootTuning.FirstStepSpeed
+		and state.intentTime >= FootTuning.FirstStepDelay
+		and state.time - state.lastLandTime >= FootTuning.FirstStepSettle
+	then
+		if startFirstStep(self, intent, sprint) then
+			return
+		end
+	end
+	local errors = {}
+	local lookahead = FootTuning.StepLookahead
+	for index, foot in state.feet do
+		-- Error from where the hip will be a moment from now: a foot that landed ahead or has fallen behind
+		-- wants to step again, sooner while the body is speeding up or changing direction.
+		local hip = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
+		hip += state.velocity * lookahead + state.accel * (0.5 * lookahead * lookahead)
+		errors[index] = Footing.planarDistance(foot.position, hip)
+		-- A planted foot does not pivot with the body: once the body has turned away from where the foot points,
+		-- the foot wants to step round instead of the sole twisting on the floor.
+		local yawError = Footing.facingError(foot.facing, state.facing)
+		errors[index] += math.max(0, yawError - FootTuning.YawTolerance) * FootTuning.YawWeight
 	end
 	local trigger = if moving then FootTuning.StepTrigger else FootTuning.SettleTrigger
 	local choice = if errors[1] >= errors[2] then 1 else 2
@@ -397,10 +540,13 @@ local function startGaitStep(self: Controller, moving: boolean)
 		return
 	end
 	-- Refuse steps that would land where the foot already is (keeps a blocked foot from twitching).
-	if Footing.planarDistance(landing, foot.position) < 0.15 then
+	if
+		Footing.planarDistance(landing, foot.position) < 0.15
+		and Footing.facingError(foot.facing, state.facing) < FootTuning.YawTolerance
+	then
 		return
 	end
-	Footing.startSwing(self.world, foot, landing, stepTime, false)
+	Footing.startSwing(self.world, foot, landing, stepTime, false, state.facing)
 	state.lastStepped = choice
 	state.nextPlant = landing
 	state.counters.steps += 1
@@ -409,18 +555,47 @@ end
 -- ---------------------------------------------------------------------------------------------------------
 -- Balance transitions
 
-local function leanDirection(state: State): Vector3
-	if state.lean.Magnitude > 1e-4 then
-		return state.lean.Unit
+local function tiltDirection(state: State): Vector3
+	if state.tilt.Magnitude > 1e-4 then
+		return planar(state.tilt).Unit
+	end
+	if state.tiltRate.Magnitude > 1e-4 then
+		return planar(state.tiltRate).Unit
 	end
 	return travelDirection(state)
+end
+
+-- Studs of support the planted feet give along `direction` (planar unit) from the hips: how far the centre of
+-- pressure can move toward the lean. Each planted foot in reach counts by its footprint in 3D (a foot on the crate
+-- acts from a shorter lever); a foot in the air gives nothing. The ankle's own torque floors it.
+local function supportRoom(state: State, direction: Vector3): (number, number)
+	local best = 0
+	local count = 0
+	local reachLimit = FootTuning.MaxStepReach + 0.3
+	for _, foot in state.feet do
+		if foot.state == "Planted" then
+			local offset = Vector3.new(foot.position.X - state.position.X, 0, foot.position.Z - state.position.Z)
+			if offset.Magnitude <= reachLimit then
+				count += 1
+				local forward = foot.facing
+				local right = Footing.right(forward)
+				local half = math.abs(direction:Dot(forward)) * Rig.FootSize.Z * 0.5 + math.abs(direction:Dot(right)) * Rig.FootSize.X * 0.5
+				local rise = foot.position.Y - state.position.Y
+				local lever = Body.CenterHeight / math.max(Body.CenterHeight - rise, Body.CenterHeight * 0.5)
+				best = math.max(best, (offset:Dot(direction) + half) * lever)
+			end
+		end
+	end
+	if count == 0 then
+		return 0, 0
+	end
+	return math.clamp(math.max(best, Body.RoomFloor), 0, Body.RoomMax), count
 end
 
 local function enterStumble(self: Controller, reason: string)
 	local state = self.state
 	state.mode = "Stumble"
 	state.stumbleTime = 0
-	state.fallLimit = Controller.fallThreshold(state.velocity.Magnitude)
 	state.catchSteps = 0
 	state.lastReason = reason
 	state.counters.stumbles += 1
@@ -431,7 +606,7 @@ local function enterFall(self: Controller, reason: string)
 	local state = self.state
 	state.turnRate = 0
 	state.bank = 0
-	local direction = leanDirection(state)
+	local direction = tiltDirection(state)
 	local surfaceY = supportHeight(state) or state.position.Y
 	local rest = Fall.LyingAngle
 	-- Lying across something higher (the crate) props the body up short of flat.
@@ -447,18 +622,24 @@ local function enterFall(self: Controller, reason: string)
 	for index, foot in state.feet do
 		footOffsets[index] = foot.position - pivot
 	end
+	-- The body goes down with the motion the physics measured: the hips' velocity plus the torso swinging about
+	-- them, and the torso's angular velocity (the tilt rate, about the axis that tips the top toward the lean).
+	local comVelocity = state.velocity + TorsoBody.centerVelocity(state.tilt, state.tiltRate)
+	local angularVelocity = UP:Cross(state.tiltRate)
 	state.fall = {
 		pivot = pivot,
 		direction = direction,
 		angle = 0,
 		restAngle = rest,
-		entryTilt = math.min(state.lean.Magnitude * Balance.TorsoPitchPerLean, 0.9),
+		entryTilt = math.min(state.tilt.Magnitude, 1.2),
 		entryStumble = state.mode == "Stumble",
 		footOffsets = footOffsets,
 		external = false,
 		stillTime = 0,
 		externalTime = 0,
-		angularSpeed = Fall.StartAngularSpeed,
+		angularSpeed = math.max(state.tiltRate:Dot(direction), 0.3),
+		linearVelocity = comVelocity,
+		angularVelocity = angularVelocity,
 		slide = state.velocity,
 		settled = false,
 		timeDown = 0,
@@ -475,54 +656,144 @@ local function enterFall(self: Controller, reason: string)
 	pushEvent(state, "fall", reason)
 end
 
--- Studs of foot placement needed per unit of lean: lean at this stumble's fall limit needs exactly the full catch reach.
-local function leanToDistance(state: State): number
-	return Balance.RecoveryReach / state.fallLimit
+-- ---------------------------------------------------------------------------------------------------------
+-- Catching a fall
+
+type CatchPlan = {
+	foot: Footing.Foot,
+	time: number, -- seconds until the foot lands
+	landing: Vector3?, -- best reachable landing
+	needed: Vector3, -- where the foot is needed (capture point forecast to landing time)
+	error: number, -- distance between them
+	viable: boolean,
+	reason: string,
+}
+
+-- Forecast whether `foot` (from wherever it is now) can land in time to arrest the tipping, and where.
+local function evaluateCatch(self: Controller, foot: Footing.Foot, room: number, push: Vector3): CatchPlan
+	local state = self.state
+	local hipNow = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
+	-- A foot on the ground needs CatchMinTime to get going; one already in the air only needs to cover what is left.
+	local minTime = if foot.state == "Planted" then Body.CatchMinTime else 0.03
+	local time = minTime
+	local hipAtLanding = hipNow
+	local landing: Vector3? = nil
+	local needed = hipNow
+	local reason = ""
+	local tiltAtLanding = 0
+	local failure = ""
+	for _ = 1, 3 do
+		local tilt, rate = TorsoBody.forecast(state.tilt, state.tiltRate, room, push, time)
+		tiltAtLanding = tilt.Magnitude
+		hipAtLanding = hipNow + state.velocity * time
+		local capture = TorsoBody.capture(tilt, rate)
+		needed = hipAtLanding + capture * Body.CatchOvershoot
+		local query = landingQuery(state, needed, hipAtLanding, Balance.RecoveryReach)
+		query.pullBack = if capture.Magnitude > 1e-3 then capture.Unit else travelDirection(state)
+		local found, why = Footing.findLanding(self.world, query)
+		landing = found
+		if found == nil then
+			failure = "no foothold: " .. (why or "?")
+			break
+		end
+		-- How long the foot needs is set by how far it moves relative to the body, not the ground.
+		local footRelative = (foot.position - hipNow) - (found - hipAtLanding)
+		time = math.max(minTime, planar(footRelative).Magnitude / Body.FootMaxSpeed)
+	end
+	local error = if landing then Footing.planarDistance(landing, needed) else math.huge
+	local viable = landing ~= nil
+	reason = failure
+	if viable and tiltAtLanding >= Body.PointOfNoReturn then
+		viable, reason = false, "too late: the torso is past the point of no return before a foot can land"
+	end
+	if viable and error > Body.CatchTolerance then
+		viable, reason = false, string.format("out of reach: needs %.1f studs beyond the farthest landing", error)
+	end
+	if viable and landing then
+		-- Only terrain in the way can block a swing: a short swing over flat floor just lifts less.
+		local required, obstructed = Footing.requiredArc(self.world, foot.position, landing)
+		if obstructed and required > Tuning.Footing.LiftRate * time then
+			viable, reason = false, "swing blocked: cannot lift over the obstacle in time"
+		end
+	end
+	return { foot = foot, time = time, landing = landing, needed = needed, error = error, viable = viable, reason = reason }
 end
 
-local function planCatchStep(self: Controller): boolean
+-- Each tick of a stumble: forecast, choose a foot (a swing already in flight is retargeted when it can still
+-- plant), and keep trying even when the forecast says it cannot be saved. Fills in state.balance.
+local function planCatch(self: Controller, room: number, push: Vector3)
 	local state = self.state
-	local direction = leanDirection(state)
-	-- Use a foot already in the air if there is one; otherwise the foot furthest behind the lean.
-	local chosen: Footing.Foot? = nil
+	local info = state.balance
+	local candidates: { Footing.Foot } = {}
+	local airborne: { Footing.Foot } = {}
 	for _, foot in state.feet do
-		if foot.state == "Stepping" then
-			chosen = foot
+		if foot.state ~= "Planted" then
+			table.insert(airborne, foot)
 		end
 	end
-	if chosen == nil then
-		local bestScore = math.huge
+	if #airborne > 0 then
+		candidates = airborne -- the other foot is the only support: it stays down, unless it is stranded out of reach
 		for _, foot in state.feet do
-			local score = (foot.position - state.position):Dot(direction)
-			if foot.state == "Planted" and score < bestScore then
-				bestScore = score
-				chosen = foot
+			if foot.state == "Planted" and Footing.planarDistance(foot.position, state.position) > FootTuning.MaxStepReach + 0.3 then
+				table.insert(candidates, foot)
 			end
 		end
+	else
+		-- Both feet are down: the one furthest behind the direction of the fall is the one that swings through (the
+		-- front foot is the support), so a foot that has just landed ahead is not lifted again.
+		local lean = planar(state.tilt)
+		local heading = if state.velocity.Magnitude > 3
+			then travelDirection(state)
+			elseif lean.Magnitude > 1e-3 then lean.Unit
+			else travelDirection(state)
+		local rear = state.feet[1]
+		local rearValue = math.huge
+		for _, foot in state.feet do
+			local value = (foot.position - state.position):Dot(heading)
+			if value < rearValue then
+				rear, rearValue = foot, value
+			end
+		end
+		candidates = { rear }
 	end
-	if chosen == nil then
-		return false
+	local best: CatchPlan? = nil
+	for _, foot in candidates do
+		local plan = evaluateCatch(self, foot, room, push)
+		local better = best == nil
+		if best ~= nil then
+			if plan.viable ~= best.viable then
+				better = plan.viable
+			elseif plan.viable then
+				better = plan.time < best.time
+			else
+				better = plan.error < best.error
+			end
+		end
+		if better then
+			best = plan
+		end
 	end
-	local speedShare = math.clamp(state.velocity.Magnitude / Movement.SprintSpeed, 0, 1)
-	local duration = Balance.RecoveryStepTimeStill + (Balance.RecoveryStepTime - Balance.RecoveryStepTimeStill) * speedShare
-	local hip = Footing.hipAnchor(state.position, state.facing, chosen.sideSign) + state.velocity * duration
-	-- Aim where the fall will have carried the body by the time the foot lands (lean keeps growing in flight).
-	local anticipated = state.lean.Magnitude * math.exp(Balance.TipGrowth * duration)
-	local desired = hip + direction * (anticipated * leanToDistance(state))
-	local query = landingQuery(state, desired, hip, Balance.RecoveryReach)
-	query.pullBack = direction
-	local landing, reason = Footing.findLanding(self.world, query)
-	if landing == nil then
-		state.lastReason = "no reachable catch foothold (" .. (reason or "?") .. ")"
-		return false
+	local plan = best :: CatchPlan
+	info.catchViable = plan.viable
+	info.catchReason = if plan.viable then "" else plan.reason
+	info.catchPoint = plan.needed
+	info.bestLanding = plan.landing
+	info.catchTime = plan.time
+	if plan.landing == nil then
+		return
 	end
-	if chosen.state == "Stepping" then
-		-- Redirect the swing already in flight: restart it from where the foot is now.
-		chosen.state = "Planted"
+	local foot = plan.foot
+	if foot.state == "Planted" then
+		Footing.startSwing(self.world, foot, plan.landing, plan.time, true, state.facing)
+		state.nextPlant = plan.landing
+		state.lastStepped = if foot == state.feet[1] then 1 else 2
+	elseif
+		foot.duration - foot.elapsed > Body.RetargetCutoff
+		and Footing.planarDistance(plan.landing, foot.target) > Body.RetargetTolerance
+	then
+		Footing.retarget(self.world, foot, plan.landing, math.min(plan.time, foot.duration - foot.elapsed), state.facing)
+		state.nextPlant = plan.landing
 	end
-	Footing.startSwing(self.world, chosen, landing, duration, true)
-	state.nextPlant = landing
-	return true
 end
 
 local function applyTrip(self: Controller, event: Footing.SwingEvent)
@@ -531,7 +802,7 @@ local function applyTrip(self: Controller, event: Footing.SwingEvent)
 	local name = if event.box then event.box.name else "obstacle"
 	if speed >= Balance.TripMinSpeed then
 		local a = math.clamp((speed - Balance.TripMinSpeed) / (Movement.SprintSpeed - Balance.TripMinSpeed), 0, 1)
-		state.lean += travelDirection(state) * (Balance.TripLeanBase + Balance.TripLeanAtSprint * a)
+		state.tiltRate += travelDirection(state) * (Balance.TripKickBase + Balance.TripKickAtSprint * a)
 		state.counters.trips += 1
 		local reason = "trip: swing foot caught on " .. name .. " edge"
 		pushEvent(state, "trip", reason)
@@ -541,7 +812,7 @@ local function applyTrip(self: Controller, event: Footing.SwingEvent)
 			state.lastReason = reason
 		end
 	else
-		state.lean += travelDirection(state) * Balance.ScuffLean
+		state.tiltRate += travelDirection(state) * Balance.ScuffKick
 		state.counters.scuffs += 1
 		pushEvent(state, "scuff", "foot bumped " .. name)
 	end
@@ -553,19 +824,21 @@ local function handleSwingEvent(self: Controller, event: Footing.SwingEvent)
 		applyTrip(self, event)
 		return
 	end
-	if event.recovery and state.mode == "Stumble" and state.lean.Magnitude > 1e-4 then
-		-- A foot that lands under the fall removes that much of it: the share of the needed distance it covered.
-		local needed = state.lean.Magnitude * leanToDistance(state)
-		local covered = (event.position - state.position):Dot(state.lean.Unit)
-		-- Strained legs push less: the same footfall removes less of the fall.
-		local fitness = 1 - Balance.StrainCatchLoss * math.clamp(state.strain / Balance.StrainLimit, 0, 1)
-		local share = math.clamp(covered / needed, 0, 1) * fitness
-		local magnitude = state.lean.Magnitude * (1 - share)
-		state.strain += (state.lean.Magnitude - magnitude) * Balance.StrainPerLean
-		state.lean = if magnitude > 1e-6 then state.lean.Unit * magnitude else ZERO
+	state.lastLandTime = state.time
+	if event.recovery and state.mode == "Stumble" then
+		-- The foot is down: support now reaches toward the fall, and the drive does the rest.
 		state.catchSteps += 1
 		state.counters.catches += 1
-		pushEvent(state, "catch", string.format("covered %.0f%%, lean now %.2f, strain %.2f", share * 100, magnitude, state.strain))
+		pushEvent(
+			state,
+			"catch",
+			string.format(
+				"landed %.1f studs from the hips, tilt %.2f rad, rate %.2f",
+				Footing.planarDistance(event.position, state.position),
+				state.tilt.Magnitude,
+				state.tiltRate.Magnitude
+			)
+		)
 	end
 end
 
@@ -587,6 +860,8 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	local blend = state.stumbleBlend
 	local targetSpeed = if input.sprint then Movement.SprintSpeed else Movement.WalkSpeed
 	local desired = planar(move) * targetSpeed
+	state.intentTime = if hasInput then state.intentTime + dt else 0
+	local previousVelocity = state.velocity
 
 	updateSupport(state)
 	local speed = state.velocity.Magnitude
@@ -619,19 +894,79 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	end
 	state.excess = excess
 
-	-- Lean: momentum the feet could not hold carries the body the other way.
-	state.lean -= excess * (Balance.LeanPerExcess * dt)
-	-- Upright lean decays; a stumbling body tips. The rate slides between the two instead of jumping.
-	if stumbling then
-		state.lean *= math.exp((-Balance.UprightDecay + (Balance.TipGrowth + Balance.UprightDecay) * blend) * dt)
-	elseif state.support >= Movement.SingleSupportGrip then
-		state.lean *= math.exp(-Balance.UprightDecay * (1 - blend) * dt)
+	-- Sprint speed floor: while the robot is able to sprint (shift held, a direction, upright and not stumbling) it
+	-- never drops below Movement.MinSprintSpeed once it has reached it. A turn or reversal swings the heading round
+	-- at that speed instead of bleeding the sprint away.
+	if input.sprint and hasInput and state.mode == "Upright" and state.stumbleBlend < 0.5 then
+		local floor = Movement.MinSprintSpeed
+		if state.velocity.Magnitude >= floor then
+			state.sprintEngaged = true
+		end
+		if state.sprintEngaged and state.velocity.Magnitude < floor then
+			local direction = move.Unit
+			local pushed = state.velocity + direction * floor
+			state.velocity = if pushed.Magnitude > 1e-6 then pushed.Unit * floor else direction * floor
+		end
+	else
+		state.sprintEngaged = false
 	end
+	-- Measured acceleration (low-passed): the gait reads it for push-off, cadence, stride and braking steps.
+	local rawAccel = (state.velocity - previousVelocity) / dt
+	if rawAccel.Magnitude > 3 * Movement.Acceleration then
+		rawAccel = rawAccel.Unit * (3 * Movement.Acceleration)
+	end
+	state.accel = state.accel:Lerp(rawAccel, 1 - math.exp(-FootTuning.AccelSmoothing * dt))
+
+	-- A foot planted under or ahead of the body during a stumble takes the body's momentum: it brakes the hips
+	-- (limited by the footing) instead of letting them run on past it, which is what lets a catch step arrest a fall.
+	if not stumbling then
+		state.stumbleCeiling = math.huge
+	elseif state.velocity.Magnitude > state.stumbleCeiling then
+		state.velocity = state.velocity.Unit * state.stumbleCeiling -- busy legs cannot re-accelerate mid-stumble
+	end
+	if stumbling and state.velocity.Magnitude > 0.5 then
+		local travel = state.velocity.Unit
+		local braced = false
+		for _, foot in state.feet do
+			if foot.state == "Planted" then
+				local offset = Vector3.new(foot.position.X - state.position.X, 0, foot.position.Z - state.position.Z)
+				if offset.Magnitude <= FootTuning.MaxStepReach + 0.3 and offset:Dot(travel) > -Balance.CatchBraceBehind then
+					braced = true
+				end
+			end
+		end
+		if braced then
+			local current = state.velocity.Magnitude
+			-- It can slow the body to a near halt, but never below the sprint floor.
+			local slowed = math.max(math.min(current, Movement.SprintSpeed * 0.5), current - Balance.CatchBrake * dt)
+			state.velocity = travel * slowed
+		end
+	end
+	if stumbling then
+		state.stumbleCeiling = math.min(state.stumbleCeiling, state.velocity.Magnitude)
+	end
+
+	-- Torso physics. Braking and turning demand the feet could not hold carries the torso the other way, a robot
+	-- with nothing planted in reach tips along its travel, gravity does the rest, and the drive pushes back as hard
+	-- as the planted feet's support allows.
+	local push = -excess * Body.ExcessTorque
 	if not state.supported then
-		state.lean += travelDirection(state) * (Balance.UnsupportedLeanRate * dt)
+		push += travelDirection(state) * Body.UnsupportedTip
 		state.demandReason = "no planted foot within reach"
 	end
-	state.lean = planar(state.lean)
+	local capture = TorsoBody.capture(state.tilt, state.tiltRate)
+	local roomDirection = if capture.Magnitude > 1e-3 then planar(capture).Unit else tiltDirection(state)
+	local room, plantedCount = supportRoom(state, roomDirection)
+	state.tilt, state.tiltRate = TorsoBody.step(state.tilt, state.tiltRate, room, push, dt)
+	state.tilt, state.tiltRate = planar(state.tilt), planar(state.tiltRate)
+	state.lean = state.tilt / Balance.TorsoPitchPerLean
+	local info = state.balance
+	info.planted = plantedCount
+	info.room = room
+	info.capturePoint = state.position + planar(capture)
+	info.tilt = state.tilt.Magnitude
+	info.tiltRate = state.tiltRate.Magnitude
+	info.comVelocity = state.velocity + TorsoBody.centerVelocity(state.tilt, state.tiltRate)
 
 	-- Facing follows intent (travel stays separate: a sharp cut slides before the body catches up).
 	local speedFraction = Locomotion.speedFraction(speed)
@@ -662,7 +997,7 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 		if into > 0 then
 			state.velocity += n * into
 			if into > Balance.WallImpactSpeed then
-				state.lean -= n * ((into - Balance.WallImpactSpeed) * Balance.WallImpactLean)
+				state.tiltRate -= n * ((into - Balance.WallImpactSpeed) * Balance.WallImpactKick)
 				state.demandReason = "body hit an obstacle"
 			end
 		end
@@ -678,7 +1013,7 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 		end
 	end
 	if state.mode == "Upright" then
-		startGaitStep(self, hasInput or speed > 0.5)
+		startGaitStep(self, hasInput or speed > 0.5, if hasInput then move.Unit else nil, input.sprint)
 	end
 
 	-- Body height follows the planted feet.
@@ -689,15 +1024,17 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	end
 
 	-- Mode transitions.
-	local leanMagnitude = state.lean.Magnitude
-	if state.mode == "Upright" and leanMagnitude < Balance.StrainSteadyLean then
-		state.strain = math.max(0, state.strain - Balance.StrainRecovery * dt)
-	end
+	local tiltMagnitude = state.tilt.Magnitude
 	if state.mode == "Upright" then
-		if leanMagnitude >= Controller.fallThreshold(state.velocity.Magnitude) then
-			enterFall(self, state.demandReason ~= "" and state.demandReason or "lean beyond recovery")
-		elseif leanMagnitude >= Controller.stumbleThreshold(state.velocity.Magnitude) then
-			enterStumble(self, state.demandReason ~= "" and state.demandReason or "lean")
+		info.catchViable, info.catchReason, info.inevitable, info.arrested = true, "", false, true
+		info.catchPoint, info.bestLanding = nil, nil
+		-- A stumble starts when the torso is tipped past what the planted feet's support can bring back by
+		-- itself: stepping is needed.
+		if tiltMagnitude >= Controller.stumbleTilt(state.velocity.Magnitude) then
+			info.arrested = TorsoBody.arrests(state.tilt, state.tiltRate, room, push)
+			if not info.arrested then
+				enterStumble(self, if state.demandReason ~= "" then state.demandReason else "torso tipped")
+			end
 		end
 	end
 	if state.mode == "Stumble" then
@@ -708,17 +1045,23 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 				inFlight = true
 			end
 		end
-		if state.lean.Magnitude >= state.fallLimit then
-			enterFall(self, "tipped past what the legs can catch (" .. state.lastReason .. ")")
-		elseif state.strain >= Balance.StrainLimit then
-			enterFall(self, "legs overworked: too many catches in a row (" .. state.lastReason .. ")")
-		elseif state.lean.Magnitude < Balance.StumbleExit and not inFlight then
+		-- Can the support we have, or a step that can still land, stop this? Both are forecasts from the physics.
+		local arrested = TorsoBody.arrests(state.tilt, state.tiltRate, room, push)
+		info.arrested = arrested
+		if arrested then
+			info.catchViable, info.catchReason, info.inevitable = true, "", false
+			info.catchPoint, info.bestLanding = nil, nil
+		else
+			planCatch(self, room, push)
+			info.inevitable = not info.catchViable
+		end
+		if tiltMagnitude >= Body.HardFallTilt then
+			enterFall(self, state.lastReason .. " -> torso past what anything can hold")
+		elseif info.inevitable and tiltMagnitude >= Balance.MinFallTilt then
+			enterFall(self, string.format("%s -> no catch: %s", state.lastReason, info.catchReason))
+		elseif tiltMagnitude < Balance.StumbleExit and state.tiltRate.Magnitude < Balance.StumbleExitRate and not inFlight then
 			state.mode = "Upright"
 			pushEvent(state, "recovered", string.format("after %.2fs", state.stumbleTime))
-		elseif state.stumbleTime > Balance.RecoveryWindow then
-			enterFall(self, "no support regained within the recovery window")
-		elseif not inFlight then
-			planCatchStep(self)
 		end
 	end
 end
@@ -834,6 +1177,7 @@ local function stepFallen(self: Controller, dt: number)
 		stepKinematicFall(self, fall, dt)
 	end
 	state.lean = ZERO
+	state.tilt, state.tiltRate = ZERO, ZERO
 
 	if self.recoverRequested then
 		self.recoverRequested = false

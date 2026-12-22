@@ -69,6 +69,11 @@ function CameraRig.aim(self: CameraRig): Vector3
 	return (self:basis())
 end
 
+-- Vertical look elevation in radians, positive looking up (the camera sits below the focus when this is positive).
+function CameraRig.aimPitch(self: CameraRig): number
+	return self.pitch
+end
+
 local function wrapAngle(a: number): number
 	return (a + math.pi) % (2 * math.pi) - math.pi
 end
