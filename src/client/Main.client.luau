@@ -70,14 +70,14 @@ RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value +
 	local move2 = input:getMove()
 	local forward, right = cameraRig:basis()
 	local move = forward * move2.Y + right * move2.X
-	local intent = { move = move, sprint = input:isSprinting() }
+	local intent = { move = move, sprint = input:isSprinting(), aim = forward }
 	fixed:advance(frameTime, function(dt: number)
 		controller:step(intent, dt)
 	end)
 
 	local state = controller:getState()
 	robot:update(controller, frameTime)
-	cameraRig:update(frameTime, state.position)
+	cameraRig:update(frameTime, state.position, state.facing, state.mode == "Upright" or state.mode == "Stumble")
 	debugView:update(state, math.floor(frameRate + 0.5))
 end)
 

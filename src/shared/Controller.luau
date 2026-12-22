@@ -35,6 +35,7 @@ export type Mode = "Upright" | "Stumble" | "Fallen" | "GettingUp"
 export type Input = {
 	move: Vector3, -- planar, world space, magnitude <= 1 (camera-relative WASD already resolved)
 	sprint: boolean,
+	aim: Vector3?, -- planar direction to face (the camera's); when absent the body faces its travel intent
 }
 
 export type Event = { time: number, kind: string, detail: string }
@@ -631,7 +632,7 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	turnAccel *= 1 - 0.5 * blend
 	state.facing, state.turnRate = Locomotion.turnSpring(
 		state.facing,
-		if hasInput then move else nil,
+		if input.aim ~= nil and input.aim.Magnitude > 1e-3 then input.aim elseif hasInput then move else nil,
 		state.turnRate,
 		maxTurn,
 		turnAccel,

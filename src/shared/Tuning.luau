@@ -32,25 +32,27 @@ Tuning.Arena = {
 }
 
 Tuning.Rig = {
+	-- Sized so the whole robot is about 4.9 studs tall (the game's maximum avatar height is 5) with the legs
+	-- nearly straight when standing.
 	HipHeight = 2.4, -- pelvis above the average planted sole
-	ThighLength = 1.6,
-	ShinLength = 1.6,
-	StanceHalfWidth = 0.55, -- each hip's sideways offset from the body centre
-	FootSize = Vector3.new(0.7, 0.3, 1.1),
-	PelvisSize = Vector3.new(1.5, 0.6, 0.9),
-	TorsoSize = Vector3.new(2.0, 2.0, 1.2),
-	HeadSize = Vector3.new(1.1, 1.0, 1.1),
+	ThighLength = 1.0,
+	ShinLength = 1.0,
+	StanceHalfWidth = 0.5, -- each hip's sideways offset from the body centre
+	FootSize = Vector3.new(0.65, 0.3, 1.0),
+	PelvisSize = Vector3.new(1.4, 0.5, 0.9),
+	TorsoSize = Vector3.new(1.8, 1.4, 1.1),
+	HeadSize = Vector3.new(1.0, 0.8, 1.0),
 	-- Each arm has two joints: the shoulder (torso to upper arm) and the elbow (upper arm to forearm).
 	ArmThickness = 0.45,
-	UpperArmLength = 1.0,
-	ForeArmLength = 1.0,
-	JointSize = 0.6, -- diameter of the shoulder and elbow joint caps
-	LegThickness = 0.45,
+	UpperArmLength = 0.8,
+	ForeArmLength = 0.8,
+	JointSize = 0.55, -- diameter of the shoulder and elbow joint caps
+	LegThickness = 0.4,
 	-- Logical body collider: an upright cylinder. Its bottom sits BodyClearance above the support height so
 	-- the legs, not the body, deal with anything lower than that (the crate top is 1.0).
 	BodyRadius = 1.0,
 	BodyClearance = 1.2,
-	BodyHeight = 5.6,
+	BodyHeight = 4.9,
 }
 
 Tuning.Movement = {
@@ -205,6 +207,7 @@ Tuning.Camera = {
 	StartPitch = -0.35,
 	Sensitivity = 0.004, -- radians per pixel of mouse movement
 	FollowSharpness = 14, -- 1/s exponential follow
+	DownFollowSharpness = 8, -- 1/s: how fast the view eases to the aim while the robot is down
 }
 
 Tuning.Bindings = {

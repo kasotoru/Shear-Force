@@ -28,7 +28,7 @@ Edit on disk. Claude must not use the Roblox Studio GUI, click Play, Run, or Sta
 | Input | Action |
 |---|---|
 | W A S D | Move, relative to the camera |
-| Mouse | Orbit the camera (cursor locked to centre) |
+| Mouse | Aim: the robot turns to face where you aim (even idle) and the camera stays hooked behind it (cursor locked to centre) |
 | Left Shift (hold) | Sprint |
 | Space | Get up when down (after 0.8 s, once there is clear floor) |
 | R | Reset to the spawn pad |

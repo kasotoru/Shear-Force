@@ -42,6 +42,7 @@ export type RobotView = typeof(setmetatable(
 
 local BODY_COLOR = Color3.fromRGB(196, 200, 206)
 local LIMB_COLOR = Color3.fromRGB(120, 126, 136)
+local JOINT_TRANSPARENCY = 0.5
 local ACCENT_LEFT = Color3.fromRGB(70, 140, 220)
 local ACCENT_RIGHT = Color3.fromRGB(230, 120, 60)
 
@@ -51,6 +52,9 @@ local function makePart(model: Model, name: string, size: Vector3, color: Color3
 	part.Size = size
 	part.Color = color
 	part.Material = Enum.Material.SmoothPlastic
+	if color == LIMB_COLOR then
+		part.Transparency = JOINT_TRANSPARENCY -- the grey joint and limb segments are half see-through
+	end
 	part.Shape = shape or Enum.PartType.Block
 	part.Anchored = true
 	part.CanCollide = false

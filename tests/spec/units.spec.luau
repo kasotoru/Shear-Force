@@ -189,3 +189,19 @@ T.test("lean limits: stumble 1.1 / fall 1.7 walking, 0.7 / 1.8 from 11 studs/s, 
 	T.near(Controller.fallThreshold(Tuning.Movement.SprintSpeed), 1.8, 1e-9, "full sprint fall")
 	T.near(Controller.fallThreshold((Tuning.Movement.WalkSpeed + sprintSpeed) / 2), 1.75, 1e-9, "halfway fall")
 end)
+
+T.test("aim: the robot turns to face the aim direction while idle and while walking sideways", function()
+	local c = Controller.new(world, Vector3.new(20, 0, 20), Vector3.new(0, 0, -1))
+	local aim = Vector3.new(1, 0, 0)
+	for _ = 1, 120 do
+		c:step({ move = Vector3.zero, sprint = false, aim = aim }, DT)
+	end
+	T.check(c:getState().facing:Dot(aim) > 0.99, "idle robot faces the aim")
+	local start = c:getState().position
+	for _ = 1, 240 do
+		c:step({ move = Vector3.new(0, 0, -1), sprint = false, aim = aim }, DT)
+	end
+	local s = c:getState()
+	T.check(s.facing:Dot(aim) > 0.99, "still faces the aim while moving across it")
+	T.check(s.position.Z < start.Z - 5, "and moved along the requested direction")
+end)
