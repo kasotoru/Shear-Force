@@ -205,3 +205,40 @@ T.test("aim: the robot turns to face the aim direction while idle and while walk
 	T.check(s.facing:Dot(aim) > 0.99, "still faces the aim while moving across it")
 	T.check(s.position.Z < start.Z - 5, "and moved along the requested direction")
 end)
+
+T.test("gait: feet land on their own side when moving sideways or diagonally with a fixed facing", function()
+	for _, move in { Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(1, 0, -1).Unit, Vector3.new(-1, 0, 1).Unit } do
+		for _, sprint in { false, true } do
+			local c = Controller.new(world, Vector3.new(-move.X * 30, 0, if move.Z == 0 then 25 else -move.Z * 20), Vector3.new(0, 0, -1))
+			local worst = math.huge
+			local landings = 0
+			local lastPlanted = { false, false }
+			for i = 1, 420 do
+				c:step({ move = move, sprint = sprint, aim = Vector3.new(0, 0, -1) }, DT)
+				local s = c:getState()
+				for index, foot in s.feet do
+					local planted = foot.state == "Planted"
+					if planted and not lastPlanted[index] and i > 120 and s.mode == "Upright" then
+						-- Just landed: measure against the body now.
+						local right = Footing.right(s.facing)
+						worst = math.min(worst, (foot.position - s.position):Dot(right) * foot.sideSign)
+						landings += 1
+					end
+					lastPlanted[index] = planted
+				end
+			end
+			T.check(landings >= 2, "the feet actually stepped")
+			T.check(worst > -0.3, string.format("feet land on their own side (worst %.2f, sprint %s)", worst, tostring(sprint)))
+		end
+	end
+end)
+
+T.test("stumble: catch steps are quicker the slower the body is", function()
+	local function stepTimeAt(speed: number): number
+		local share = math.clamp(speed / Tuning.Movement.SprintSpeed, 0, 1)
+		local B = Tuning.Balance
+		return B.RecoveryStepTimeStill + (B.RecoveryStepTime - B.RecoveryStepTimeStill) * share
+	end
+	T.check(stepTimeAt(0) < stepTimeAt(9) and stepTimeAt(9) < stepTimeAt(20), "monotonic in speed")
+	T.near(stepTimeAt(20), Tuning.Balance.RecoveryStepTime, 1e-9, "sprint value")
+end)

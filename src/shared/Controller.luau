@@ -319,7 +319,15 @@ end
 local function idealLanding(state: State, foot: Footing.Foot, swingTime: number, stepTime: number): (Vector3, Vector3)
 	local hipNow = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
 	local hipAtLanding = hipNow + state.velocity * swingTime
-	return hipAtLanding + leadVector(state.velocity, stepTime), hipAtLanding
+	local desired = hipAtLanding + leadVector(state.velocity, stepTime)
+	-- Keep each foot on its own side of the body's centreline so the legs do not cross.
+	local right = Footing.right(state.facing)
+	local center = hipAtLanding - right * (foot.sideSign * Rig.StanceHalfWidth)
+	local side = (desired - center):Dot(right) * foot.sideSign
+	if side < FootTuning.MinSideOffset then
+		desired += right * (foot.sideSign * (FootTuning.MinSideOffset - side))
+	end
+	return desired, hipAtLanding
 end
 
 local function landingQuery(state: State, desired: Vector3, hip: Vector3, reach: number): Footing.LandingQuery
@@ -495,7 +503,8 @@ local function planCatchStep(self: Controller): boolean
 	if chosen == nil then
 		return false
 	end
-	local duration = Balance.RecoveryStepTime
+	local speedShare = math.clamp(state.velocity.Magnitude / Movement.SprintSpeed, 0, 1)
+	local duration = Balance.RecoveryStepTimeStill + (Balance.RecoveryStepTime - Balance.RecoveryStepTimeStill) * speedShare
 	local hip = Footing.hipAnchor(state.position, state.facing, chosen.sideSign) + state.velocity * duration
 	-- Aim where the fall will have carried the body by the time the foot lands (lean keeps growing in flight).
 	local anticipated = state.lean.Magnitude * math.exp(Balance.TipGrowth * duration)

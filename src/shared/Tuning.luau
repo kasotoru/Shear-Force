@@ -67,11 +67,11 @@ Tuning.Movement = {
 	-- Fraction of grip available with only one planted foot, and when no planted foot is within reach.
 	-- Turning authority: how much harder than its grip the body may be redirected (1 = exactly grip), and the share
 	-- of the braking along the old direction that still applies while turning at the same or a higher speed.
-	TurnAuthority = 2.0,
-	TurnSpeedKeep = 0.2,
+	TurnAuthority = 2.6,
+	TurnSpeedKeep = 0.26,
 	-- The same two at full sprint speed (blended by speed): a sprinting body turns heavily.
-	TurnAuthoritySprint = 1.0,
-	TurnSpeedKeepSprint = 0.3,
+	TurnAuthoritySprint = 1.3,
+	TurnSpeedKeepSprint = 0.39,
 	SingleSupportGrip = 0.8,
 	UnsupportedGrip = 0.4,
 	FacingTurnRateWalk = 10, -- rad/s, the fastest the body can turn
@@ -95,18 +95,21 @@ Tuning.Movement = {
 Tuning.Footing = {
 	StepTimeWalk = 0.34, -- swing duration at walk speed and below
 	StepTimeSprint = 0.2, -- swing duration at sprint speed
-	MaxStepReach = 2.3, -- planar distance from the hip (projected to landing time) a foot may land
-	StepUpMax = 1.3, -- highest step up onto a surface
-	StepDownMax = 1.6,
-	StepTrigger = 0.45, -- planted foot error from its ideal spot that starts a step while moving
-	SettleTrigger = 0.3, -- error that starts a tidy-up step while standing
+	MaxStepReach = 3.45, -- planar distance from the hip (projected to landing time) a foot may land
+	StepUpMax = 1.95, -- highest step up onto a surface
+	StepDownMax = 2.4,
+	StepTrigger = 0.68, -- planted foot error from its ideal spot that starts a step while moving
+	SettleTrigger = 0.45, -- error that starts a tidy-up step while standing
 	StanceLead = 0.5, -- landing lead ahead of the projected hip, as a fraction of travel during the swing
-	MaxLead = 1.8,
-	BaseArc = 0.35, -- swing lift on flat ground
+	MaxLead = 2.7,
+	-- A foot never lands closer to the body's centreline than this on the wrong side of it, so the legs do not
+	-- cross over when moving sideways or diagonally.
+	MinSideOffset = 0.45,
+	BaseArc = 0.5, -- swing lift on flat ground
 	LiftRate = 5.5, -- studs of lift the foot can reach per second of swing: short sprint swings lift less
 	Clearance = 0.12, -- planned sole clearance over edges in the swing path
-	FootRadius = 0.2, -- swing-foot sweep radius for obstacle intercepts
-	FootprintHalfLength = 0.45, -- toe/heel probes: a landing must be flat under the whole foot
+	FootRadius = 0.3, -- swing-foot sweep radius for obstacle intercepts
+	FootprintHalfLength = 0.7, -- toe/heel probes: a landing must be flat under the whole foot
 	FlatTolerance = 0.2,
 	-- Retarget the swing foot toward the moving body each tick (the "late" foot that can clip an edge).
 	RetargetSwing = true,
@@ -135,7 +138,8 @@ Tuning.Balance = {
 	StumbleControl = 0.6, -- fraction of normal acceleration applied while stumbling
 	-- Backstop only: a stumble that has neither been caught nor tipped over by itself after this long falls.
 	RecoveryWindow = 2.5,
-	RecoveryStepTime = 0.18,
+	RecoveryStepTime = 0.18, -- catch step duration at sprint speed
+	RecoveryStepTimeStill = 0.10, -- ...and when standing: the slower the body, the quicker the catch steps
 	-- Leg strain: catching a fall is work. Every unit of lean a catch step removes adds StrainPerLean strain.
 	-- Strain eases off only while the robot is upright, steady and not stumbling. Strained legs catch less
 	-- (down to StrainCatchLoss of their reach at the limit), and once strain reaches StrainLimit the next
@@ -147,7 +151,7 @@ Tuning.Balance = {
 	-- A catch step aims at where the body is falling to: lean * (RecoveryReach / FallThreshold) studs ahead.
 	-- Lean at FallThreshold therefore needs the full RecoveryReach; more than that is out of leg reach, so the
 	-- robot tips over by itself. There is no fixed number of catch steps and no rule about player input.
-	RecoveryReach = 2.6,
+	RecoveryReach = 3.9,
 	UnsupportedLeanRate = 9, -- lean per second while no planted foot is within reach (retuned so a ledge still drops the robot near the edge)
 	-- Trips: a swing foot that hits a face below the top of an obstacle.
 	TripMinSpeed = 11, -- below this a caught foot is a scuff
@@ -207,6 +211,9 @@ Tuning.Camera = {
 	StartPitch = -0.35,
 	Sensitivity = 0.004, -- radians per pixel of mouse movement
 	FollowSharpness = 14, -- 1/s exponential follow
+	BaseFov = 70,
+	SprintFovBoost = 5, -- degrees added at full sprint speed
+	FovSharpness = 3.5, -- spring stiffness (1/s): the field of view accelerates smoothly toward its target
 	DownFollowSharpness = 8, -- 1/s: how fast the view eases to the aim while the robot is down
 }
 

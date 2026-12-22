@@ -77,7 +77,7 @@ RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value +
 
 	local state = controller:getState()
 	robot:update(controller, frameTime)
-	cameraRig:update(frameTime, state.position, state.facing, state.mode == "Upright" or state.mode == "Stumble")
+	cameraRig:update(frameTime, state.position, state.facing, state.mode == "Upright" or state.mode == "Stumble", state.velocity.Magnitude)
 	debugView:update(state, math.floor(frameRate + 0.5))
 end)
 

@@ -20,6 +20,8 @@ export type CameraRig = typeof(setmetatable(
 		viewYaw: number, -- the yaw the camera is actually at (the robot's facing while it is on its feet)
 		pitch: number,
 		focus: Vector3?,
+		fovBoost: number, -- 0..1 sprint share, eased by a spring
+		fovVelocity: number,
 		cursorFree: boolean,
 	},
 	CameraRig
@@ -30,10 +32,15 @@ local function yawOf(direction: Vector3): number
 end
 
 function CameraRig.new(facing: Vector3): CameraRig
-	return setmetatable(
-		{ yaw = yawOf(facing), viewYaw = yawOf(facing), pitch = Settings.StartPitch, focus = nil, cursorFree = false },
-		CameraRig
-	)
+	return setmetatable({
+		yaw = yawOf(facing),
+		viewYaw = yawOf(facing),
+		pitch = Settings.StartPitch,
+		focus = nil,
+		fovBoost = 0,
+		fovVelocity = 0,
+		cursorFree = false,
+	}, CameraRig)
 end
 
 function CameraRig.toggleCursor(self: CameraRig)
@@ -46,6 +53,8 @@ function CameraRig.snap(self: CameraRig, facing: Vector3)
 	self.viewYaw = self.yaw
 	self.pitch = Settings.StartPitch
 	self.focus = nil
+	self.fovBoost = 0
+	self.fovVelocity = 0
 end
 
 -- Planar forward and right for camera-relative movement.
@@ -65,7 +74,7 @@ local function wrapAngle(a: number): number
 end
 
 -- `facing` is the robot's facing; `hooked` is true while the robot is on its feet (camera locked behind it).
-function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: Vector3, hooked: boolean)
+function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: Vector3, hooked: boolean, speed: number)
 	if self.cursorFree then
 		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 		UserInputService.MouseIconEnabled = true
@@ -94,6 +103,13 @@ function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: 
 
 	local camera = workspace.CurrentCamera
 	camera.CameraType = Enum.CameraType.Scriptable
+	-- Field of view widens with sprint speed through a critically damped spring (smooth acceleration).
+	local walk, sprint = Tuning.Movement.WalkSpeed, Tuning.Movement.SprintSpeed
+	local goalBoost = math.clamp((speed - walk) / (sprint - walk), 0, 1)
+	local k = Settings.FovSharpness
+	self.fovVelocity += ((goalBoost - self.fovBoost) * k * k - 2 * k * self.fovVelocity) * dt
+	self.fovBoost = math.clamp(self.fovBoost + self.fovVelocity * dt, 0, 1)
+	camera.FieldOfView = Settings.BaseFov + Settings.SprintFovBoost * self.fovBoost
 	local rotation = CFrame.Angles(0, self.viewYaw, 0) * CFrame.Angles(self.pitch, 0, 0)
 	local position = (focus :: Vector3) + rotation:VectorToWorldSpace(Vector3.new(0, 0, Settings.Distance))
 	camera.CFrame = CFrame.lookAt(position, focus :: Vector3)
