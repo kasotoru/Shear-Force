@@ -22,12 +22,13 @@ Read only the files relevant to the active phase. Run focused offline checks aft
 
 ## Phase 1 — Spawn, target, and carry
 
-- Add one visibly distinct graybox sword and one small rock on opposite sides of the lane near the crate. Keep the crate approach clear. Define stable item identities, spawn points, and dimensions in source.
+- Use the existing `Workspace.ShearForceSword` and `Workspace.ShearForceRock` instances as the two pickup visuals. Preserve their authored geometry, scale, and materials. Support the actual instance type, whether a `Model` or `BasePart`, and move the whole asset by its pivot. Use one live pickup per asset. If either is missing or unusable, name it in a diagnostic and report the place dependency. Do not generate a placeholder.
+- Place the sword and rock on opposite sides of the lane near the crate and keep the approach clear. Define stable item identities and spawn transforms in source. Record the actual asset bounds and tune pickup and throw collision extents separately from the render geometry. Use per-item grip offsets so the sword sits by its hilt and the rock sits in the palm. Reset reuses each pickup and restores its spawn transform.
 - Use the camera's center aim to select one settled item within reach and clear of obstructions. Highlight the eligible target and show a small `E Pick up` hint. Resolve ties consistently. E picks up while moving and leaves the held item in place if the hand is full.
 - Carry one item in the right hand. Use the existing grip transform if available or derive it from the current arm pose. Held and loose props must leave the Pass 1 gait collision layout untouched. R restores the robot and both items to spawn so the pickup checks can be repeated.
 - Register E through the existing Input Action System and `Tuning.Bindings`. Keep pickup state separate from visuals and test reach, occlusion, and one-item ownership offline.
 
-**Founder Studio check — 4 min.** Jog up to each item, watch the highlight, and pick it up with E. Try E again with the other item in reach. Reset with R and try targeting an item from behind the crate. The grip should track the hand while moving, the full hand should keep its item, and the crate should block pickup.
+**Founder Studio check — 4 min.** Confirm the two existing sword and rock models appear on opposite sides of the lane. Jog up to each item, watch the highlight, and pick it up with E. Check that the sword is held by the hilt and the rock sits in the palm. Try E again with the other item in reach. Reset with R and try targeting an item from behind the crate. The grip should track the hand while moving, the full hand should keep its item, and the crate should block pickup.
 
 **Stop and report.**
 
