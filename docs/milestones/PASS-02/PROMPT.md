@@ -6,7 +6,7 @@ You are Claude Code, the implementation engineer for **Shear-Force**. The Founde
 
 ## Start here
 
-- Use the dedicated `kasotoru/Shear-Force` checkout. Inspect the remote, branch, HEAD, status, and `HANDOFF.md`. This prompt is on `origin/codex/pass-02-prompt`, based on Pass 1 at `ef1fd54`. Start `claude/pass-02-pickups-throws` from the current Founder-approved Pass 1 baseline and carry this prompt into it. If the articulation and balance follow-up has been approved, include it in the baseline. The prompt-only branch does not contain that implementation.
+- Use the dedicated `kasotoru/Shear-Force` checkout. Inspect the remote, branch, HEAD, status, and `HANDOFF.md`. Start `claude/pass-02-pickups-throws` from the exact Founder-tested Pass 1 commit `c7daa0ecfeb423514dc015e31cf0fe02d6dbc5c8`, published on `origin/claude/pass-01-articulation-balance`. Fetch both that branch and `origin/codex/pass-02-prompt`. Verify the implementation branch starts at the pinned commit, then copy only `docs/milestones/PASS-02/PROMPT.md` from the prompt branch. Preserve any local work by using a separate worktree if needed.
 - Keep the 80 × 80 arena, low crate, procedural feet, balance tuning, and existing controls. The sword is a throwable pickup. Defer swinging, grabbing fighters, hit reactions, limb damage, armor, blocking, crate pickup, enemies, and multiplayer. Keep the crate fixed.
 - Use the existing Rokit pins and Rojo mapping. If serving, use `rojo serve default.project.json --port 34872`. Check the listener first and report if another project owns the port. Leave any manual Studio work to the Founder.
 
