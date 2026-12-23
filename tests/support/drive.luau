@@ -102,6 +102,32 @@ function Drive.run(controller, seconds: number, fps: number, inputFn): Trace
 	return trace
 end
 
+-- Stand-in for a hard hit (combat and hard collisions come in later passes): tips the torso past what anything can
+-- hold, so the next step falls along `direction`. Used where a spec needs a fall at a chosen spot.
+function Drive.knockOver(controller, direction: Vector3)
+	local s = controller:getState()
+	local flat = Vector3.new(direction.X, 0, direction.Z).Unit
+	s.tilt = flat * (Tuning.Body.HardFallTilt + 0.05)
+	s.tiltRate = flat * 1.5
+	-- A hit is a disrupting event (combat and hard collisions come in later passes).
+	s.disruption = { time = s.time, kind = "collision", detail = "knocked over" }
+end
+
+-- Run until the robot is down (at most `seconds`): sprint ahead, and knock it over along its travel once `when(state)`.
+function Drive.runToFall(controller, seconds: number, fps: number, when: (any) -> boolean, inputFn)
+	local knocked = false
+	return Drive.run(controller, seconds, fps, function(t, s)
+		if not knocked and (s.mode == "Upright" or s.mode == "Stumble") and when(s) then
+			knocked = true
+			Drive.knockOver(controller, if s.velocity.Magnitude > 0.1 then s.velocity else s.facing)
+		end
+		if inputFn then
+			return inputFn(t, s)
+		end
+		return if knocked then Drive.NONE else Drive.FORWARD, not knocked
+	end)
+end
+
 function Drive.describe(label: string, controller, trace: Trace)
 	local s = controller:getState()
 	local c = s.counters

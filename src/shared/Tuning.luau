@@ -40,6 +40,19 @@ Tuning.Rig = {
 	ThighLength = 1.65,
 	ShinLength = 1.65,
 	MaxCrouch = 1.1, -- most the pelvis drops (studs) to keep the legs on their feet
+	-- The stance frame (Legs.luau) the simulation and the view share. The crouch follows what the planted feet will
+	-- need over the next CrouchLookahead seconds and what the swing foot needs at its landing, dropping at most
+	-- CrouchDropRate studs/s and rising back at CrouchRiseSharpness (1/s); it drops at once only as a guard, when a
+	-- planted foot would otherwise be out of reach. A stumble crouches StumbleCrouch more (the legs only get closer).
+	CrouchDropRate = 3,
+	CrouchPlanShare = 0.5, -- the drop is planned at this share of CrouchDropRate, leaving room for prediction error
+	CrouchLookahead = 0.12,
+	CrouchRiseSharpness = 8,
+	StumbleCrouch = 0.25,
+	-- Knees bend forward over the foot and KneeOut of that toward their own side: never inward across the other leg.
+	KneeOut = 0.15,
+	-- The hip-to-ankle distance never folds below this share of the leg: the knee does not collapse.
+	MinLegFold = 0.38,
 	StanceHalfWidth = 0.75, -- each hip's sideways offset from the body centre
 	FootSize = Vector3.new(0.98, 0.45, 1.5),
 	PelvisSize = Vector3.new(2.1, 0.75, 1.35),
@@ -108,32 +121,29 @@ Tuning.Arm = {
 Tuning.Movement = {
 	WalkSpeed = 15,
 	SprintSpeed = 25,
-	-- A sprinting robot that is able to sprint (shift held, with a direction, upright and not stumbling) never drops
-	-- below this speed, so a sprint turn or reversal swings the heading round at speed instead of slowing to a stop.
-	MinSprintSpeed = 8,
-	-- Share of the old inertia the robot carries: half the momentum means the feet can brake, reverse and turn the
-	-- body twice as hard (Locomotion divides the held braking rate and the grip by this).
-	Momentum = 0.5,
-	Acceleration = 60, -- studs/s^2 toward the requested speed along the travel direction
-	Braking = 65, -- studs/s^2 when the request opposes travel or asks for less speed
-	-- Releasing every key is a roll-out, not a dead stop: deceleration is ReleaseDecel plus ReleaseDecelPerSpeed per
-	-- stud/s of speed, so it is firm at sprint and eases off to a gentle tail as the robot slows.
-	ReleaseDecel = 12,
-	ReleaseDecelPerSpeed = 1.3,
-	-- Grip: the largest braking or turning acceleration the current footing can hold upright. It falls with
-	-- speed; demand beyond it is not applied as velocity change but pushes the body off balance (lean).
-	GripAtRest = 84,
-	GripAtSprint = 48,
-	-- Fraction of grip available with only one planted foot, and when no planted foot is within reach.
-	-- Turning authority: how much harder than its grip the body may be redirected (1 = exactly grip), and the share
-	-- of the braking along the old direction that still applies while turning at the same or a higher speed.
-	TurnAuthority = 2.6,
-	TurnSpeedKeep = 0.13, -- halved with the momentum: a turn sheds half the speed it used to
-	-- The same two at full sprint speed (blended by speed): a sprinting body turns heavily.
-	TurnAuthoritySprint = 1.3,
-	TurnSpeedKeepSprint = 0.195,
-	SingleSupportGrip = 0.8,
-	UnsupportedGrip = 0.4,
+	-- Top speed by direction relative to the facing (the facing follows the aim): full straight ahead, this share
+	-- straight sideways and this share straight backward, blended by angle.
+	StrafeSpeedScale = 0.85,
+	BackpedalSpeedScale = 0.65,
+	-- One predictable response (Locomotion.step). Speed rises toward the request at Acceleration and falls at the
+	-- braking rate, Braking + BrakingPerSpeed x speed: releasing input from cruise stops in about 0.25 s at walk
+	-- speed and 0.35 s at sprint speed. The same braking applies to slowing down and to a reversal.
+	Acceleration = 60, -- studs/s^2 toward the requested speed
+	Braking = 40, -- studs/s^2 braking at a standstill
+	BrakingPerSpeed = 3.05, -- plus this per stud/s of speed
+	-- Steering: the lateral acceleration the feet turn the heading with (studs/s^2), full at walk speed and below and
+	-- SteeringSprint at sprint speed (blended between), so a sprint turn still carries some weight.
+	Steering = 130,
+	SteeringSprint = 85,
+	-- A cut sharper than KeepAngle (radians) asks for less speed while the heading comes round, down to
+	-- TurnSpeedKeep of the request at ReverseAngle; at ReverseAngle or more the robot brakes straight through zero
+	-- and pushes off the other way instead of arcing round.
+	KeepAngle = math.rad(30),
+	TurnSpeedKeep = 0.35,
+	ReverseAngle = math.rad(150),
+	PivotSpeed = 1.5, -- below this speed the feet push straight toward the request (starts and push-offs)
+	-- Control (a share of every rate above) while no planted foot is in reach and none is swinging to land.
+	UnsupportedControl = 0.4,
 	FacingTurnRateWalk = 10, -- rad/s, the fastest the body can turn
 	FacingTurnRateSprint = 10,
 	-- Turning is a spring, not a constant rate: the turn speed builds up at FacingTurnAccel (rad/s^2), eases out
@@ -160,7 +170,9 @@ Tuning.Footing = {
 	StepDownMax = 2.4,
 	StepTrigger = 0.68, -- planted foot error from its ideal spot that starts a step while moving
 	SettleTrigger = 0.45, -- error that starts a tidy-up step while standing
-	StanceLead = 0.5, -- landing lead ahead of the projected hip, as a fraction of travel during the swing
+	-- Landing lead ahead of the projected hip, as a fraction of travel during the swing: a half centres the stance, so
+	-- a planted foot travels from as far ahead of its hip to as far behind it (within the comfortable reach).
+	StanceLead = 0.5,
 	MaxLead = 2.7,
 	-- A foot never lands closer to the body's centreline than this on the wrong side of it, so the legs do not
 	-- cross over when moving sideways or diagonally.
@@ -182,37 +194,69 @@ Tuning.Footing = {
 	FirstStepTime = 0.15, -- swing duration of a short first step
 	FirstStepLengthWalk = 1.1, -- how far ahead of its hip the first step lands (studs)
 	FirstStepLengthSprint = 1.7,
+	FirstStepLengthBack = 1.5, -- a first step backward reaches further back, so the hips have a foot to move onto
 	FirstStepMinProgress = 0.35, -- a first step must carry its foot at least this far along the intent
 	FirstStepSettle = 0.04, -- seconds after a landing before the next step may lift
 	StepLookahead = 0.08, -- planted-foot errors are measured against where the hip will be this far ahead
 	AccelCadence = 0.3, -- swings are up to this much shorter at full acceleration or braking
-	MinStepTime = 0.07,
+	MinStepTime = 0.1, -- shortest ordinary swing (catch steps have their own timing)
 	SideSpread = 3.2, -- widest the feet may drift apart sideways (studs); sideways cadence is set from it
 	PushOffLean = 0.0035, -- visual: torso lean (lean units) per stud/s^2 of acceleration, so a start or a brake is visible
 	RunLean = 0.3, -- visual: torso lean (lean units) leading the legs at full sprint speed
+	BackpedalLean = 0.08, -- visual: forward torso lean (lean units) while backpedalling at walk speed
+	BackStartLean = 0.14, -- visual: extra forward lean on the first push backward (at full acceleration)
 	PushOffSharpness = 12, -- 1/s smoothing of that lean
 	AccelSmoothing = 25, -- 1/s low-pass on the measured acceleration the gait reads
-	-- Retarget the swing foot toward the moving body each tick (the "late" foot that can clip an edge).
+	-- Foot placement against the push being asked for: a landing moves this many studs per stud/s^2 of requested
+	-- acceleration the other way (braking lands ahead, a turn lands outside), up to BraceMax. Moving sideways the
+	-- stance widens by WidenPerSpeed per stud/s of sideways speed, up to WidenMax.
+	BraceGain = 0.008,
+	BraceMax = 0.5, -- steering no longer depends on footwork (Phase 1), so the brace is a lean, not a rescue
+	WidenPerSpeed = 0.04,
+	WidenMax = 0.6,
+	LiftTiltShare = 0.7, -- standing, a foot lifts only if the other alone keeps the tilt under this share of a stumble
+	BalanceGain = 1.0, -- every landing moves this share of the torso's capture point toward the fall
+	-- Stable landings: an ordinary swing keeps the landing it chose at lift-off. It is moved only when the leg would
+	-- no longer reach it comfortably at landing, or the ideal spot has moved more than RetargetMaterial studs (a real
+	-- change of direction), and only while the swing is less than RetargetLimit of the way through. The move bends the
+	-- swing's path from where the foot is (Footing.redirect): no jump, no change of timing. A late foot can still clip
+	-- an edge.
 	RetargetSwing = true,
+	RetargetMaterial = 1.0,
+	RetargetLimit = 0.7,
+	RetargetLimitReach = 0.85, -- a landing the leg would no longer reach comfortably may be moved until this far
+	-- Comfortable reach: an ordinary step lands where its leg reaches with at most ComfortCrouch of crouch at landing,
+	-- and a planted foot that would need more than that within ReplantLookahead seconds is the next to step, so the
+	-- hips do not dip to rescue a stride. Catch steps and replacement steps for a foot the leg is losing may use the
+	-- full reach (MaxStepReach, MaxCrouch).
+	ComfortCrouch = 0.35,
+	ReplantLookahead = 0.06,
+	StrandLookahead = 0.05, -- seconds: a planted foot the leg will not reach by then lifts for a replacement step
+	CrossTolerance = 0.05, -- studs: a planted foot this far past the centreline (the body turned over it) steps back out
 }
 
 Tuning.Balance = {
 	-- A stumble is announced (arms reach out, catch steps start) when the torso is tipped this far from vertical,
 	-- by speed: StumbleTilt walking, StumbleTiltSprint from StumbleSprintSpeed up, blended between. It does not
 	-- decide a fall: the physics in Body (TorsoBody.luau) and the catch forecast do.
-	StumbleTilt = 0.06, -- radians
-	StumbleTiltSprint = 0.06,
+	StumbleTilt = 0.14, -- radians
+	StumbleTiltSprint = 0.2,
 	StumbleSprintSpeed = 18, -- speed (studs/s) from which the sprint value applies in full
-	StumbleExit = 0.08, -- radians: a stumble ends once the torso is back within this and nearly still
+	StumbleExit = 0.11, -- radians: a stumble ends once the torso is back within this and nearly still
 	StumbleExitRate = 0.35, -- rad/s
 	StumbleBlendIn = 0.2, -- seconds for grip, control, turning and arm reach to move fully to their stumble values
 	StumbleBlendOut = 0.5, -- and back again after a stumble ends
-	StumbleGripFactor = 0.5, -- grip available while stumbling
-	StumbleCoastDecel = 6, -- deceleration when input is released mid-stumble ("ease off")
-	StumbleControl = 0.6, -- fraction of normal acceleration applied while stumbling
-	CatchBrake = 260, -- studs/s^2 a planted foot under or ahead of the body takes off its speed during a stumble
-	CatchBraceBehind = 0.4, -- a planted foot this far behind the hips (studs) is too late to brace
-	RecoveryReach = 3.1, -- farthest from the hip (planar) a catch step may land
+	StumbleControl = 0.85, -- share of acceleration, braking and steering available while stumbling
+	-- Stumbles are for readable physical events (a clip, a hard collision, no usable ground). A tip the support
+	-- cannot arrest starts one only within EventWindow seconds of such an event; with no event at all only a torso
+	-- tipped past UnexplainedStumbleTilt does (a safety net, named on F3).
+	EventWindow = 0.6,
+	UnexplainedStumbleTilt = 0.45,
+	-- A stumble lasts at least StumbleMinTime and, once a recovery step can land, until one has (at most
+	-- StumbleMaxStepWait without one), so the recovery reads.
+	StumbleMinTime = 0.3,
+	StumbleMaxStepWait = 0.8,
+	RecoveryReach = 2.7, -- farthest from the hip (planar) a catch step may land (the leg's own reach also applies)
 	-- Trips: a swing foot that hits a face below the top of an obstacle gives the torso an angular kick (rad/s).
 	TripMinSpeed = 17, -- below this a caught foot is a scuff
 	TripKickBase = 0.5,
@@ -221,6 +265,7 @@ Tuning.Balance = {
 	-- Body impact on a wall or crate side, per stud/s of speed into it above WallImpactSpeed.
 	WallImpactSpeed = 12,
 	WallImpactKick = 0.04, -- rad/s per stud/s
+	HardImpactSpeed = 18, -- from this speed into it, a body impact always starts a stumble
 	TorsoPitchPerLean = 0.6, -- the tilt (radians) shown per unit of "lean" (lean = tilt / this; kept for the arms and display)
 	-- The robot cannot fall unless its torso is tipped at least this far from vertical.
 	MinFallTilt = math.pi / 4,
@@ -237,10 +282,19 @@ Tuning.Body = {
 	Damping = 0.5, -- passive joint friction (1/s)
 	-- Support: the drive can only shift the centre of pressure inside the planted feet's footprints. Room is how
 	-- far that reaches from the hips in the direction the torso is tipping, floored by the ankle's own torque.
-	RoomFloor = 0.45,
+	-- Hip strategy: torque the hips add against a loaded leg when the centre of pressure alone cannot hold the torso,
+	-- full while the centre of mass is over the support and none HipOutTolerance studs outside it.
+	HipAuthority = 4,
+	HipOutTolerance = 1.2,
 	RoomMax = 4.0,
-	ExcessTorque = 0.09, -- rad/s^2 of tipping per stud/s^2 of braking or turning demand the feet could not hold
 	UnsupportedTip = 40, -- rad/s^2 along the travel direction while no planted foot is in reach
+	-- Running under a sideways fall (stumbling only): the hips steer toward the sideways part of the capture point at
+	-- FallDriftGain studs/s^2 per stud (at most FallDriftMax), keeping their speed, and that acceleration tips the torso
+	-- back by FallDriftCoupling x accel / CenterHeight.
+	FallDriftMinSpeed = 4,
+	FallDriftGain = 12,
+	FallDriftMax = 40,
+	FallDriftCoupling = 1.0,
 	MaxTilt = 1.5,
 	HardFallTilt = 1.35, -- radians: past this nothing holds it
 	PointOfNoReturn = 1.1, -- a catch must land before the free-tipping torso gets this far
@@ -248,9 +302,11 @@ Tuning.Body = {
 	ArrestHorizon = 1.0, -- seconds simulated to see whether the current support arrests the tipping
 	ArrestStep = 1 / 40,
 	CatchMinTime = 0.1, -- quickest a foot can get to the ground (seconds)
-	FootMaxSpeed = 36, -- fastest a swing foot moves (studs/s)
+	FootMaxSpeed = 48, -- fastest a swing foot moves (studs/s)
 	CatchOvershoot = 1.1, -- land a touch beyond the capture point
 	CatchTolerance = 0.8, -- a landing this far from where it is needed no longer arrests the fall
+	CatchRestepMin = 0.6, -- a planted foot lifts for a catch only to land at least this far from where it is
+	CatchTimeWeight = 0.5, -- choosing a catch foot: radians of forecast tilt worth one second of swing
 	RetargetCutoff = 0.04, -- a catch foot this close to landing is left to land
 	RetargetTolerance = 0.4, -- an in-flight catch foot is only retargeted when the plan moves this far
 }

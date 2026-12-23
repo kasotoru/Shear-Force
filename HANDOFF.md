@@ -11,7 +11,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-01/PROMPT.
 
 ## 2. Current task
 
-**Pass 1 is implemented and awaiting Founder verification.** It is a single-player graybox with a controllable robot, momentum-based movement, procedural foot contacts, a low crate, and stumble, fall, and recovery behavior. Hits, injuries, pickups, and throwing belong to later passes. Stop here until the Founder has tested this slice.
+**Pass 1 is the Founder-tested movement baseline for Pass 2.** The Founder confirmed the revised movement felt much better and requested this snapshot as the Pass 2 starting point. The graybox includes responsive steering and braking, procedural foot contacts, the low crate, and event-driven stumble, fall, and recovery. The focused Founder checks below remain available for cases beyond the movement playtest. Pass 2 begins with sword and rock pickup and carry.
 
 ### Setup
 
@@ -46,7 +46,7 @@ WASD camera-relative movement · mouse aims, the robot always turns to face the 
 - **Turning.** Facing is a spring, not a constant rate (`Locomotion.turnSpring`): the turn speed builds up at `FacingTurnAccel` (60 rad/s² walking, 26 sprinting), is capped by the old turn rates, eases out as the angle closes (`FacingTurnStiffness`), never overshoots, and coasts to a stop when input is released (halved while stumbling). The view banks the body into the turn (more at speed), twists the torso toward it and leads with the head. These are visual only and fade out when the robot falls. Velocity itself still ramps linearly; only the facing and the body language changed.
 - **Momentum.** The body carries less momentum than before: acceleration 42 and braking 65 (were 30 and 45), grip scaled by 1.4 (and `LeanPerExcess` by 1/1.4, so the balance cost of a turn is unchanged), and `Movement.TurnAuthority` lets the feet redirect the body harder than they can hold it (2.0 times grip walking, 1.0 at full sprint, blended by speed; only the part grip could hold counts as lean). A turn that does not ask for a lower speed brakes along the old direction at only `TurnSpeedKeep` of the usual rate (0.2 walking, 0.3 sprinting). So a walking turn is quick and light, while a sprint turn is heavy again: a 90° sprint turn keeps about 17 studs/s and points within 20° after about 1.2 s (the original was 14 and 1.22 s; the light version was 18 and 0.67 s), and a 135° sprint cut stumbles twice and falls. Walking 90° turns keep about 8 studs/s and take 0.27 s.
 - **Smooth stumble.** `stumbleBlend` eases from 0 to 1 over 0.2 s when a stumble starts and back over 0.5 s when it ends. Grip, control, turning rate, the tipping rate, the crouch and the arm flail all follow it, so nothing switches on at the threshold.
-- **Legs never stretch.** `RobotView` clamps the ankle to the leg's reach (98% of thigh + shin), dragging a foot that is too far along the floor toward the hip instead of letting the bones stretch or separate. The foot stays attached to the shin. This is a safety net for the moments feet still lag (mid-stumble catches); it is view-only and unverified in Studio.
+- **Legs never stretch.** Superseded by Phase 3 (the shared stance frame): the simulation keeps every planted foot in reach of the hips the view draws, and the ankle is pulled in only for a foot in the air.
 - **Presentation.** Every limb is an anchored (until a fall turns it into a ragdoll), non-colliding, non-queryable part posed with `BulkMoveTo`, and legs use two-bone IK to the simulated contacts. Collision is the logical body cylinder (radius 1.0, starting 1.2 above the support height), drawn as a translucent red cylinder when debug is on.
 
 ### Pass 1 follow-up: articulation and physical balance (Phases 1-4, branch `claude/pass-01-articulation-balance`)
@@ -65,11 +65,11 @@ This section supersedes the older lean, strain and threshold descriptions above 
 | Fallen | the Roblox ragdoll (`Ragdoll`), started with the measured linear and angular velocity (`fall.linearVelocity`, `fall.angularVelocity = UP x tiltRate`) |
 | Get-up | the blend in `RobotView`, then a fresh `Controller` stance |
 
-**Physics.** `Controller.stepOnFeet` computes `room`, the studs of planted-foot support along the lean (3D, so feet on the crate count), then `TorsoBody.step`. The drive (`Body.DriveKp/DriveKd`) saturates at `Gravity * room / CenterHeight`, so little support means little restoring torque. Braking and turning the feet cannot hold (`excess`) and a missing support push the torso (`ExcessTorque`, `UnsupportedTip`). `state.lean = tilt / TorsoPitchPerLean` is kept for display and arms only. A planted foot under or ahead of the hips during a stumble brakes them (`Balance.CatchBrake`, floor `0.4 x SprintSpeed`) and the hips cannot re-accelerate until the stumble ends (`stumbleCeiling`).
+**Physics.** `Controller.stepOnFeet` computes `room`, the studs of planted-foot support along the lean (3D, so feet on the crate count), then `TorsoBody.step`. The drive (`Body.DriveKp/DriveKd`) saturates at `Gravity * room / CenterHeight`, so little support means little restoring torque. Braking and turning the feet cannot hold (`excess`) and a missing support push the torso (`ExcessTorque`, `UnsupportedTip`). `state.lean = tilt / TorsoPitchPerLean` is kept for display and arms only. Recovery no longer touches the hips' speed (Recovery-momentum pass, Phase 1): `CatchBrake`, `CatchBraceBehind`, `stumbleCeiling` and `StumbleControl` are gone, so a catch only changes balance and the next step. Stumble still lowers grip (`StumbleGripFactor`) and a fully released stick coasts (`StumbleCoastDecel`).
 
 **Catch and fall.** Each tick of a stumble `TorsoBody.arrests` simulates `ArrestHorizon` (1 s) with the current support. If it fails, `planCatch` forecasts, per candidate foot, the capture point at landing time (`TorsoBody.capture`), the best reachable landing (`Footing.findLanding`), the time the foot needs (`FootMaxSpeed`, `CatchMinTime`), and whether the swing is obstructed (`Footing.requiredArc`). A foot already in flight is retargeted if it can still plant. The rear foot (relative to travel) swings; the front foot is the support. The fall is inevitable when the support cannot arrest and no catch is viable, and then only once the torso is at least 45 degrees over (`Balance.MinFallTilt`), or at `Body.HardFallTilt`. The reason is `"<cause> -> no catch: <why>"` with `why` one of: no foothold, out of reach (studs short), too late (past `PointOfNoReturn`), swing blocked.
 
-**Tuning paths.** `Tuning.Body` (physics, catch forecast), `Tuning.Balance` (when a stumble starts, trips, kicks, `CatchBrake`, `MinFallTilt`), `Tuning.Footing` (gait, steps), `Tuning.Rig` (leg and arm sizes, `MaxCrouch`), `Tuning.Posture`, `Tuning.Arm`, `Tuning.Movement` (walk 15, sprint 25, sprint floor 8, `Momentum` 0.5, `ReleaseDecel`).
+**Tuning paths.** `Tuning.Body` (physics, catch forecast), `Tuning.Balance` (when a stumble starts, trips, kicks, `MinFallTilt`), `Tuning.Footing` (gait, steps), `Tuning.Rig` (leg and arm sizes, `MaxCrouch`), `Tuning.Posture`, `Tuning.Arm`, `Tuning.Movement` (walk 15, sprint 25, sprint floor 8, `Momentum` 0.5, `ReleaseDecel`).
 
 **F3 diagnostics.** Torso tilt and rate, support room and planted count, grip, arrested, catch viable, distance needed, time, inevitable, and the failed-catch reason. Markers: the capture point and the best reachable landing.
 
@@ -79,9 +79,239 @@ This section supersedes the older lean, strain and threshold descriptions above 
 
 **Remaining Founder checks (about 12 minutes, F3 on):** sprint straight, then cut and brake on open floor: a visible stumble that is usually saved. Sprint into the crate: a trip and catch steps; keep running to recover, cut away to fall. Sprint with the crate blocking where the recovery step would land and expect an attempted catch, then a continuous fall only when the F3 panel shows no viable catch. Aim the camera downward while standing and while walking: the robot must stay up. Fall beside the crate, Space to get up, R to reset several times. Watch the legs for foot slide and for the torso leading the legs.
 
+### Phase 2: the planted legs determine balance (awaiting Founder approval)
+
+This supersedes the `room`/disk description in **Physics** and **Catch and fall** above.
+
+**Support is the footprint of valid contacts.** One rule decides whether a contact counts, for gait, support, catches, landings and stranding: `contactValid` = planted and `Legs.canReach(baseY, hip, sole)` (planar reach and vertical reach with the crouch). Support is the convex hull of the four footprint corners of every valid contact (`supportHull`, relative to the hips; `TorsoBody.hull`). One planted foot is a full support for a normal stride.
+- **Drive (`TorsoBody.stepSupported`)**: centre-of-pressure model. The drive asks for `p = (H/G)(Kp·tilt + Kd·rate)`, gets its projection onto the hull, and the torso feels `-(G/H)p`. The residual is a hip strategy, capped at `HipAuthority × (1 - outside/HipOutTolerance)`. A bunched stance (both feet on one side) therefore holds almost nothing toward the other side.
+- **Stride support (`strideSupport`)**: valid planted contacts plus the landing target of an in-flight gait swing whose leg reaches it at landing. A catch swing counts only once it lands.
+- **Forecast (`supportForecast`, `TorsoBody.arrestsWith/forecastWith`)**: the planted contacts while the hips move on at their velocity. A swing foot joins only from its landing time, and only if reachable and unobstructed.
+
+**Footwork (`idealLanding`)**: each landing is the hip at landing plus the stride lead (`StanceLead` 0.42) and three adjustments, then `keepOnOwnSide` (no crossing):
+- a brace against the requested acceleration (`BraceGain`, `BraceMax`), so turns land outside and braking lands ahead;
+- sideways widening with lateral speed (`WidenPerSpeed`, `WidenMax`);
+- the torso's capture point (`BalanceGain` 1.0).
+
+Other footwork rules:
+- **Backward start:** a backward first step reaches further (`FirstStepLengthBack` 1.5), and the view tips the torso forward when backpedalling or starting backward (`BackpedalLean`, `BackStartLean`).
+- **Quick step:** when the hips are asked for at least `QuickStepDemand` (18 studs/s²) sideways and the inside foot is in the air, it comes down within `QuickStepTime` (0.05 s). The outside foot can then brace a stride sooner whichever foot was airborne at the cut. This removed most of the left/right and stride-phase luck.
+- **Grip:** scales with footwork (`braceFactor`, 0.55 to 1.25): how far the stride hull reaches past the centre of mass against the push.
+- **Speed by direction:** strafing runs at 0.85 and backpedalling at 0.65 of the forward speed.
+- **Stranding:** a planted foot the leg will lose within `StrandLookahead` lifts for a replacement step at once, in both modes.
+
+**Stumbling is overload, not luck.**
+- A stumble starts only when tilt passes `stumbleTilt(speed)` (0.14 walking, 0.20 sprinting) *and* the forecast with current support cannot bring it back.
+- It ends when tilt is under `StumbleExit` (0.11), the rate is low and the planted support holds. The gait runs during a stumble when no catch is in flight, and a catch swing still in the air on exit becomes an ordinary stride, so stumbles no longer hang open at a run.
+- `planCatch` evaluates both feet and takes the lowest `tiltAtLanding + time × CatchTimeWeight`.
+- While stumbling at speed the hips drift under the sideways fall, keeping their speed (`FallDrift*`).
+- **Walls:** the part of the input into a wall or crate side touched in the last 0.15 s (up to two normals, so corners work) is not asked of the feet. Running into a wall, or pinned in a corner, slides or stands instead of reading as a turn beyond grip. The impact kick above `WallImpactSpeed` is unchanged.
+
+**Tuning changed:**
+- `Balance`: `StumbleTilt` 0.14, `StumbleTiltSprint` 0.20, `StumbleExit` 0.11, `StumbleGripFactor` 0.85, `RecoveryReach` 2.7.
+- `Body`: `ExcessTorque` 0.3, `FootMaxSpeed` 48, and new `HipAuthority`, `HipOutTolerance`, `FallDrift*`, `CatchTimeWeight`.
+- `Movement`: `GripAtSprint` 40, plus `StrafeSpeedScale`, `BackpedalSpeedScale`, `GripBrace*`.
+- `Footing`: `StanceLead` 0.42, plus the placement, quick-step and stranding keys listed above.
+
+**Evidence (2026-12-22).**
+- `python tools/check.py`: 7 of 8 pass, including offline tests at 79 specs. The whitespace scan fails only on the untracked `assets/` files.
+- New `tests/spec/footwork.spec.luau` covers:
+  - walking cuts (±45 to 180°), 0.25 s zigzags and 0.25 s reversals never stumble;
+  - sprint cuts, each tried at six stride phases per side: 60° never stumbles, 90° stumbles 1 of 6 per side, 135° 4 of 6 per side, none fall, all settle, and left matches right;
+  - strafing, cuts and backpedal starts never leave both planted feet on one side of the hips;
+  - running into a wall and into a corner stays upright.
+
+Open-floor battery at sprint:
+
+| Manoeuvre | Result |
+| --- | --- |
+| 45° and 90° cuts | Lean, peak tilt 0.09 and 0.18 |
+| 135° cut | Short stumble (4 catches) |
+| 180° | Braking stop |
+| 0.5 s and 0.25 s zigzags | Upright |
+| 0.4 s reversals | Absorbed |
+| 0.25 s reversal spam | Stumbles |
+| Crate trip followed by a hard cut away | Still falls |
+
+**Studio playtest (run by Claude through Studio MCP, keyboard only).** No script errors. Seen working:
+- a wide stance, feet on their own sides, while sprinting diagonally;
+- pinned upright in a corner with sprint held;
+- a backward-diagonal sprint followed by a hard opposite strafe, with no stumble;
+- a crate trip caught.
+
+Two falls seen before their fixes: backing into the wall, and the corner. Both are now covered by specs.
+
+**Not done here:** jumping and crouching are not implemented in this pass.
+
+**Founder Studio check (6 min, pending):** F3 on. Sharp left and right cuts at jog and at sprint, then 135° and reversal cuts at sprint (expect a short stumble and no fall). Sprint with the crate blocking the catch landing (expect a trip, catches, or a continuous fall only when F3 shows no viable catch). Strafe and backpedal, watching for a wide stance, no crossing, and the forward torso tip on the first backward step. Run into a wall and a corner.
+
+### Phase 3: one stance frame for the simulation and the view (awaiting Founder approval)
+
+**Shared frame (`Legs.luau`).** The simulation and `RobotView` take their leg geometry from the same functions:
+- **Hips:** `Legs.hipAnchor` (planar) and `Legs.hipJoint`/`Legs.hipY` (3D, at the crouch) give the hip joints. `Footing.hipAnchor` is now an alias.
+- **Crouch:** `state.crouch` is computed by the `Controller` each tick (`Legs.neededCrouch`). It drops at once to whatever the legs need for the feet where they are, and rises back at `Rig.CrouchRiseSharpness`. The view draws this crouch plus `Rig.StumbleCrouch × stumbleBlend`, which only brings the hips closer to the feet. The view's own smoothed crouch is gone.
+- **Leg pose:** `Legs.solve` is the one two-bone solution. The knee bends forward (body and foot facing blended) and `Rig.KneeOut` toward its own side. The leg never folds under `Rig.MinLegFold` (0.38 of its length). An ankle out of reach is pulled in and reported (`reached = false`).
+- **Pelvis and torso:** the pelvis is drawn level, turning with the facing, so its hip joints are exactly `Legs.hipJoint`. The torso tilt (the simulation's pendulum on the hips) and the bank pivot at the waist.
+
+**Reach is decided by the simulation, not faked in the view.**
+- `Legs.canReach` from the same hips at most `MaxCrouch` is the contact rule (Phase 2).
+- A planted foot the leg will lose within `StrandLookahead` lifts for a replacement step.
+- **New:** a planted foot the body has turned over, so it sits more than `Footing.CrossTolerance` (0.05) past the centreline, steps back out as soon as the other foot is a valid contact.
+- The view's clamp is only a guard for a foot in the air.
+
+**Evidence (2026-12-22).**
+- `python tools/check.py`: 7 of 8 pass, including offline tests at 82 specs. The whitespace scan fails only on the untracked `assets/` files.
+- New `tests/spec/stance.spec.luau` audits 8,066 ticks as the view would pose them: walking and sprint cuts both ways, strafes, backpedal starts and diagonals, and the arena crate. Results:
+  - no planted foot unreached;
+  - one swing foot pulled in mid-air, once;
+  - knees never closer than 0.76 studs apart, so never touching or crossing (legs are 0.6 thick);
+  - no knee past the other leg's hip;
+  - knees never bend backward;
+  - tightest fold 0.40 of leg length;
+  - planted-foot slide 0;
+  - crouch within `MaxCrouch`.
+- The view's hip joints equal the simulation's anchors at the shared crouch.
+- Shoving the hips 3 studs away from either foot makes that foot stop counting and lift for a replacement step, without being dragged.
+
+**Studio playtest (Claude, keyboard only):** no script errors. Seen working:
+- a strafe with the legs apart and knees bowed slightly outward;
+- a sprint cut with knees forward and no crossing, the torso tilting over a level pelvis;
+- a backpedal start.
+
+The standing knee splay was reduced to `KneeOut` 0.15 after it looked bow-legged.
+
+**Founder Studio check (8 min, pending):** F3 on.
+1. Stand, walk, then strafe left and right. Look for level hips, knees bending forward and slightly out, and no knee crossing.
+2. Sprint cuts both ways and a backpedal start. The torso should tilt from the waist, and planted feet should not slide.
+3. Walk onto the crate top and sprint into the crate. Look for deep but unbroken knee bends and catches landing within reach.
+4. Fast mouse turns while walking: a foot the turn carries across should step back out.
+5. Fall, get up, and reset with R. Look for a clean stance.
+
+### Responsive movement follow-up, Phase 1: steering, braking and reversals (approved)
+
+Prompt: `docs/milestones/PASS-01/RESPONSIVE-MOVEMENT-PROMPT.md`. This section supersedes the older **Velocity**, **Momentum**, grip, sprint floor and roll-out descriptions above.
+
+- **One response (`Locomotion.step(velocity, desired, dt, control)`).** Speed moves toward the request at `Acceleration` (60) and brakes at `Braking + BrakingPerSpeed x speed` (40 + 3.05 v). The heading rotates at the lateral acceleration `Steering` (130 at walk and below, `SteeringSprint` 85 at sprint). A cut sharper than `KeepAngle` (30°) asks for less speed while it comes round, down to `TurnSpeedKeep` (0.35) at `ReverseAngle` (150°). At 150° or more the robot brakes straight through zero and pushes off (`PivotSpeed` 1.5). Releasing input uses the same braking: no roll-out.
+- **Removed:** grip and `excess`, `Momentum`, `TurnAuthority*`, `GripBrace*` and `braceFactor`, single-support grip, the release roll-out (`ReleaseDecel*`), the sprint speed floor (`MinSprintSpeed`, `sprintEngaged`), the stumble coast (`StumbleCoastDecel`), and `Body.ExcessTorque`. Steering demand no longer touches the torso. `control` is `state.support` (1, or `UnsupportedControl` 0.4 with nothing in reach) times `Balance.StumbleControl` (0.85) blended by the stumble. F3 shows it as "control".
+- **No steering away from input:** `FallDrift` runs only while the mode is `Stumble`, not during the blend out.
+- **Camera turns:** the strafe and backpedal speed scale is judged against the aim (the input's frame), not the lagging facing.
+- **Routes to a stumble that remain:** a crate trip (swing foot caught at speed), body impact above `WallImpactSpeed`, no planted foot in reach, and no foothold ahead. Falls on clear ground now need loss of ground. A crate trip followed by a hard cut away is caught, where it used to fall. Phase 3 adds blocked-catch and hard-collision falls. Specs that need a fall at a chosen spot use `Drive.knockOver` and `Drive.runToFall` (test-only stand-ins for a hard hit).
+
+**Measured (SCRIPT-RUNTIME, `tests/spec/steering.spec.luau`, 60 fps, open floor; times until planar speed < 0.25):**
+
+| Probe | Before (audit) | Now |
+| --- | --- | --- |
+| Release from walk | 0.72 s, 4.6 studs | 0.242 s, 1.44 studs |
+| Release from sprint | 0.98 s, 9.8 studs | 0.342 s, 3.26 studs |
+| Walk 90° / 135° / 180° cut, on the new heading (10°) | | 0.133 / 0.175 / 0.250 s, no stumble |
+| Sprint 90° / 135° / 180° cut | 90° and 135° could stumble | 0.267 / 0.300 / 0.350 s, slowest 16.7 / 12.1 / 0 studs/s, no stumble |
+| Reversal through zero, walk / sprint | | 0.242 / 0.342 s, 80% backpedal speed at 0.375 / 0.558 s |
+| Camera flick ±90° and 180°, W + Shift held | | on the new heading in 0.33 to 0.35 s, back at 25 studs/s, no stumble |
+| Sprint strafe and backpedal alternation, reversal spam every 0.25 s | stumbled | no stumble |
+
+Specs updated because they required the old behaviour: long roll-out and grip excess (`units`), the sprint floor and momentum halving (`gait`), clear-floor sprint-cut and reversal-spam stumbles (`scenarios`, `footwork`), and falls reached by cutting after a crate trip (`ragdoll`, `scenarios`, `gait`). `python tools/check.py`: 7 of 8 pass, offline tests 88 of 88. The whitespace scan fails only on the untracked `assets/`.
+
+**Founder Studio check (5 min, pending):** walk and sprint on clear floor and release beside a landmark. Repeat with a 90° turn and a full reversal. Hold W and Shift while turning the camera quickly. The robot should stop where you intended, change direction promptly, and steer without a wobble taking over. Note that cuts no longer tip the torso (only the view's run lean shows), and a crate trip followed by a cut away is now caught.
+
+### Responsive movement follow-up, Phase 2: smooth procedural gait (approved)
+
+- **Stable landings.** An ordinary swing keeps its landing. It moves only when the landing becomes invalid (beyond the comfortable reach `Footing.ComfortCrouch` 0.35, or crossing the centreline) or the ideal moves more than `RetargetMaterial` (1.0 stud). The move uses `Footing.redirect`, which keeps the swing's timing and arc and re-solves its start so the foot does not jump. It is not allowed past `RetargetLimit` (0.7 of the swing, or 0.85 when reach is at stake). A swing changes surface (for example from the crate top to the floor) only if it cannot reach the old one, and then `Footing.replanArc` replans the arc.
+- **Quick step removed.** `QuickStepDemand` and `QuickStepTime` are gone, so no ordinary swing is shorter than `MinStepTime` (0.1 s). Emergency correction stays in `planCatch`.
+- **Landings follow the body's actual motion.** `predictedHip` uses velocity, acceleration and the turn (`predictedFacing`). `ordinaryLanding` tries, in order: a landing within comfortable reach, then `MaxStepReach`, then a step under the current hip. Each falls back to a shorter step (`LandingQuery.shorten`).
+- **Replant earlier.**
+  - A planted foot the leg will soon need more than the comfortable crouch for steps now (`ReplantLookahead` 0.06 s).
+  - A planted foot that would need the hips to drop faster than the stance frame can smoothly lower them lifts at once, even with the other foot in the air.
+- **Pelvis height (`nextCrouch`).** The crouch is planned just in time from the planted and landing feet, and drops at most `Rig.CrouchDropRate` (3 studs/s). It rises at `CrouchRiseSharpness` (8). Stepping down, the body lowers with the swing instead of crouching to reach the lower foot. The instant guard (drop to whatever keeps a planted foot reached) stays as a safety net, and none of the stride probes reach it.
+
+**Measured (SCRIPT-RUNTIME, `tests/spec/stride.spec.luau`, 60 fps):**
+
+| Probe | Before | Now |
+| --- | --- | --- |
+| Hip drop rate | up to 40 studs/s | 3.0 studs/s in every probe |
+| Deepest crouch: starts/stops, cuts, figure eights, crate | 0.67 (sideways sprint start), 0.85 (cut), 0.74 (crate) | 0.33, 0.54, 0.48, 0.72 |
+| Shortest ordinary swing | 0.05 s (quick step) | 0.10 s |
+| Landing moves on the walking figure eight | up to 137 ticks, up to 2.1 studs | 14 ticks, up to 1.13 studs |
+| Planted-foot slip, repeated steps, first lift | 0, 0, 0.033 s | unchanged |
+
+`stance` audit: no planted foot left unreached, swing pull-ins reduced from 141 to 58 ticks, closest knee gap 0.62 studs. `scenarios` now expects at least one crate trip where it expected exactly one: cutting left catches the other foot on the crate face too.
+
+**Founder Studio check (7 min, pending):**
+1. Run a figure eight around the crate at a walk and at a sprint.
+2. Stop beside the crate, restart sideways, then reverse.
+3. Walk across the top of the crate.
+
+Expect alternating feet that stay put while planted, swings that land where they were aimed, and hips that lower and rise smoothly with no sudden dip in cuts or on the crate.
+
+### Responsive movement follow-up, Phase 3: stumbles only for readable physical events (awaiting Founder approval)
+
+This section supersedes the older stumble-entry descriptions above ("A stumble starts when the torso is tipped...", `demandReason`).
+
+- **Events.** `state.disruption` (`{time, kind, detail}`) records the last event that disrupted support. `kind` is one of:
+  - `trip`: a swing foot caught at `TripMinSpeed` (17) or above. It always stumbles at once.
+  - `collision`: the body hits a box at `WallImpactSpeed` (12) or above, naming the box (`World.pushOut` now also returns the box it touched). From `HardImpactSpeed` (18) it always stumbles.
+  - `ground`: no planted foot within reach, or no foothold ahead. A lasting condition is logged once per `EventWindow`.
+
+  A light scuff (a caught foot below trip speed) only kicks the torso a little and logs `scuff`. It never starts a stumble.
+- **Stumble entry.** Upright, a tip the support cannot arrest starts a stumble only within `Balance.EventWindow` (0.6 s) of an event. Without an event it is weight that the drive and gait bring back. `UnexplainedStumbleTilt` (0.45 rad) is a safety net, shown on F3 as "torso tipped with no event"; no offline probe reaches it.
+- **Recovery.**
+  - A stumble lasts at least `StumbleMinTime` (0.3 s). It needs a landed recovery step unless the support holds it for `StumbleMaxStepWait` (0.8 s); the outcome then reads "held by support".
+  - There is no catch brake: the held sprint carries on at 25 studs/s.
+  - Catch swings now count toward the support hull like ordinary swings (`strideSupport`).
+  - A planted foot lifts for a catch only if the landing is at least `Body.CatchRestepMin` (0.6) away. Before this, a just-landed catch foot stuttered through 0.03 s re-steps and never took load. That made a stumble weaker than ordinary stepping, so 19 of 48 frontal sprint clips fell.
+  - A failed catch goes into the existing knockdown and ragdoll with the stumble's motion.
+- **F3.**
+  - `event` shows the disruption and how long ago it happened.
+  - `outcome` shows how the catch went: `stepping`, `landed ...`, `held by support`, `blocked: catch foot caught on X`, `no reachable ground: ...` or `too late: ...`.
+  - Both survive a get-up. The fall reason ends in the outcome, for example "trip: swing foot caught on Crate edge at 25 studs/s -> no catch: no reachable ground: ...". The counters line adds scuffs.
+- **Gait fix found here (Phase 2 regression).** With one foot on the crate top, the Phase 2 early replant for a stretched leg re-lifted the floor foot every step. That caused a long double flight, a stumble with no event and a stumble that never ended (sprint past the crate edge at x = 2.5 to 3).
+  - Stretch is now judged on the stride alone: a sole below the body is taken at body height.
+  - Stranded feet lift first. A stretched foot never lifts on the same tick as the other.
+  - `CrouchPlanShare` is 0.5 (was 0.6). The stride spec now measures rescue dips in studs (`maxDip`, at most 0.02); every probe measures 0.000.
+
+**Measured (SCRIPT-RUNTIME, `tests/spec/events.spec.luau` plus sweeps, 60 fps):**
+
+| Probe | Before | Now |
+| --- | --- | --- |
+| Clear-floor drills, walk and sprint (cuts, reversal, stop, sideways restart) | no stumble | no stumble, no event |
+| Near pass at x = ±4, walk and sprint | | no contact, no stumble |
+| Walking into the crate face | scuff | scuff, no stumble |
+| Frontal sprint clip, 48 stride phases and offsets | 19 to 21 fell; others 0.01 to 0.6 s | every clip stumbles; 0.30 s with a landed catch, at 25 studs/s; no fall |
+| Sprint at the crate from 12 headings and 5 offsets (240 runs, 200 clips) | | no fall |
+| Sprint past the crate edge (x = 2.5, 3) | stumble with no event that never ended | clean |
+| Sprint into the north wall / walk into it | trip on the wall foot | collision stumble, recovers / no stumble |
+| Clip at a ledge (floor ends past the crate) | | 17 of 17 fall: "no reachable ground", keeping their speed |
+| Walk off a 3-stud platform edge | | falls: "no foothold ahead (drop too deep) -> no catch: no reachable ground" |
+| Knocked toward a wall | | F3 shows "blocked: catch foot caught on Wall", then falls |
+
+Phase 1 and 2 probes are unchanged: `steering` and `stride` pass. The specs that sprinted for 3 s now stop short of the north wall, because a sprint into it is now a hard collision: the crate near pass, stumble-end independence, and recovery after a trip. `python tools/check.py`: 7 of 8 pass, offline tests 100 of 100. The whitespace scan fails only on the untracked `assets/`.
+
+**Founder Studio check (10 min, pending).** The arena has no edge to run off. For the missing-ground part, add a temporary platform beside the lane with this Edit-mode Command Bar snippet. It is not saved in the repo; delete it afterwards.
+
+```lua
+local arena = assert(workspace:FindFirstChild("ShearForceArena"), "ShearForceArena missing") for _, s in ipairs({ { "TestStep1", Vector3.new(6, 1, 3), Vector3.new(20, 0.5, 8) }, { "TestStep2", Vector3.new(6, 2, 3), Vector3.new(20, 1, 5) }, { "TestLedge", Vector3.new(6, 3, 9), Vector3.new(20, 1.5, -1) } }) do local old = arena:FindFirstChild(s[1]) if old then old:Destroy() end local p = Instance.new("Part") p.Name, p.Anchored, p.Size, p.Position = s[1], true, s[2], s[3] p.Color, p.Material = Color3.fromRGB(176, 128, 72), Enum.Material.WoodPlanks p:SetAttribute("ShearForceKind", "crate") p.Parent = arena end
+```
+
+1. In Edit mode, paste the snippet into the Command Bar and press Enter.
+2. Play and run the check:
+   - Figure eight, stop and reversal on clear floor.
+   - Sprint past the crate cleanly, then clip its face at speed.
+   - Walk up the steps at x = 20 and off the far edge of the platform.
+   - Press Space to get up, then R to reset.
+3. Stop, then delete TestStep1, TestStep2 and TestLedge from ShearForceArena (or undo) before saving.
+
+**Expected:**
+- A near pass feels normal.
+- A clip gives a short, readable stumble with a recovery step, and the run carries on.
+- Running off the platform edge falls into the ragdoll.
+- F3 names the event (trip, collision or ground) and the outcome (landed, held by support, blocked or no reachable ground).
+- Sprinting into an arena wall is now a short collision stumble.
+
 ### Test scene
 
-The floor is 80 × 80 with its top at Y = 0, inside 4-stud walls. The spawn pad is at (0, 0, 30), facing −Z down a marked 6-stud lane. The **crate** sits at the origin: 5 wide (X) × 1 tall × 2.5 deep (Z), top at Y = 1.0, near face at Z = +1.25. There is open floor on every side for turns. All of it is `Tuning.Arena.Boxes`; the server builds parts from that table and the client builds its collision `World` from the same table. During play only, the server hides any pre-existing Workspace part that overlaps the arena (such as a template Baseplate or SpawnLocation) and prints which ones. The saved place is not changed.
+The floor is 80 × 80 with its top at Y = 0, inside 4-stud walls. The spawn pad is at (0, 0, 30), facing −Z down a marked 6-stud lane. The **crate** sits at the origin: 5 wide (X) × 1 tall × 2.5 deep (Z), top at Y = 1.0, near face at Z = +1.25. There is open floor on every side for turns. **The arena and the robot live in the place.** The Workspace holds the model `ShearForceArena` (floor, crate, four walls, lane lines, spawn pad) and the model `ShearForceRobot`, saved with the place and used always:
+- **Arena.** `Shared/Arena.luau` builds the model (`Arena.build`) and reads collision back out of it (`Arena.layoutFrom`: every part tagged with the `ShearForceKind` attribute, `floor`, `crate` or `wall`, as its axis-aligned bounding box). The client's collision `World` is built from the model's own parts, so moving or resizing one in Studio changes the real collision. `Arena.server` never rebuilds or replaces it; it only warns and builds a copy from `Tuning.Arena` if the model was deleted or has no floor. `Tuning.Arena.Boxes` is the seed for that copy and what the offline tests run on, so edit the two together.
+- **Robot.** The game's robot is the R15 rig `ShearForceRobotR15` in the Workspace, built by `Shared/RobotR15.luau` (`RobotR15.build(source, parent, at)`; `source` only lends colours and materials and may be nil). It is a standard R15 rig: 15 body parts plus an invisible HumanoidRootPart, `AnimationConstraint` joints (Root, Waist, Neck, Left/RightShoulder, Elbow, Wrist, Hip, Knee, Ankle), standard `<Joint>RigAttachment`s, a Humanoid with RigType R15, and welded joint balls and a visor. The legs rest in the game's standing pose (`Legs.solve`, bent knees, thigh and shin `Tuning.Rig` lengths), each leg part running along its local Y. `RobotView.new` waits for the rig, clones it into a local working copy (attribute `ShearForceLocal`; the saved model is server-owned and cannot be simulated from a client), removes the original and the old code-built `ShearForceRobot` from its own view, and poses the rig every frame: the pose maths (`uprightPose`) still produces 23 named poses, `R15_PART` maps each to its R15 part, `FRAMES` turns the leg poses into the R15 leg axis, and the root part follows the pelvis (`RobotR15.ROOT_FROM_PELVIS`). All parts are anchored and non-colliding; the Humanoid's state machine is off and the AnimationConstraints are disabled (they would hold a ragdoll rigid). The ragdoll (`Ragdoll.start(..., frames)`) unanchors the same R15 parts and joins them with its own constraints. The debug `BodyCollider` cylinder is added at runtime. If the rig is missing or incomplete, `RobotView.new` builds one (with a warning) from `RobotView.build`, the old primitive builder, which now only provides the look. Rebuild the saved rig after changing `Tuning.Rig`: `RobotR15.build(workspace.ShearForceRobot, workspace, Vector3.new(x, floorY, z))`, deleting the old `ShearForceRobotR15` first. `HipHeight` is the hip-to-sole height plus `FLOOR_SAG` (0.35): the rig measurably stood 0.35 below its HipHeight when unanchored (cause not found; a stock avatar does not), which only matters if the rig is used as a Humanoid character.
+- Both were put into the place from Edit mode; **the place must be saved to keep them.** During play only, the server hides any pre-existing Workspace part that overlaps the arena (such as a template Baseplate or SpawnLocation) and prints which ones. The saved place is not changed.
 
 Rig starting values (`Tuning.Rig`): hip height 3.6, thigh and shin 1.5 each (legs nearly straight standing), stance half-width 0.75, foot 0.98 x 0.45 x 1.5, pelvis 2.1 x 0.75 x 1.35, torso 2.7 x 2.5 x 1.65 (longer than the 1.5x-scaled size would give), head 1.5 x 1.2 x 1.5 (about 7.75 studs tall in total, under the game's 8-stud avatar limit), arms with two joints (shoulder and elbow): upper arm and forearm 1.4 long each, 0.65 thick, with 0.8 joint caps, body collider radius 1.4 and height 7.7. Only the joint balls and the pelvis are 50% transparent; the legs are solid. The gait was scaled 1.5x with the legs (step reach 3.45, triggers 0.68/0.45, lead 2.7, step up/down 1.95/2.4, foot probes, catch reach 3.9); `LiftRate` was deliberately left at 5.5 because the crate is still 1 stud tall and the sprint trip depends on it. Movement speeds were not rescaled. Stride and step-up feel at this size are pending Founder verification. Feet are drawn through a short low-pass (`FOOT_SMOOTHING`, view only) so swings blend into the body motion; the simulated contacts are unchanged. Sprint facing turns at up to 10 rad/s (was 5), so the camera trails a mouse flick less.
 
@@ -89,10 +319,10 @@ Rig starting values (`Tuning.Rig`): hip height 3.6, thigh and shin 1.5 each (leg
 
 - `rokit.toml` — pins rojo 7.7.1, StyLua 2.6.0, selene 0.32.0, luau-lsp 1.70.1, and luau 0.748.0, matching `../Game Dev/rokit.toml` (actionlint is left out because there is no CI here).
 - `default.project.json`, `.luaurc` (strict), `tests/.luaurc` (nonstrict), `.stylua.toml`, `.styluaignore`, `selene.toml`, `shear.yml`, `.gitignore`.
-- `src/shared/` — `Tuning`, `World`, `Locomotion`, `Footing`, `Controller`, `FixedStep`, `Posture`, `ArmChain`, `ArmBalance`, `Legs`, `TorsoBody`.
+- `src/shared/` — `Tuning`, `Arena`, `World`, `Locomotion`, `Footing`, `Controller`, `FixedStep`, `Posture`, `ArmChain`, `ArmBalance`, `Legs`, `TorsoBody`.
 - `src/server/Arena.server.luau`.
 - `src/client/` — `Main.client`, `Input`, `CameraRig`, `RobotView`, `Ragdoll`, `DebugView`.
-- `tests/support/` — `Vector3` shim, `framework`, scenario `drive`. `tests/spec/` — `units.spec`, `scenarios.spec`, `gait.spec`, `posture.spec`, `arms.spec`, `balance.spec`, `ragdoll.spec`.
+- `tests/support/` — `Vector3` shim, `framework`, scenario `drive`. `tests/spec/` — `units.spec`, `scenarios.spec`, `gait.spec`, `posture.spec`, `arms.spec`, `balance.spec`, `ragdoll.spec`, `footwork.spec`, `stance.spec`.
 - `tools/` — `check.py`, `run_tests.py`, `update_luau_types.py`, `luau/globalTypes.None.d.luau` (luau-lsp Roblox definitions, downloaded 2026-12-21).
 - `README.md`, `HANDOFF.md`.
 

@@ -10,10 +10,10 @@
 
 local Tuning = require(script.Parent.Tuning)
 local World = require(script.Parent.World)
+local Legs = require(script.Parent.Legs)
 
 local Footing = {}
 
-local Rig = Tuning.Rig
 local Foot = Tuning.Footing
 
 export type FootState = "Planted" | "Stepping" | "Recovering"
@@ -49,10 +49,9 @@ function Footing.right(facing: Vector3): Vector3
 	return Vector3.new(-facing.Z, 0, facing.X)
 end
 
--- Planar hip anchor for a foot (Y = 0).
+-- Planar hip anchor for a foot (Y = 0): the shared stance frame (Legs.hipAnchor).
 function Footing.hipAnchor(center: Vector3, facing: Vector3, sideSign: number): Vector3
-	local right = Footing.right(facing)
-	return Vector3.new(center.X, 0, center.Z) + right * (sideSign * Rig.StanceHalfWidth)
+	return Legs.hipAnchor(center, facing, sideSign)
 end
 
 function Footing.newFoot(side: string, sideSign: number, position: Vector3, facing: Vector3?): Foot
@@ -108,13 +107,19 @@ export type LandingQuery = {
 	reach: number,
 	along: Vector3, -- planar unit direction the foot points (footprint probes)
 	pullBack: Vector3, -- planar unit direction used to search shorter/longer candidates
+	preferHigher: boolean?, -- walking: a valid landing on a higher surface nearby wins (step up onto it)
+	shorten: boolean?, -- ordinary steps: when nothing near `desired` is valid, try shorter steps back toward the hip
 }
 
 -- Choose a valid landing near query.desired. Returns the landing or nil with a reason.
 function Footing.findLanding(world: World.World, query: LandingQuery): (Vector3?, string?)
-	local offsets = { 0, -0.4, -0.8, 0.4, -1.2 }
+	local offsets = { 0, -0.4, -0.8, 0.4, -1.2, 0.8 }
 	local reason = "no ground"
-	for _, offset in offsets do
+	local first: Vector3? = nil
+	for index, offset in offsets do
+		if index == #offsets and not query.preferHigher then
+			break
+		end
 		local candidate = Vector3.new(query.desired.X, 0, query.desired.Z) + query.pullBack * offset
 		local fromHip = candidate - query.hip
 		local distance = planarDistance(candidate, query.hip)
@@ -126,8 +131,35 @@ function Footing.findLanding(world: World.World, query: LandingQuery): (Vector3?
 			reason = "no flat ground under the foot"
 		elseif y < query.supportY - Foot.StepDownMax then
 			reason = "drop too deep"
+		elseif not Legs.canReach(query.supportY, query.hip, Vector3.new(candidate.X, y, candidate.Z)) then
+			-- The same rule that decides whether a planted foot is a contact: never land where the leg cannot reach.
+			reason = "beyond the leg's reach"
 		else
-			return Vector3.new(candidate.X, y, candidate.Z), nil
+			local landing = Vector3.new(candidate.X, y, candidate.Z)
+			if not query.preferHigher then
+				return landing, nil
+			end
+			if y > query.supportY + Foot.FlatTolerance then
+				return landing, nil
+			end
+			first = first or landing
+		end
+	end
+	if first then
+		return first, nil
+	end
+	if query.shorten then
+		-- A shorter step: the same direction from the hip, pulled in toward it.
+		for _, share in { 0.7, 0.45, 0.2 } do
+			local candidate = query.hip + (Vector3.new(query.desired.X, 0, query.desired.Z) - query.hip) * share
+			local y = probeFootprint(world, candidate.X, candidate.Z, query.along, query.supportY + Foot.StepUpMax)
+			if
+				y ~= nil
+				and y >= query.supportY - Foot.StepDownMax
+				and Legs.canReach(query.supportY, query.hip, Vector3.new(candidate.X, y, candidate.Z))
+			then
+				return Vector3.new(candidate.X, y, candidate.Z), nil
+			end
 		end
 	end
 	return nil, reason
@@ -209,6 +241,40 @@ function Footing.retarget(world: World.World, foot: Foot, target: Vector3, remai
 	foot.elapsed = 0
 	foot.duration = math.max(remaining, 0.02)
 	foot.arc, foot.underClear = Footing.planArc(world, foot.start, target, foot.duration)
+end
+
+-- Move the landing of an ordinary swing in flight without disturbing it: the swing keeps its timing and its arc,
+-- and the foot stays exactly where it is this tick (the start is re-solved so the path passes through the foot's
+-- current position at the current progress). Returns false, changing nothing, once the swing is too far along to
+-- bend (progress past `limit`).
+function Footing.redirect(foot: Foot, target: Vector3, targetFacing: Vector3, limit: number): boolean
+	if foot.state == "Planted" or foot.duration <= 0 then
+		return false
+	end
+	local u = math.clamp(foot.elapsed / foot.duration, 0, 1)
+	if u >= limit then
+		return false
+	end
+	local s = smooth(u)
+	local here = foot.position
+	local startX = (here.X - target.X * s) / (1 - s)
+	local startZ = (here.Z - target.Z * s) / (1 - s)
+	local startY = (here.Y - target.Y * u - foot.arc * 4 * u * (1 - u)) / (1 - u)
+	foot.start = Vector3.new(startX, startY, startZ)
+	foot.target = target
+	foot.targetFacing = targetFacing
+	return true
+end
+
+-- After a redirect onto a different height: plan the arc again for the rest of the path, from where the foot is, with
+-- the time left, then re-solve the start so the foot stays where it is.
+function Footing.replanArc(world: World.World, foot: Foot)
+	local remaining = math.max(foot.duration - foot.elapsed, 0.02)
+	local u = math.clamp(foot.elapsed / foot.duration, 0, 0.999)
+	foot.arc, foot.underClear = Footing.planArc(world, foot.position, foot.target, remaining)
+	local here = foot.position
+	local startY = (here.Y - foot.target.Y * u - foot.arc * 4 * u * (1 - u)) / (1 - u)
+	foot.start = Vector3.new(foot.start.X, startY, foot.start.Z)
 end
 
 -- Advance a swinging foot by dt. Returns an event when it lands or is caught on a face.

@@ -36,34 +36,50 @@ T.test("world: body cylinder is pushed out of walls and clear of the low crate",
 end)
 
 T.test("locomotion: accelerates to walk speed in time and stops by braking", function()
+	local move = Tuning.Movement
 	local v = Vector3.zero
 	local t = 0
-	while v.Magnitude < Tuning.Movement.WalkSpeed - 1e-6 and t < 2 do
-		v = Locomotion.step(v, Vector3.new(0, 0, -Tuning.Movement.WalkSpeed), 60, DT, 1).velocity
+	while v.Magnitude < move.WalkSpeed - 1e-6 and t < 2 do
+		v = Locomotion.step(v, Vector3.new(0, 0, -move.WalkSpeed), DT, 1).velocity
 		t += DT
 	end
-	T.near(t, Tuning.Movement.WalkSpeed / Tuning.Movement.Acceleration, 2 * DT, "time to walk speed")
+	T.near(t, move.WalkSpeed / move.Acceleration, 2 * DT, "time to walk speed")
 	local stopT = 0
 	while v.Magnitude > 0 and stopT < 2 do
-		local r = Locomotion.step(v, Vector3.zero, Locomotion.grip(v.Magnitude, 1), DT, 1)
-		T.check(r.excess.Magnitude == 0, "releasing input is a controlled stop with no excess")
+		local r = Locomotion.step(v, Vector3.zero, DT, 1)
+		T.check(r.velocity.Unit:Dot(Vector3.new(0, 0, -1)) > 0.9999 or r.velocity.Magnitude == 0, "brakes along the travel line")
 		v = r.velocity
 		stopT += DT
 	end
-	-- v' = -(a + b v): the roll-out takes ln(1 + b v0 / a) / b, longer than a hard brake would.
-	local move = Tuning.Movement
-	local expected = math.log(1 + move.ReleaseDecelPerSpeed * move.WalkSpeed / move.ReleaseDecel) / move.ReleaseDecelPerSpeed
-	T.near(stopT, expected, 0.05, "roll-out time from walk")
-	T.check(stopT > 1.8 * Tuning.Movement.WalkSpeed / Tuning.Movement.Braking, "slower than the old hard stop")
-	T.note(string.format("walk roll-out %.2fs (was %.2fs)", stopT, Tuning.Movement.WalkSpeed / Tuning.Movement.Braking))
+	-- v' = -(a + b v): the stop takes ln(1 + b v0 / a) / b.
+	local expected = math.log(1 + move.BrakingPerSpeed * move.WalkSpeed / move.Braking) / move.BrakingPerSpeed
+	T.near(stopT, expected, 2 * DT, "stop time from walk")
+	T.check(stopT <= 0.27, "a walk stops in about a quarter of a second: " .. stopT)
+	T.note(string.format("walk stop %.3fs", stopT))
 end)
 
-T.test("locomotion: a sharp turn at sprint exceeds grip, the same turn at walk does not", function()
-	local sprintTurn = Locomotion.step(Vector3.new(0, 0, -20), Vector3.new(20, 0, 0), Locomotion.grip(20, 1), DT, 1)
-	T.check(sprintTurn.excess.Magnitude > 5, "sprint cut leaves unheld demand")
-	local walkTurn = Locomotion.step(Vector3.new(0, 0, -9), Vector3.new(9, 0, 0), Locomotion.grip(9, 1), DT, 1)
-	T.check(walkTurn.excess.Magnitude == 0, "walk cut is held")
-	T.check(Locomotion.grip(20, 1) < Locomotion.grip(9, 1), "grip falls with speed")
+T.test("locomotion: one response for cuts and reversals; a sprint carves wider than a walk", function()
+	-- One tick of a 90 degree cut: the heading turns at the steering rate, and a sprint turns less per tick.
+	local function turnPerTick(speed: number): number
+		local r = Locomotion.step(Vector3.new(0, 0, -speed), Vector3.new(speed, 0, 0), DT, 1)
+		return math.acos(math.clamp(r.velocity.Unit:Dot(Vector3.new(0, 0, -1)), -1, 1))
+	end
+	T.check(turnPerTick(Tuning.Movement.SprintSpeed) < turnPerTick(Tuning.Movement.WalkSpeed), "a sprint turns the heading more slowly")
+	T.check(Locomotion.steering(25) < Locomotion.steering(15), "steering falls off above walk speed")
+	-- A full reversal brakes straight through zero (no arc), then pushes off the other way.
+	local v = Vector3.new(0, 0, -Tuning.Movement.SprintSpeed)
+	local sideways, crossed = 0, false
+	for _ = 1, 120 do
+		v = Locomotion.step(v, Vector3.new(0, 0, Tuning.Movement.SprintSpeed), DT, 1).velocity
+		sideways = math.max(sideways, math.abs(v.X))
+		crossed = crossed or v.Z > 0
+	end
+	T.near(sideways, 0, 1e-9, "a reversal does not arc")
+	T.check(crossed and v.Z > 0.5 * Tuning.Movement.SprintSpeed, "and pushes off the other way: " .. v.Z)
+	-- Less control (stumbling, nothing to stand on) slows every rate.
+	local full = Locomotion.step(Vector3.zero, Vector3.new(0, 0, -15), DT, 1).velocity.Magnitude
+	local weak = Locomotion.step(Vector3.zero, Vector3.new(0, 0, -15), DT, 0.4).velocity.Magnitude
+	T.near(weak / full, 0.4, 1e-6, "control scales the response")
 end)
 
 T.test("locomotion: facing turns at a bounded rate in the shorter direction", function()

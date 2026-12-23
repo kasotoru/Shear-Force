@@ -162,13 +162,18 @@ function Ragdoll.start(
 	pose: { [string]: CFrame },
 	pivot: Vector3,
 	velocity: Vector3,
-	omega: Vector3
+	omega: Vector3,
+	frames: { [string]: CFrame }?
 ): { Instance }
 	local created: { Instance } = {}
+	-- `frames[name]` turns the pose's frame for a part into the part's own (the R15 legs run along Y, the pose's along Z).
+	local function frameOf(name: string): CFrame
+		return if frames then frames[name] or CFrame.identity else CFrame.identity
+	end
 	for name, part in parts do
 		local cframe = pose[name]
 		if cframe then
-			part.CFrame = cframe
+			part.CFrame = cframe * frameOf(name)
 		end
 	end
 
@@ -193,8 +198,8 @@ function Ragdoll.start(
 
 	for _, joint in JOINTS do
 		local partA, partB = parts[joint.a], parts[joint.b]
-		local attachmentA = attachment(partA, joint.name .. "A", joint.offsetA, created)
-		local attachmentB = attachment(partB, joint.name .. "B", joint.offsetB, created)
+		local attachmentA = attachment(partA, joint.name .. "A", frameOf(joint.a):Inverse() * joint.offsetA, created)
+		local attachmentB = attachment(partB, joint.name .. "B", frameOf(joint.b):Inverse() * joint.offsetB, created)
 		if joint.hinge then
 			local hinge = Instance.new("HingeConstraint")
 			hinge.Name = joint.name

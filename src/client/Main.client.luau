@@ -14,6 +14,7 @@ local RunService = game:GetService("RunService")
 local Shared = ReplicatedStorage:WaitForChild("ShearForce")
 local Tuning = require(Shared:WaitForChild("Tuning"))
 local World = require(Shared:WaitForChild("World"))
+local Arena = require(Shared:WaitForChild("Arena"))
 local Controller = require(Shared:WaitForChild("Controller"))
 local FixedStep = require(Shared:WaitForChild("FixedStep"))
 
@@ -31,12 +32,18 @@ pcall(function()
 end)
 
 -- Wait until the persistent arena arrives before moving over its local collision layout.
-local arena = workspace:WaitForChild("ShearForceArena")
+local arena = workspace:WaitForChild(Arena.NAME)
 arena:WaitForChild("Floor")
 arena:WaitForChild("Crate")
 
-local world = World.fromLayout(Tuning.Arena.Boxes)
-local controller = Controller.new(world, Tuning.Arena.SpawnPosition, Tuning.Arena.SpawnFacing)
+-- The arena in the Workspace is the arena: its parts are the collision. Tuning.Arena.Boxes is only the fallback
+-- if the model somehow holds no usable layout.
+local layout, layoutReason = Arena.layoutFrom(arena)
+if layout == nil then
+	warn(`[ShearForce] arena layout unusable ({layoutReason}); using Tuning.Arena.Boxes`)
+end
+local world = World.fromLayout(layout or Tuning.Arena.Boxes)
+local controller = Controller.new(world, Arena.spawnFrom(arena) or Tuning.Arena.SpawnPosition, Tuning.Arena.SpawnFacing)
 local fixed = FixedStep.new()
 local robot = RobotView.new()
 local cameraRig = CameraRig.new(Tuning.Arena.SpawnFacing)

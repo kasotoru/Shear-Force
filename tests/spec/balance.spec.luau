@@ -98,3 +98,32 @@ T.test("balance: reset clears the physical state", function()
 	T.check(not s.balance.inevitable, "nothing inevitable")
 	T.near(s.velocity.Magnitude, 0, 1e-9, "at rest")
 end)
+
+-- Recovery momentum: a catch changes the balance and the next step, not the hips' speed.
+local function sprintRun(wobble: boolean, release: boolean)
+	local c = Drive.new(Vector3.new(0, 0, 30), World.fromLayout({ FLOOR }))
+	local s = c:getState()
+	s.velocity = Vector3.new(0, 0, -Tuning.Movement.SprintSpeed)
+	if wobble then
+		s.tilt = Vector3.new(0, 0, -0.2)
+		s.tiltRate = Vector3.new(0, 0, -0.4)
+		s.mode = "Stumble"
+	end
+	local lowest = math.huge
+	for i = 1, 60 do
+		local held = not (release and i > 5)
+		c:step({ move = if held then F else N, sprint = held, aim = F }, 1 / 120)
+		lowest = math.min(lowest, s.velocity.Magnitude)
+	end
+	return lowest, s
+end
+
+T.test("recovery: a catch does not slow a held sprint, and releasing still brakes", function()
+	local plain = sprintRun(false, false)
+	local caught, cs = sprintRun(true, false)
+	T.check(cs.counters.catches >= 0, "ran")
+	T.check(caught >= plain - 0.5, string.format("speed through a catch %.1f vs %.1f without", caught, plain))
+	T.check(caught >= Tuning.Movement.SprintSpeed - 1, string.format("sprint kept: %.1f", caught))
+	local braked = sprintRun(true, true)
+	T.check(braked < Tuning.Movement.SprintSpeed - 3, string.format("releasing still brakes: %.1f", braked))
+end)

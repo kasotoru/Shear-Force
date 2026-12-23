@@ -1,4 +1,4 @@
--- Speeds, momentum, the sprint floor, the 45 degree fall gate, and the responsive first step / dynamic gait.
+-- Speeds, momentum (no sprint floor), the 45 degree fall gate, and the responsive first step / dynamic gait.
 
 local Tuning = require(Shared.Tuning)
 local Locomotion = require(Shared.Locomotion)
@@ -37,57 +37,51 @@ T.test("speeds: walking tops out at 15 studs/s and sprinting at 25", function()
 	T.near(sprintTrace.maxSpeed, 25, 1e-3, "sprint top speed")
 end)
 
-T.test("momentum: halving it halves the time to reverse, and a turn sheds less speed", function()
-	local function reversalTime(momentum: number): number
-		local saved = Move.Momentum
-		Move.Momentum = momentum
-		local v = Vector3.new(0, 0, -Move.WalkSpeed)
+T.test("momentum: a reversal brakes through zero promptly, and a sprint cut keeps most of its speed", function()
+	local function reversalTime(speed: number): number
+		local v = Vector3.new(0, 0, -speed)
 		local t = 0
 		while v.Z < 0 and t < 3 do
-			local grip = Locomotion.grip(v.Magnitude, 1)
-			v = Locomotion.step(v, Vector3.new(0, 0, Move.WalkSpeed), grip, DT, 1).velocity
+			v = Locomotion.step(v, Vector3.new(0, 0, speed), DT, 1).velocity
 			t += DT
 		end
-		Move.Momentum = saved
 		return t
 	end
-	local full, half = reversalTime(1), reversalTime(0.5)
-	T.note(string.format("walk reversal: %.3fs with full momentum, %.3fs with half", full, half))
-	T.check(half < full * 0.6 and half > full * 0.4, "reversal takes about half as long")
+	local walk, sprint = reversalTime(Move.WalkSpeed), reversalTime(Move.SprintSpeed)
+	T.note(string.format("reversal through zero: %.3fs from walk, %.3fs from sprint", walk, sprint))
+	T.check(walk <= 0.27 and sprint <= 0.37, "reversals brake through zero promptly")
+	T.check(sprint > walk, "a sprint carries more weight")
 	-- A sprint-speed 90 degree cut keeps most of its speed.
 	local v = Vector3.new(0, 0, -Move.SprintSpeed)
 	local minSpeed = math.huge
 	for _ = 1, 120 do
-		v = Locomotion.step(v, Vector3.new(Move.SprintSpeed, 0, 0), Locomotion.grip(v.Magnitude, 1), DT, 1).velocity
+		v = Locomotion.step(v, Vector3.new(Move.SprintSpeed, 0, 0), DT, 1).velocity
 		minSpeed = math.min(minSpeed, v.Magnitude)
 	end
 	T.note(string.format("sprint 90 degree cut: slowest %.1f studs/s", minSpeed))
 	T.check(minSpeed > 0.6 * Move.SprintSpeed, "turn keeps its speed")
 end)
 
-T.test("sprint floor: an able sprinter never drops below 8 studs/s, whatever the turns and reversals", function()
+T.test("no sprint floor: sprint turns and reversals brake as far as they need, and stops are prompt", function()
 	local c = Drive.new(Vector3.new(10, 0, 30))
 	local lowest = math.huge
-	local engaged = false
 	local plan = { F, R, B, L, F, B, R, B, F }
 	run(c, 6, function(t, s)
-		-- track the speed of a sprint that is able to sprint
-		if s.sprintEngaged and s.mode == "Upright" then
-			engaged = true
+		if t > 1.2 then
 			lowest = math.min(lowest, s.velocity.Magnitude)
 		end
 		local index = 1 + math.floor(math.max(0, t - 1.2) / 0.35) % #plan
 		return if t < 1.2 then F else plan[index], true
 	end)
-	T.check(engaged, "the sprint engaged")
 	T.note(string.format("slowest sprinting speed: %.2f studs/s", lowest))
-	T.check(lowest >= Move.MinSprintSpeed - 1e-6, "never below the floor: " .. lowest)
-	-- Without shift the floor does not apply: releasing everything still rolls to a stop.
+	T.check(lowest < 1, "a reversal is allowed to brake through zero: " .. lowest)
+	T.check(c:getState().counters.stumbles == 0, "and never stumbles")
+	-- Releasing everything at a sprint, shift still held, stops.
 	local stop = Drive.new(LANE)
-	run(stop, 4, function(t)
-		return if t < 1 then F else N, t < 1
+	run(stop, 2.5, function(t)
+		return if t < 1.5 then F else N, true
 	end)
-	T.check(stop:getState().velocity.Magnitude < 0.5, "walking robot still stops")
+	T.check(stop:getState().velocity.Magnitude < 0.25, "sprinting robot stops within a second of release")
 end)
 
 T.test("falls: never happen unless the torso is tipped at least 45 degrees", function()
@@ -103,37 +97,28 @@ T.test("falls: never happen unless the torso is tipped at least 45 degrees", fun
 			label .. ": torso tilt at the fall " .. (s.fall :: any).entryTilt
 		)
 	end
-	local trip = Drive.new()
-	Drive.run(trip, 3, 60, function(_t, st)
-		return if st.counters.trips > 0 then Vector3.new(0.7071, 0, 0.7071) else F, true
-	end)
-	check("trip and cut", trip)
 	local ledge = Drive.new(
 		Vector3.new(0, 0, 16),
 		World.fromLayout({
 			{ name = "Floor", kind = "floor", center = Vector3.new(0, -0.5, 10), size = Vector3.new(10, 1, 20) },
 		})
 	)
-	Drive.run(ledge, 4, 60, function()
+	local peak = 0
+	Drive.run(ledge, 4, 60, function(_t, st)
+		if st.mode ~= "Fallen" then
+			peak = math.max(peak, st.balance.tilt)
+		end
 		return F, false
 	end)
 	check("ledge", ledge)
+	T.check(peak >= minimum - 0.1, "fell only after the torso reached about 45 degrees: " .. peak)
 
-	-- A stumble with nothing arresting it keeps catching and recovering until the torso is 45 degrees over; it never
-	-- drops the robot at a smaller tilt, however long it lasts.
-	local c = Drive.new(LANE)
-	Drive.run(c, 4, 60, function(t)
-		return if t < 1.5 then F else Vector3.new(0.7071, 0, 0.7071), true
+	-- A crate trip followed by hard cuts at a sprint is caught: it never drops the robot short of 45 degrees.
+	local tripped = Drive.new()
+	Drive.run(tripped, 4, 60, function(_t, st)
+		return if st.counters.trips > 0 then Vector3.new(0.7071, 0, 0.7071) else F, true
 	end)
-	local peak = 0
-	local tilted = Drive.new(LANE)
-	Drive.run(tilted, 4, 60, function(t, st)
-		peak = math.max(peak, st.balance.tilt)
-		if st.mode == "Fallen" then
-			T.check(peak >= minimum - 0.1, "fell only after the torso reached about 45 degrees: " .. peak)
-		end
-		return if t < 1.5 then F else Vector3.new(0.7071, 0, 0.7071), true
-	end)
+	T.check(tripped:getState().counters.falls == 0, "trip and cut: caught")
 end)
 
 -- First step -----------------------------------------------------------------------------------------------

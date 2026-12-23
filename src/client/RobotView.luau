@@ -18,13 +18,14 @@ local Tuning = require(Shared:WaitForChild("Tuning"))
 local Controller = require(Shared:WaitForChild("Controller"))
 local Posture = require(Shared:WaitForChild("Posture"))
 local Legs = require(Shared:WaitForChild("Legs"))
-local Footing = require(Shared:WaitForChild("Footing"))
 local ArmChain = require(Shared:WaitForChild("ArmChain"))
 local ArmBalance = require(Shared:WaitForChild("ArmBalance"))
+local RobotR15 = require(Shared:WaitForChild("RobotR15"))
 local Ragdoll = require(script.Parent:WaitForChild("Ragdoll"))
 
 local Rig = Tuning.Rig
-local MODEL_NAME = "ShearForceRobot"
+local MODEL_NAME = "ShearForceRobot" -- the code-built primitive robot: now only the look the R15 rig is built from
+local R15_NAME = RobotR15.NAME
 local UP = Vector3.new(0, 1, 0)
 
 local RobotView = {}
@@ -33,14 +34,15 @@ RobotView.__index = RobotView
 export type RobotView = typeof(setmetatable(
 	{} :: {
 		model: Model,
-		parts: { [string]: BasePart },
+		root: BasePart, -- the R15 HumanoidRootPart, carried with the pelvis (anchored, invisible)
+		frames: { [string]: CFrame }, -- pose frame -> part frame, for the parts whose axes differ (the legs)
+		parts: { [string]: BasePart }, -- by pose name (Pelvis, Torso, LeftThigh ...): the R15 part each pose drives
 		order: { BasePart },
 		names: { string },
 		collider: BasePart,
 		phase: number,
 		ragdoll: { Instance }?, -- the constraints and welds Ragdoll.start created, while the ragdoll is active
 		getUpFrom: { [string]: CFrame }?, -- ragdoll pose frozen at the start of a get-up
-		legCrouch: number, -- how far the pelvis has settled so the legs reach their feet (studs), smoothed
 		posture: Posture.State, -- smoothed neck and waist angles that follow the camera aim
 		arms: ArmBalance.State, -- spring state of the arms' balance reaction
 		armPose: ArmBalance.Pose, -- the arm angles drawn this frame (frozen while the robot is down)
@@ -53,8 +55,6 @@ export type RobotView = typeof(setmetatable(
 local BODY_COLOR = Color3.fromRGB(196, 200, 206)
 local LIMB_COLOR = Color3.fromRGB(120, 126, 136)
 local JOINT_TRANSPARENCY = 0.5
-local CROUCH_DROP_SHARPNESS = 30 -- 1/s: the pelvis settles quickly when a leg needs it
-local CROUCH_RISE_SHARPNESS = 12 -- and rises more gently
 local ACCENT_LEFT = Color3.fromRGB(70, 140, 220)
 local ACCENT_RIGHT = Color3.fromRGB(230, 120, 60)
 
@@ -78,17 +78,38 @@ local function makePart(model: Model, name: string, size: Vector3, color: Color3
 	return part
 end
 
-function RobotView.removeStale()
-	local stale = workspace:FindFirstChild(MODEL_NAME)
-	if stale then
-		stale:Destroy()
-	end
-end
+RobotView.MODEL_NAME = MODEL_NAME
 
-function RobotView.new(): RobotView
-	RobotView.removeStale()
+local LOCAL_ATTRIBUTE = "ShearForceLocal" -- set on the client's own working copy of the robot
+local REPLICATION_WAIT = 10 -- seconds to wait for the Workspace robot to arrive before building one
+
+-- Pose name (what uprightPose and Ragdoll call each part) -> the R15 part that carries it.
+local R15_PART: { [string]: string } = { Pelvis = "LowerTorso", Torso = "UpperTorso", Head = "Head", Visor = "Visor" }
+-- The pose names whose part runs along a different axis in R15 (legs: Y, where the pose's run along Z).
+local FRAMES: { [string]: CFrame } = {}
+for _, side in { "Left", "Right" } do
+	R15_PART[side .. "UpperArm"] = side .. "UpperArm"
+	R15_PART[side .. "ForeArm"] = side .. "LowerArm"
+	R15_PART[side .. "Hand"] = side .. "Hand"
+	R15_PART[side .. "Shoulder"] = side .. "ShoulderBall"
+	R15_PART[side .. "Elbow"] = side .. "ElbowBall"
+	R15_PART[side .. "Wrist"] = side .. "WristBall"
+	R15_PART[side .. "Thigh"] = side .. "UpperLeg"
+	R15_PART[side .. "Shin"] = side .. "LowerLeg"
+	R15_PART[side .. "Foot"] = side .. "Foot"
+	FRAMES[side .. "Thigh"] = RobotR15.LEG_FRAME
+	FRAMES[side .. "Shin"] = RobotR15.LEG_FRAME
+end
+local KEPT_ATTACHMENTS =
+	{ "HatAttachment", "HairAttachment", "FaceFrontAttachment", "FaceCenterAttachment", "BodyFrontAttachment", "BodyBackAttachment" }
+
+-- Build the robot model (every limb a primitive part, all anchored and non-colliding) into `parent`. This is how the
+-- robot gets into the place in Edit mode; at runtime the one already in the Workspace is used (RobotView.new).
+function RobotView.build(parent: Instance): Model
 	local model = Instance.new("Model")
 	model.Name = MODEL_NAME
+	-- The prototype has no Roblox Character to provide a streaming focus.
+	model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
 	local parts: { [string]: BasePart } = {}
 	local thick = Rig.LegThickness
 	parts.Pelvis = makePart(model, "Pelvis", Rig.PelvisSize, LIMB_COLOR)
@@ -99,24 +120,23 @@ function RobotView.new(): RobotView
 	for _, side in { "Left", "Right" } do
 		local color = if side == "Left" then ACCENT_LEFT else ACCENT_RIGHT
 		local armThick = Rig.ArmThickness
-		parts[side .. "UpperArm"] = makePart(model, side .. "UpperArm", Vector3.new(armThick, Rig.UpperArmLength, armThick), color)
-		parts[side .. "ForeArm"] = makePart(model, side .. "ForeArm", Vector3.new(armThick, Rig.ForeArmLength, armThick), color)
+		makePart(model, side .. "UpperArm", Vector3.new(armThick, Rig.UpperArmLength, armThick), color)
+		makePart(model, side .. "ForeArm", Vector3.new(armThick, Rig.ForeArmLength, armThick), color)
 		for _, joint in { "Shoulder", "Elbow" } do
 			local size = Vector3.new(Rig.JointSize, Rig.JointSize, Rig.JointSize)
-			parts[side .. joint] = makePart(model, side .. joint, size, LIMB_COLOR, Enum.PartType.Ball)
+			makePart(model, side .. joint, size, LIMB_COLOR, Enum.PartType.Ball)
 		end
 		local wristSize = Vector3.new(Rig.WristSize, Rig.WristSize, Rig.WristSize)
-		parts[side .. "Wrist"] = makePart(model, side .. "Wrist", wristSize, LIMB_COLOR, Enum.PartType.Ball)
+		makePart(model, side .. "Wrist", wristSize, LIMB_COLOR, Enum.PartType.Ball)
 		local hand = makePart(model, side .. "Hand", Rig.HandSize, color)
 		-- One grip transform per hand: the palm centre. Read it with RobotView.getGrip (it follows the ragdoll too).
 		local grip = Instance.new("Attachment")
 		grip.Name = "Grip"
 		grip.Position = Tuning.Arm.GripOffset
 		grip.Parent = hand
-		parts[side .. "Hand"] = hand
-		parts[side .. "Thigh"] = makePart(model, side .. "Thigh", Vector3.new(thick, thick, Rig.ThighLength), LIMB_COLOR)
-		parts[side .. "Shin"] = makePart(model, side .. "Shin", Vector3.new(thick, thick, Rig.ShinLength), LIMB_COLOR)
-		parts[side .. "Foot"] = makePart(model, side .. "Foot", Rig.FootSize, color)
+		makePart(model, side .. "Thigh", Vector3.new(thick, thick, Rig.ThighLength), LIMB_COLOR)
+		makePart(model, side .. "Shin", Vector3.new(thick, thick, Rig.ShinLength), LIMB_COLOR)
+		makePart(model, side .. "Foot", Rig.FootSize, color)
 	end
 	local collider: BasePart = makePart(
 		model,
@@ -127,26 +147,160 @@ function RobotView.new(): RobotView
 	)
 	collider.Transparency = 1
 	model.PrimaryPart = parts.Pelvis
-	model.Parent = workspace
+	model.Parent = parent
+	return model
+end
+
+-- The R15 part for every pose name, or nil and the name of the first R15 part missing.
+local function collectParts(model: Instance): ({ [string]: BasePart }?, string)
+	local parts: { [string]: BasePart } = {}
+	for poseName, r15Name in R15_PART do
+		local part = model:FindFirstChild(r15Name)
+		if part == nil or not part:IsA("BasePart") then
+			return nil, r15Name
+		end
+		parts[poseName] = part
+	end
+	return parts, ""
+end
+
+local function isLeftover(descendant: Instance): boolean
+	if descendant:IsA("WeldConstraint") or descendant:IsA("HingeConstraint") then
+		return true -- decoration welds (posed individually here) and an earlier ragdoll's joints
+	end
+	if descendant:IsA("BallSocketConstraint") then
+		return descendant.Name ~= "BallSocketConstraint" -- the rig's own (disabled, unnamed) sockets stay
+	end
+	if descendant:IsA("Attachment") then
+		local keep = string.find(descendant.Name, "RigAttachment", 1, true) ~= nil
+			or string.find(descendant.Name, "GripAttachment", 1, true) ~= nil
+			or table.find(KEPT_ATTACHMENTS, descendant.Name) ~= nil
+		return not keep
+	end
+	return false
+end
+
+-- The robot is the R15 rig saved in the Workspace (RobotR15): the one in the place is the one used, and it is only
+-- built fresh (with a warning) if it is missing or incomplete. The saved model is server-owned, so its parts cannot be
+-- simulated from here (a ragdoll needs physics the client owns): the client makes a local clone of it, uses that, and
+-- removes the original from its own view (the server and other clients still have it). A restarted script finds that
+-- local clone, marked LOCAL_ATTRIBUTE, and keeps using it. The rig's Humanoid and joints stay in the model but do
+-- nothing: every part is anchored and posed from the simulation, the AnimationConstraints are disabled, and the state
+-- machine is off. Leftovers of an earlier ragdoll are cleared and every part is put back to anchored and
+-- non-colliding, so a restarted script always begins from a clean robot.
+function RobotView.new(): RobotView
+	-- The server's copy replicates to the client a moment after the scripts start: wait for it and its parts.
+	local found = workspace:WaitForChild(R15_NAME, REPLICATION_WAIT)
+	if found ~= nil then
+		for _, name in R15_PART do
+			found:WaitForChild(name, REPLICATION_WAIT)
+		end
+		found:WaitForChild("HumanoidRootPart", REPLICATION_WAIT)
+	end
+	local model: Model? = nil
+	local parts: { [string]: BasePart }? = nil
+	if found ~= nil then
+		local missing: string
+		parts, missing = collectParts(found)
+		if parts == nil or found:FindFirstChild("HumanoidRootPart") == nil then
+			warn(`[ShearForce] {R15_NAME} in the Workspace has no part {missing}; building a fresh one`)
+			found:Destroy()
+			parts = nil
+		elseif found:GetAttribute(LOCAL_ATTRIBUTE) then
+			model = found :: Model
+		else
+			local copy = found:Clone()
+			copy:SetAttribute(LOCAL_ATTRIBUTE, true)
+			found:Destroy() -- local to this client: the template stays in the place and on the server
+			copy.Parent = workspace
+			model = copy
+			parts = (collectParts(copy))
+		end
+	else
+		warn(`[ShearForce] {R15_NAME} is missing from the Workspace; built one. Save the place to keep it.`)
+	end
+	-- The code-built primitive robot of earlier versions is not used: hide it here, and borrow its look if the R15 rig
+	-- has to be built.
+	local oldRobot = workspace:FindFirstChild(MODEL_NAME)
+	if model == nil or parts == nil then
+		local lookFrom: Model? = if oldRobot and oldRobot:IsA("Model") then oldRobot else nil
+		local temporary: Model? = nil
+		if lookFrom == nil then
+			temporary = RobotView.build(workspace)
+			lookFrom = temporary
+		end
+		local built = RobotR15.build(lookFrom, workspace, Vector3.zero)
+		if temporary then
+			temporary:Destroy()
+		end
+		built:SetAttribute(LOCAL_ATTRIBUTE, true)
+		model = built
+		parts = (collectParts(built))
+	end
+	if oldRobot ~= nil then
+		oldRobot:Destroy()
+	end
+	local robotModel = model :: Model
+	local robotParts = parts :: { [string]: BasePart }
+	for _, descendant in robotModel:GetDescendants() do
+		if isLeftover(descendant) then
+			descendant:Destroy()
+		elseif descendant:IsA("AnimationConstraint") then
+			descendant.Enabled = false -- the pose is set from outside; these must not hold an unanchored ragdoll rigid
+		end
+	end
+	local root = robotModel:FindFirstChild("HumanoidRootPart") :: BasePart
+	for _, part in robotModel:GetDescendants() do
+		if part:IsA("BasePart") then
+			part.Anchored = true
+			part.CanCollide = false
+			part.CanQuery = false
+			part.CanTouch = false
+			part.Massless = false
+		end
+	end
+	local humanoid = robotModel:FindFirstChildOfClass("Humanoid")
+	if humanoid ~= nil then
+		humanoid.EvaluateStateMachine = false -- the simulation moves the body, not the Humanoid
+		humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+	end
+	robotModel.PrimaryPart = root
+
+	-- The debug outline of the logical body (a cylinder), not part of the R15 rig.
+	local colliderPart: BasePart
+	local existing = robotModel:FindFirstChild("BodyCollider")
+	if existing ~= nil and existing:IsA("BasePart") then
+		colliderPart = existing
+	else
+		colliderPart = makePart(
+			robotModel,
+			"BodyCollider",
+			Vector3.new(Rig.BodyHeight - Rig.BodyClearance, Rig.BodyRadius * 2, Rig.BodyRadius * 2),
+			Color3.fromRGB(255, 60, 60),
+			Enum.PartType.Cylinder
+		)
+		colliderPart.Transparency = 1
+	end
+	robotParts.BodyCollider = colliderPart
 
 	local names = {}
 	local order = {}
-	for name, part in parts do
+	for name, part in robotParts do
 		table.insert(names, name)
 		table.insert(order, part)
 	end
-	table.insert(names, "BodyCollider")
-	table.insert(order, collider)
 	return setmetatable({
-		model = model,
-		parts = parts,
+		model = robotModel,
+		root = root,
+		frames = FRAMES,
+		parts = robotParts,
 		order = order,
 		names = names,
-		collider = collider,
+		collider = colliderPart,
 		phase = 0,
 		ragdoll = nil,
 		getUpFrom = nil,
-		legCrouch = 0,
 		posture = Posture.new(),
 		arms = ArmBalance.new(),
 		armPose = ArmBalance.rest(),
@@ -171,21 +325,6 @@ local function segment(a: Vector3, b: Vector3, forwardHint: Vector3): CFrame
 		up = UP
 	end
 	return CFrame.lookAt(mid, b, up)
-end
-
--- Two-bone IK: knee position for a leg from hip to ankle bending toward `bend`.
-local function solveKnee(hip: Vector3, ankle: Vector3, bend: Vector3): Vector3
-	local a, b = Rig.ThighLength, Rig.ShinLength
-	local toAnkle = ankle - hip
-	local d = math.clamp(toAnkle.Magnitude, 1e-3, a + b - 1e-3)
-	local dir = toAnkle.Unit
-	local along = (a * a - b * b + d * d) / (2 * d)
-	local height = math.sqrt(math.max(0, a * a - along * along))
-	local perpendicular = bend - dir * bend:Dot(dir)
-	if perpendicular.Magnitude < 1e-4 then
-		perpendicular = UP:Cross(dir)
-	end
-	return hip + dir * along + perpendicular.Unit * height
 end
 
 -- Overrides while falling, so the stumble pose fades out instead of snapping: torso pitch (radians about
@@ -213,9 +352,10 @@ local function uprightPose(
 	local leanMagnitude = lean.Magnitude
 	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(lean.Unit) else right
 	local tilt = math.min(leanMagnitude * Tuning.Balance.TorsoPitchPerLean, 1.2)
-	local crouch = 0.25 * state.stumbleBlend
+	-- The crouch the simulation's stance frame needs (so every planted foot is in reach), plus the stumble crouch.
+	local crouch = Rig.StumbleCrouch * state.stumbleBlend
 	if options == nil then
-		crouch += self.legCrouch
+		crouch += state.crouch
 	end
 	if options then
 		tiltAxis = options.tiltAxis or tiltAxis
@@ -234,20 +374,22 @@ local function uprightPose(
 		twist = math.clamp(state.turnRate * movement.TorsoTwistPerTurnRate, -movement.TwistMax, movement.TwistMax)
 		headTwist = math.clamp(state.turnRate * movement.HeadTwistPerTurnRate, -movement.TwistMax, movement.TwistMax)
 	end
-	local upper = CFrame.new(pelvisPos) * tiltRotation * (heading - heading.Position) * CFrame.Angles(0, 0, bank)
+	-- The pelvis stays level and turns with the facing, so the hips are exactly the stance frame's hip joints; the
+	-- torso tilts (the simulation's pendulum on the hips) and banks above it from the waist.
+	local yaw = heading - heading.Position
+	local pelvis = CFrame.new(pelvisPos) * yaw
+	local waist = pelvisPos + UP * (Rig.PelvisSize.Y * 0.5)
+	local upper = CFrame.new(waist) * tiltRotation * yaw * CFrame.Angles(0, 0, bank)
 
 	local pose: { [string]: CFrame } = {}
-	pose.Pelvis = upper
+	pose.Pelvis = pelvis
 	-- Waist: the torso rotates about a pivot on top of the pelvis (yaw, then forward bend); the shoulders hang
 	-- from the torso, while the hips stay on the pelvis. Neck: the head rotates about the top of the torso.
 	local posture = if options and options.posture then options.posture else self.posture
 	if options and options.posture == nil then
 		posture = Posture.new() -- the standing pose a get-up blends toward carries no aim posture
 	end
-	pose.Torso = upper
-		* CFrame.new(0, Rig.PelvisSize.Y * 0.5, 0)
-		* CFrame.Angles(-posture.waistPitch, twist + posture.waistYaw, 0)
-		* CFrame.new(0, Rig.TorsoSize.Y * 0.5, 0)
+	pose.Torso = upper * CFrame.Angles(-posture.waistPitch, twist + posture.waistYaw, 0) * CFrame.new(0, Rig.TorsoSize.Y * 0.5, 0)
 	local headCFrame = pose.Torso
 		* CFrame.new(0, Rig.TorsoSize.Y * 0.5, 0)
 		* CFrame.Angles(-posture.neckPitch, headTwist + posture.neckYaw, 0)
@@ -277,30 +419,14 @@ local function uprightPose(
 	for index, sideSign in { -1, 1 } do
 		local side = if sideSign < 0 then "Left" else "Right"
 		local sole = if feetWorld then feetWorld[index] else state.feet[index].position
-		local hip = (upper * CFrame.new(sideSign * Rig.StanceHalfWidth, -Rig.PelvisSize.Y * 0.5, 0)).Position
-		local ankle = sole + UP * Rig.FootSize.Y
-		-- The bones have a fixed length: an ankle out of reach is pulled in, and the foot stays attached to it,
-		-- so the leg can never separate or stretch.
-		-- A foot left behind (or ahead) is dragged along the floor toward the hip rather than lifted: only its
-		-- horizontal offset is shortened, so it stays on the ground whenever the leg can reach down to it.
-		local maxReach = (Rig.ThighLength + Rig.ShinLength) * 0.98
-		local offset = ankle - hip
-		if offset.Magnitude > maxReach then
-			local vertical = offset.Y
-			local horizontal = Vector3.new(offset.X, 0, offset.Z)
-			if math.abs(vertical) < maxReach then
-				local allowed = math.sqrt(maxReach * maxReach - vertical * vertical)
-				ankle = hip + Vector3.new(0, vertical, 0) + horizontal.Unit * allowed
-			else
-				ankle = hip + offset.Unit * maxReach
-			end
-			sole = ankle - UP * Rig.FootSize.Y
-		end
-		-- Each foot points where it was planted; the knee bends the way the foot points.
+		-- The same hip joint and leg solution the simulation checks reach with (Legs): a planted foot is drawn where
+		-- it is planted, and the knee bends forward and out over it, never across the other leg.
+		local hip = Legs.hipJoint(base, facing, sideSign, crouch)
 		local footFacing = if options == nil then state.feet[index].facing else facing
-		local knee = solveKnee(hip, ankle, footFacing + UP * 0.1)
-		pose[side .. "Thigh"] = segment(hip, knee, facing)
-		pose[side .. "Shin"] = segment(knee, ankle, facing)
+		local leg = Legs.solve(hip, sole, facing, footFacing, sideSign)
+		sole = leg.sole
+		pose[side .. "Thigh"] = segment(hip, leg.knee, facing)
+		pose[side .. "Shin"] = segment(leg.knee, leg.ankle, facing)
 		pose[side .. "Foot"] = CFrame.lookAt(sole + UP * (Rig.FootSize.Y * 0.5), sole + UP * (Rig.FootSize.Y * 0.5) + footFacing)
 	end
 
@@ -395,7 +521,7 @@ function RobotView.beginRagdoll(self: RobotView, controller: Controller.Controll
 		local pose = kinematicFallPose(self, state)
 		-- The body goes down with the angular velocity the torso physics measured (about the support point).
 		local omega = fall.angularVelocity
-		return Ragdoll.start(self.parts, pose, fall.pivot, state.velocity, omega)
+		return Ragdoll.start(self.parts, pose, fall.pivot, state.velocity, omega, self.frames)
 	end)
 	if not ok then
 		warn("[ShearForce] ragdoll failed, using the kinematic fall: " .. tostring(created))
@@ -418,7 +544,7 @@ function RobotView.endRagdoll(self: RobotView, freeze: boolean)
 	if freeze then
 		frozen = {}
 		for name, part in self.parts do
-			(frozen :: { [string]: CFrame })[name] = part.CFrame
+			(frozen :: { [string]: CFrame })[name] = part.CFrame * (self.frames[name] or CFrame.identity):Inverse()
 		end
 	end
 	Ragdoll.stop(self.parts, created)
@@ -436,9 +562,6 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 	self.phase = (self.phase + dt * (2 + speed * 0.9)) % (math.pi * 2)
 
 	local mode = state.mode
-	if mode ~= "Upright" and mode ~= "Stumble" then
-		self.legCrouch = 0
-	end
 	if mode == "Fallen" and Tuning.Ragdoll.Enabled then
 		if self.ragdoll == nil then
 			self:beginRagdoll(controller, state)
@@ -446,6 +569,7 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 		if self.ragdoll ~= nil then
 			-- Physics drives the parts; tell the Controller where the pelvis is and how fast the body is moving.
 			local position, partSpeed = Ragdoll.sample(self.parts)
+			self.root.CFrame = self.parts.Pelvis.CFrame * RobotR15.ROOT_FROM_PELVIS
 			controller:feedRagdoll(position, partSpeed)
 			local pivot = (state.fall :: Controller.FallState).pivot
 			local colliderLength = Rig.BodyHeight - Rig.BodyClearance
@@ -490,14 +614,9 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 		-- Feet are drawn exactly where the simulation planted them: nothing smooths or drags a planted foot, so it
 		-- cannot slide. The pelvis leads and settles just low enough for each leg to reach its foot instead.
 		local feetWorld = {}
-		local hips = {}
 		for index, foot in state.feet do
 			feetWorld[index] = foot.position
-			hips[index] = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
 		end
-		local needed = Legs.crouchFor(state.position.Y, hips, feetWorld)
-		local crouchSharpness = if needed > self.legCrouch then CROUCH_DROP_SHARPNESS else CROUCH_RISE_SHARPNESS
-		self.legCrouch += (needed - self.legCrouch) * (1 - math.exp(-crouchSharpness * dt))
 		-- Lean for drawing: it rises quickly and falls back more slowly, so a trip or a recovery never snaps the
 		-- torso or arms. The arms react to it in the robot's own frame.
 		local armSettings = Tuning.Arm
@@ -510,6 +629,18 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 		-- The torso leads: it also leans into the direction of travel in proportion to speed, so the body (not the
 		-- legs) goes first and the feet follow.
 		local pushGoal = state.accel * Tuning.Footing.PushOffLean + state.velocity * (Tuning.Footing.RunLean / Tuning.Movement.SprintSpeed)
+		-- Moving or starting backward the torso does not lean back with the motion: it tips a little forward over
+		-- the feet reaching behind it, more on the first push than once the backpedal is under way.
+		local facingNow = state.facing
+		local backSpeed = math.max(0, -state.velocity:Dot(facingNow))
+		local backPush = math.max(0, -state.accel:Dot(facingNow))
+		if backSpeed > 0.5 or (backPush > 1 and state.velocity:Dot(facingNow) < 0.5) then
+			local along = pushGoal:Dot(facingNow)
+			local footing = Tuning.Footing
+			local forward = footing.BackpedalLean * math.clamp(backSpeed / Tuning.Movement.WalkSpeed, 0, 1)
+				+ footing.BackStartLean * math.clamp(backPush / Tuning.Movement.Acceleration, 0, 1)
+			pushGoal += facingNow * (math.max(0, -along) + forward)
+		end
 		self.pushOff = self.pushOff:Lerp(pushGoal, 1 - math.exp(-Tuning.Footing.PushOffSharpness * dt))
 		local facing = state.facing
 		ArmBalance.step(
@@ -530,19 +661,23 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 
 	local cframes = table.create(#self.order)
 	for index, name in self.names do
-		cframes[index] = pose[name] or self.order[index].CFrame
+		local posed = pose[name]
+		cframes[index] = if posed then posed * (self.frames[name] or CFrame.identity) else self.order[index].CFrame
 	end
 	workspace:BulkMoveTo(self.order, cframes, Enum.BulkMoveMode.FireCFrameChanged)
+	self.root.CFrame = pose.Pelvis * RobotR15.ROOT_FROM_PELVIS
 end
 
 -- World transform of a hand's grip (the palm centre), for picking things up later. side is "Left" or "Right".
 function RobotView.getGrip(self: RobotView, side: string): CFrame
-	local grip = self.parts[side .. "Hand"]:FindFirstChild("Grip") :: Attachment
+	local grip = self.parts[side .. "Hand"]:FindFirstChild(side .. "GripAttachment") :: Attachment
 	return grip.WorldCFrame
 end
 
+-- Tearing the view down takes apart a live ragdoll and leaves the client's working copy where it is: a restarted
+-- script finds it again (the saved robot in the place is never touched from here).
 function RobotView.destroy(self: RobotView)
-	self.model:Destroy()
+	self:endRagdoll(false)
 end
 
 return RobotView

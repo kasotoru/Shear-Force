@@ -1,13 +1,17 @@
 --!strict
 -- Planar velocity integration. Pure: no engine access beyond Vector3.
 --
--- The requested velocity change is split into a "free" part (speeding up along the current travel
--- direction) and a "held" part (turning, braking, reversing) that the feet must hold through friction.
--- The held part is applied up to the current grip. Demand beyond grip is returned as `excess`: it does not
--- change velocity, it pushes the body off balance, and Controller turns it into lean.
---
--- Easing off is safe: releasing all input, or only asking for less speed in the same direction, is a
--- controlled stop that brakes as hard as the grip allows and never produces excess.
+-- One predictable response, the same whether the player is starting, cruising, cutting, reversing or letting go:
+--   * Speed moves toward the requested speed: up at Movement.Acceleration, down at the braking rate
+--     (Movement.Braking + Movement.BrakingPerSpeed x speed, so a sprint stop is firmer but still carries further).
+--     Releasing every key brakes at exactly that rate: there is no separate roll-out.
+--   * Heading rotates toward the requested direction at the steering rate (lateral acceleration Movement.Steering,
+--     less at sprint speed so a sprint still has weight); the slower the body, the faster it can rotate.
+--   * A sharp cut asks for less speed while the heading comes round (TurnSpeedKeep), so a hard turn bites
+--     instead of drifting wide. A full reversal (ReverseAngle or more) does not arc: it brakes straight through zero
+--     and pushes off the other way.
+-- Steering demand never pushes the robot off balance. Balance is disturbed only by real events (trips, impacts,
+-- running out of ground), handled by Controller.
 
 local Tuning = require(script.Parent.Tuning)
 
@@ -16,7 +20,6 @@ local Movement = Tuning.Movement
 local Locomotion = {}
 
 local ZERO = Vector3.new(0, 0, 0)
-local CONTROLLED_ALIGNMENT = 0.95
 
 function Locomotion.planar(v: Vector3): Vector3
 	return Vector3.new(v.X, 0, v.Z)
@@ -26,93 +29,76 @@ function Locomotion.speedFraction(speed: number): number
 	return math.clamp(speed / Movement.SprintSpeed, 0, 1)
 end
 
--- Grip (studs/s^2) at this speed with this support quality (1 = both feet planted).
-function Locomotion.grip(speed: number, supportFactor: number): number
-	local a = Locomotion.speedFraction(speed)
-	return (Movement.GripAtRest + (Movement.GripAtSprint - Movement.GripAtRest) * a) * supportFactor / Movement.Momentum
+-- Braking rate (studs/s^2) at this speed.
+function Locomotion.braking(speed: number): number
+	return Movement.Braking + Movement.BrakingPerSpeed * speed
+end
+
+-- Steering (lateral acceleration, studs/s^2) at this speed: full at walk speed and below, the sprint value at sprint.
+function Locomotion.steering(speed: number): number
+	local heavy = math.clamp((speed - Movement.WalkSpeed) / (Movement.SprintSpeed - Movement.WalkSpeed), 0, 1)
+	return Movement.Steering + (Movement.SteeringSprint - Movement.Steering) * heavy
 end
 
 export type StepResult = {
 	velocity: Vector3,
-	excess: Vector3, -- unheld acceleration demand (studs/s^2), in the direction the feet were asked to push
-	requested: Vector3, -- requested acceleration before grip
+	requested: Vector3, -- the acceleration applied this step (studs/s^2): the push the feet make
 }
 
--- Advance planar velocity toward `desired` over dt. `accelScale` scales the acceleration and braking rates
--- (stumbling robots control less); `brakeCap` optionally caps braking (the coast while easing off a stumble).
-function Locomotion.step(velocity: Vector3, desired: Vector3, grip: number, dt: number, accelScale: number, brakeCap: number?): StepResult
-	local delta = desired - velocity
-	local deltaMagnitude = delta.Magnitude
-	if deltaMagnitude < 1e-6 or dt <= 0 then
-		return { velocity = desired, excess = ZERO, requested = ZERO }
+local function approach(value: number, target: number, up: number, down: number): number
+	if target > value then
+		return math.min(target, value + up)
 	end
+	return math.max(target, value - down)
+end
 
+-- Advance planar velocity toward `desired` over dt. `control` (0..1) scales every rate: 1 on the feet, less while
+-- stumbling or with no planted foot in reach.
+function Locomotion.step(velocity: Vector3, desired: Vector3, dt: number, control: number): StepResult
+	velocity = Locomotion.planar(velocity)
+	desired = Locomotion.planar(desired)
+	if dt <= 0 or (desired - velocity).Magnitude < 1e-6 then
+		return { velocity = desired, requested = ZERO }
+	end
 	local speed = velocity.Magnitude
-	local desiredMagnitude = desired.Magnitude
-	local moving = speed > Movement.StopSpeed
-	local braking = moving and (desiredMagnitude < speed - 1e-3 or desired:Dot(velocity) < 0)
-	-- Acceleration along the travel direction is free and limited by the acceleration rate. Everything else (braking,
-	-- reversing, turning) is "held" by the feet: it is limited by the braking rate, which with less momentum is higher.
-	local freeRate = Movement.Acceleration * accelScale
-	local heldRate = (if braking then Movement.Braking else Movement.Acceleration) / Movement.Momentum * accelScale
-	if braking and brakeCap then
-		heldRate = math.min(heldRate, brakeCap)
-	end
-	if braking and desiredMagnitude < 1e-3 then
-		-- Every key released: roll out instead of a dead stop (firm at speed, a gentle tail as it slows).
-		heldRate = (Movement.ReleaseDecel + Movement.ReleaseDecelPerSpeed * speed) * accelScale
-	end
-	local free: Vector3
-	local held: Vector3
-	if moving then
-		local travel = velocity / speed
-		local along = delta:Dot(travel)
-		local freeWanted = travel * math.max(0, along)
-		free = if freeWanted.Magnitude / dt > freeRate then freeWanted.Unit * freeRate else freeWanted / dt
-		local heldWanted = delta - freeWanted
-		held = if heldWanted.Magnitude / dt > heldRate then heldWanted.Unit * heldRate else heldWanted / dt
+	local desiredSpeed = desired.Magnitude
+	local accel = Movement.Acceleration * control * dt
+	local brake = Locomotion.braking(speed) * control * dt
+
+	local newVelocity: Vector3
+	if speed <= Movement.PivotSpeed then
+		-- Standing or nearly so: the feet push straight toward the request (starts, and the push-off of a reversal).
+		local delta = desired - velocity
+		local rate = if desiredSpeed > speed then accel else brake
+		newVelocity = if delta.Magnitude <= rate then desired else velocity + delta.Unit * rate
+	elseif desiredSpeed < 1e-3 then
+		-- Released: brake straight along the travel line.
+		newVelocity = velocity / speed * math.max(0, speed - brake)
 	else
-		free = delta.Unit * math.min(deltaMagnitude / dt, freeRate)
-		held = ZERO
-	end
-	local requested = free + held
-
-	local heldApplied = held
-	local excess = ZERO
-	local heldMagnitude = held.Magnitude
-	if heldMagnitude > grip then
-		heldApplied = held.Unit * grip
-		local controlled = desiredMagnitude < 1e-3 or (moving and desired.Unit:Dot(velocity / speed) > CONTROLLED_ALIGNMENT)
-		if not controlled then
-			excess = held - heldApplied
+		local heading = velocity / speed
+		local goal = desired / desiredSpeed
+		local cross = heading.Z * goal.X - heading.X * goal.Z
+		local angle = math.atan2(cross, math.clamp(heading:Dot(goal), -1, 1))
+		local absAngle = math.abs(angle)
+		if absAngle >= Movement.ReverseAngle then
+			-- Full reversal: brake through zero, then the pivot above pushes off in the new direction.
+			newVelocity = heading * math.max(0, speed - brake)
+		else
+			-- Steer: rotate the heading at the lateral acceleration the feet can make at this speed.
+			local rate = Locomotion.steering(speed) * control / speed
+			local turn = math.min(absAngle, rate * dt)
+			local step = if angle >= 0 then turn else -turn
+			local c, s = math.cos(step), math.sin(step)
+			local rotated = Vector3.new(heading.X * c + heading.Z * s, 0, -heading.X * s + heading.Z * c)
+			-- A sharp cut asks for less speed while the heading comes round: full speed within KeepAngle, falling to
+			-- TurnSpeedKeep of it at ReverseAngle.
+			local sharp = math.clamp((absAngle - Movement.KeepAngle) / (Movement.ReverseAngle - Movement.KeepAngle), 0, 1)
+			local targetSpeed = desiredSpeed * (1 - (1 - Movement.TurnSpeedKeep) * sharp)
+			newVelocity = rotated.Unit * approach(speed, targetSpeed, accel, brake)
 		end
 	end
-
-	-- Less momentum: the feet can redirect the body harder than they can hold it balanced. The velocity change
-	-- applied may be up to TurnAuthority times the grip (the `excess` above still counts only what grip could hold,
-	-- so the extra turning costs balance exactly as before), and a turn that does not ask for a lower speed does
-	-- not brake along the old direction as much (TurnSpeedKeep is the share of that braking that still applies).
-	if moving and heldMagnitude > 1e-6 then
-		local travel = velocity / speed
-		local along = held:Dot(travel)
-		local turning = desiredMagnitude >= speed - 1e-3
-		-- A sprinting body is heavy: it redirects less and sheds more speed in a turn than a walking one.
-		local heavy = Locomotion.speedFraction(speed)
-		local authority = Movement.TurnAuthority + (Movement.TurnAuthoritySprint - Movement.TurnAuthority) * heavy
-		local keep = Movement.TurnSpeedKeep + (Movement.TurnSpeedKeepSprint - Movement.TurnSpeedKeep) * heavy
-		local wanted = held
-		if turning and along < 0 then
-			wanted = held - travel * (along * (1 - keep))
-		end
-		local limit = grip * authority
-		heldApplied = if wanted.Magnitude > limit then wanted.Unit * limit else wanted
-	end
-	local newVelocity = velocity + (free + heldApplied) * dt
-	-- Never overshoot the request on a single tick.
-	if (desired - newVelocity):Dot(delta) < 0 then
-		newVelocity = desired
-	end
-	return { velocity = Locomotion.planar(newVelocity), excess = excess, requested = requested }
+	newVelocity = Locomotion.planar(newVelocity)
+	return { velocity = newVelocity, requested = (newVelocity - velocity) / dt }
 end
 
 -- Rotate a planar unit facing toward `target` by at most maxAngle radians.

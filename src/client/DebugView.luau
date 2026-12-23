@@ -1,6 +1,7 @@
 --!strict
 -- Optional debug display (toggle with Tuning.Bindings.DebugToggle, F3 by default). Shows actual velocity,
--- planted contacts, the intended next plant, lean, the movement state and the last stumble or fall reason.
+-- planted contacts, the intended next plant, lean, the movement state, the last physical event that disrupted
+-- support (what can start a stumble), how the catch went, and the last stumble or fall reason.
 -- Hidden by default; a one-line control hint stays visible at the bottom of the screen.
 
 local Players = game:GetService("Players")
@@ -93,7 +94,7 @@ function DebugView.new(): DebugView
 	local panel = Instance.new("TextLabel")
 	panel.Name = "DebugPanel"
 	panel.Position = UDim2.fromOffset(12, 12)
-	panel.Size = UDim2.fromOffset(520, 290)
+	panel.Size = UDim2.fromOffset(560, 330)
 	panel.BackgroundTransparency = 0.35
 	panel.BackgroundColor3 = Color3.new(0, 0, 0)
 	panel.TextColor3 = Color3.new(1, 1, 1)
@@ -200,6 +201,12 @@ function DebugView.update(self: DebugView, state: Controller.State, fps: number)
 		then string.format("down %.1fs (stand after %.1fs)", fall.timeDown, Tuning.Fall.MinDownTime)
 		else ""
 	local c = state.counters
+	local disruption = state.disruption
+	local eventLine = if disruption
+		then string.format("event     %s  (%.1fs ago)", disruption.detail, state.time - disruption.time)
+		else "event     none"
+	local outcome = balance.catchOutcome
+	local catchLine = "outcome   " .. (if outcome ~= "" then outcome else "no stumble yet")
 	self.panel.Text = table.concat({
 		string.format("state     %s   (%d fps)", state.mode, fps),
 		string.format("speed     %5.2f  sprint limit %d", state.velocity.Magnitude, Tuning.Movement.SprintSpeed),
@@ -212,7 +219,7 @@ function DebugView.update(self: DebugView, state: Controller.State, fps: number)
 		),
 		string.format("turning   %5.2f rad/s  bank %5.2f", state.turnRate, state.bank),
 		string.format(
-			"support   %d planted in reach, room %.2f studs, grip %.2f   arrested: %s",
+			"support   %d planted in reach, room %.2f studs, control %.2f   arrested: %s",
 			balance.planted,
 			balance.room,
 			state.support,
@@ -230,16 +237,19 @@ function DebugView.update(self: DebugView, state: Controller.State, fps: number)
 				else ""
 		),
 		string.format("          inevitable: %s   %s", tostring(balance.inevitable), balance.catchReason),
+		eventLine,
+		catchLine,
 		feet[1],
 		feet[2],
 		"reason    " .. state.lastReason,
 		if state.lastNotice ~= "" then "notice    " .. state.lastNotice else fallLine,
 		string.format(
-			"steps %d  stumbles %d  catches %d  trips %d  falls %d  resets %d",
+			"steps %d  stumbles %d  catches %d  trips %d  scuffs %d  falls %d  resets %d",
 			c.steps,
 			c.stumbles,
 			c.catches,
 			c.trips,
+			c.scuffs,
 			c.falls,
 			c.resets
 		),

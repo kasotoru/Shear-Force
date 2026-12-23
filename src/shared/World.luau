@@ -130,9 +130,10 @@ end
 
 -- Push an upright cylinder (planar centre, radius, vertical span) out of every box overlapping that span.
 -- Returns the corrected planar centre and the summed outward normal (zero if nothing was touched).
-function World.pushOut(self: World, center: Vector3, radius: number, bottomY: number, topY: number): (Vector3, Vector3)
+function World.pushOut(self: World, center: Vector3, radius: number, bottomY: number, topY: number): (Vector3, Vector3, Box?)
 	local x, z = center.X, center.Z
 	local nx, nz = 0, 0
+	local touched: Box? = nil
 	for _ = 1, 2 do
 		for _, box in self.boxes do
 			if box.max.Y > bottomY and box.min.Y < topY then
@@ -141,6 +142,7 @@ function World.pushOut(self: World, center: Vector3, radius: number, bottomY: nu
 				local dx, dz = x - cx, z - cz
 				local distSq = dx * dx + dz * dz
 				if distSq < radius * radius then
+					touched = box
 					if distSq > 1e-12 then
 						local dist = math.sqrt(distSq)
 						local push = radius - dist
@@ -174,7 +176,7 @@ function World.pushOut(self: World, center: Vector3, radius: number, bottomY: nu
 			end
 		end
 	end
-	return Vector3.new(x, center.Y, z), Vector3.new(nx, 0, nz)
+	return Vector3.new(x, center.Y, z), Vector3.new(nx, 0, nz), touched
 end
 
 -- True when an upright cylinder at this planar centre overlaps nothing in its vertical span.

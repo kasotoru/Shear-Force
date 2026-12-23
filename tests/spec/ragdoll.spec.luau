@@ -10,17 +10,19 @@ local FPS = 60
 
 -- A controller on the first frame of a fall on open floor (where the view would attach the ragdoll).
 local function fallen(existing)
-	-- Sprint at the crate and cut away after the trip: with stumbles starting at 1.2 lean this is the reliable fall.
+	-- Sprint at the crate; once it trips, a hard hit knocks it over (the stand-in for a collision or blow).
 	local c = existing or Drive.new()
 	local start = c:getState().time
 	local baseTrips = c:getState().counters.trips
+	local knocked = false
 	for _ = 0, FPS * 5 do
 		T.check(c:getState().time - start < 6, "it keeps running")
+		if not knocked and c:getState().counters.trips > baseTrips then
+			knocked = true
+			Drive.knockOver(c, CUT)
+		end
 		for _ = 1, 2 do
-			c:step({
-				move = if c:getState().counters.trips > baseTrips then CUT else Drive.FORWARD,
-				sprint = true,
-			}, 1 / 120)
+			c:step({ move = if knocked then N else Drive.FORWARD, sprint = not knocked }, 1 / 120)
 		end
 		if c:getState().mode == "Fallen" then
 			return c
