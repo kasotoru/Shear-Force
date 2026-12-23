@@ -4,7 +4,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-02/PROMPT.
 
 ## Pass 2 — sword and rock pickups (branch `claude/pass-02-pickups-throws`, from `c7daa0e`)
 
-**Status: Phases 1 to 3 approved. Phase 4 (cancel, reset, regression) plus Founder-requested changes (shoulder camera, Q first person, mouse throwing, arc through the crosshair): awaiting final Founder approval. Next after that: hits and limb damage (not started).** README has the controls, item spawns and tuning paths.
+**Status. The Founder approved the Pass 2 build in Studio.** The tested implementation is recorded in `8364e7f`. Pass 3 starts with sword swings, followed by hit regions and limb damage. README has the controls, item spawns and tuning paths.
 
 Evidence (latest run of `python tools/check.py`): STATIC tool versions, rojo build, wiring (now including `ThrowView`), stylua, selene and luau-lsp strict all PASS; SCRIPT-RUNTIME offline tests 133/133 PASS (`pickups` 9, `throws` 8, `charge` 11, `interrupts` 5, plus the unchanged Pass 1 movement specs, including the walk-over and sprint-trip crate routes); the whitespace scan FAILS only on the untracked `assets/` Blender files (not part of the build). Nothing here ran in Studio: every client view, the camera, the bindings and the frame cost of the preview are Founder-checked only. Offline, the per-frame launch solve plus preview costs about 3.4 ms on the table-based Vector3 test shim (the solve 0.3 ms); Roblox's native Vector3 should be faster, but that is unmeasured.
 
@@ -20,7 +20,7 @@ Evidence (latest run of `python tools/check.py`): STATIC tool versions, rojo bui
 - Teardown: `cleanup` disconnects the focus connection and destroys input, pickup view, throw view (dots, disc, HUD), debug view and robot view (which shows the head again), then releases the camera.
 - Offline: `tests/spec/interrupts.spec.luau` (5 specs: a fall mid-charge with a real Controller knockdown, drop momentum by the crate, cancel then re-press, reset from four states, out-of-arena returns for a throw and a drop).
 
-Remaining Founder checks (Studio play, about 8 min): see the Phase 4 report; in short, fall while charging, M and alt-tab while charging, R from held, charging and flying, a throw over the wall, Q in and out while charging, and WASD, Shift, Space, R, F3, M plus the walk-over and sprint-trip crate routes unchanged.
+Pass 2 Studio regression checklist (about 8 min): see the Phase 4 report; in short, fall while charging, M and alt-tab while charging, R from held, charging and flying, a throw over the wall, Q in and out while charging, and WASD, Shift, Space, R, F3, M plus the walk-over and sprint-trip crate routes unchanged.
 
 Phase 1 notes (spawn, target and carry; approved):
 - State: `src/shared/Pickups.luau` (pure; `Grounded` or `Held`, one item in the right hand, camera-centre targeting, reach, occlusion, reset). Assets: `src/shared/PickupAssets.luau` (find and validate `Workspace.ShearForceSword` (Model) and `Workspace.ShearForceRock` (MeshPart), make them inert, build pose CFrames). View: `src/client/PickupView.luau` (pivots, Highlight, "E Pick up" hint). Wiring: `Main.client` and `Input` (E = `Tuning.Bindings.PickUp`). Server: `Arena.server` anchors the assets and parks them at their spawns, leaves them out of the overlap hiding, and sets `ReplicationFocus` to the arena floor because streaming is on and the rock cannot be Persistent.
