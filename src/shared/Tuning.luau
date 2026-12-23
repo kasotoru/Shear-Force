@@ -1,5 +1,5 @@
 --!strict
--- Shear-Force Pass 1 tuning. Every movement, footing, balance, fall, arena and rig number lives here.
+-- Shear-Force tuning. Every movement, footing, balance, fall, arena, rig and pickup number lives here.
 -- Units are studs, seconds and radians. Y is up; the arena floor top is at Y = 0.
 -- The server builds the arena from Arena.Boxes and the client builds its collision World from the same
 -- table, so editing a box here changes both the visible part and the movement queries.
@@ -353,8 +353,13 @@ Tuning.Ragdoll = {
 }
 
 Tuning.Camera = {
-	Distance = 22,
-	Height = 5.2, -- look-at point above the body base
+	-- Third person: an over-the-shoulder view. The camera orbits a pivot Height above the body base at Distance,
+	-- shifted ShoulderRight to the robot's right and ShoulderUp above, and looks along the aim, so the robot (and
+	-- the item in its right hand) sits left of the centre reticle and the throw arc is in plain view.
+	Distance = 14,
+	Height = 5.2, -- pivot above the body base
+	ShoulderRight = 3.0,
+	ShoulderUp = 0.6,
 	MinPitch = -1.2,
 	MaxPitch = 0.35,
 	StartPitch = -0.35,
@@ -364,10 +369,134 @@ Tuning.Camera = {
 	SprintFovBoost = 5, -- degrees added at full sprint speed
 	FovSharpness = 3.5, -- spring stiffness (1/s): the field of view accelerates smoothly toward its target
 	DownFollowSharpness = 8, -- 1/s: how fast the view eases to the aim while the robot is down
+	-- First person (Q toggles; only while on the feet, the view returns to third person while down): from the head,
+	-- with the head hidden locally. The view turns with the mouse directly; the robot turns to follow.
+	FirstPerson = {
+		EyeForward = 0.35, -- studs ahead of the head centre
+		EyeUp = 0.15,
+		MinPitch = -1.3,
+		MaxPitch = 1.25, -- higher than third person, for lobs
+		Fov = 78,
+		Sharpness = 40, -- 1/s: eye smoothing over the head's motion
+	},
+}
+
+-- Pass 2 pickups. The visuals are the authored Workspace assets named by `Asset` (a Model or a BasePart, moved by its
+-- pivot); nothing here generates geometry. Positions and axes are world space unless a comment says otherwise.
+-- `Bounds` records the authored asset's bounding box in its pivot frame (read from the place on 2026-12-23); the
+-- pickup and throw extents below are tuned separately and do not follow the render geometry.
+Tuning.Pickups = {
+	-- Reach: planar studs from the body centre to the nearest point of the item, and how far above or below the
+	-- soles that point may be.
+	Reach = 5.0,
+	ReachAbove = 3.0,
+	ReachBelow = 1.0,
+	-- The hand approaches an item at the item's own height: a probe of this radius is swept from the body centre
+	-- (at that height) to the item. Anything in the World in between (the crate, a wall) blocks the pickup.
+	ReachProbeRadius = 0.08,
+	-- Camera-centre targeting: the item's aim line must lie within this angle of the camera's centre ray.
+	AimCone = math.rad(11),
+	-- Candidates within this angle of each other are ordered by reach distance, then by their order below.
+	TieAngle = math.rad(0.5),
+	-- Throwing (ItemFlight). Hold the right mouse button to charge toward the item's MaxSpeed (per item below) and
+	-- release it to set the power (a quick click sets the quick toss, TossSpeed); the meter keeps it. Left click
+	-- throws at that power along an arc through the crosshair; right click again cancels.
+	Throw = {
+		TapTime = 0.15, -- seconds: power starts rising only after the right button has been held this long
+		MinThrough = 2, -- studs along the crosshair ray: the nearest point an out-of-reach arc aims through
+		Gravity = 60, -- studs/s^2 for thrown items (a game value: Roblox's 196.2 would drop a toss at the feet)
+		AimDistance = 300, -- the camera ray's reach; with no hit the throw aims at this open-sky point
+		InheritVelocity = 0.6, -- share of the robot's planar velocity the item keeps
+		RestingImpactSpeed = 2.5, -- hits slower than this do not bounce (resting contact)
+		GroundSpinDamp = 10, -- 1/s: spin lost while touching the ground
+		LayFlatRate = 12, -- 1/s: how fast a long item on the ground lies down flat
+		SettleSpeed = 0.8, -- an item on the ground slower than this...
+		SettleTime = 0.15, -- ...for this long rests and can be picked up again
+		MaxFlightTime = 8, -- backstop: settle where it is (or return to spawn with no ground under it)
+		KillY = -20, -- below this the item has left the world and returns to its spawn
+		DropSpin = 3, -- rad/s tumble of an item dropped when the robot falls
+	},
+	-- The dotted arc shown while charging: the thrown item's own predicted path, ending at its first contact.
+	Preview = {
+		MaxTime = 2.5, -- seconds of flight predicted; a path still flying then ends there, with no impact marker
+		MaxDots = 48, -- reused dot instances: with DotSpacing this caps the arc at about 60 studs
+		DotSpacing = 1.25, -- studs along the path between dots
+		SkipNear = 1.0, -- studs: no dots this close to the release point (inside the hand)
+		DotSize = 0.2,
+		MarkerSize = 1.0, -- impact disc diameter
+	},
+	Items = {
+		{
+			id = "Sword",
+			Asset = "ShearForceSword",
+			-- Model: "Blade core" (1 x 5 x 0.2 mesh, blade along its local Y, the pivot at its centre), "Blade core2"
+			-- (the grip, 0.15 x 0.82 x 0.15 at local Y -1.79) and "Handle" (0.25 cube at local Y -1.85). The hilt
+			-- is toward local -Y.
+			Bounds = Vector3.new(1.0, 5.0, 0.25),
+			-- Beyond the -X end of the crate on its far side, lying flat (blade width along X, thickness up), the
+			-- blade pointing away from the spawn and the hilt toward it.
+			SpawnPosition = Vector3.new(-3.8, 0, -3.5), -- planar; the height comes from the ground plus RestHeight
+			RestRight = Vector3.new(1, 0, 0), -- the asset's local X in the world while resting
+			RestUp = Vector3.new(0, 0, -1), -- the asset's local Y in the world while resting
+			RestHeight = 0.125, -- pivot above the ground at rest: half the local Z bound
+			-- Targeting: a segment along local Y through the pivot (aim anywhere along the blade).
+			AimHalfLength = 2.4,
+			-- Throw collision: a capsule along local Y, about the blade's thickness, shorter than the blade.
+			CollisionRadius = 0.15,
+			CollisionHalfLength = 2.2,
+			-- Toss feel: a lighter, slower throw that turns end over end, barely bounces and slides a little.
+			TossSpeed = 30, -- studs/s along the aim
+			-- Charge: hold the right button past TapTime; power rises over ChargeTime to the cap (MaxSpeed). The power
+			-- fraction is the charge raised to ChargeCurve (above 1: a slow start, the top end harder to reach).
+			MaxSpeed = 62,
+			ChargeTime = 1.0,
+			ChargeCurve = 1.4,
+			Spin = 13, -- rad/s end over end (about two turns a second)
+			Restitution = 0.2, -- share of the impact speed returned as a bounce
+			Friction = 0.55, -- share of the sliding speed kept through an impact
+			SpinKeep = 0.35, -- share of the spin kept through an impact
+			GroundDrag = 45, -- studs/s^2 sliding on the ground
+			-- Grip: the hilt point (asset local) held at the hand's grip, the blade angled forward and 20 degrees
+			-- down. HoldRight and HoldUp are the asset's local X and Y in the hand's grip frame (Y up the forearm,
+			-- -Z the front of the hand).
+			GripPoint = Vector3.new(0, -1.82, 0),
+			HoldRight = Vector3.new(0, 0.940, -0.342),
+			HoldUp = Vector3.new(0, -0.342, -0.940),
+		},
+		{
+			id = "Rock",
+			Asset = "ShearForceRock",
+			-- MeshPart, 0.68 x 0.66 x 0.64, pivot at its centre (the robot's hand is 0.7 x 0.75 x 0.4).
+			Bounds = Vector3.new(0.68, 0.66, 0.64),
+			-- Beyond the +X end of the crate on its far side.
+			SpawnPosition = Vector3.new(3.6, 0, -1.8),
+			RestRight = Vector3.new(1, 0, 0),
+			RestUp = Vector3.new(0, 1, 0),
+			RestHeight = 0.33,
+			AimHalfLength = 0,
+			CollisionRadius = 0.32,
+			CollisionHalfLength = 0,
+			-- Toss feel: a faster, flatter throw with a little tumble, a livelier bounce and a longer skid.
+			TossSpeed = 36,
+			-- Charge: quicker to full and harder at the cap, rising evenly.
+			MaxSpeed = 80,
+			ChargeTime = 0.8,
+			ChargeCurve = 1.0,
+			Spin = 5,
+			Restitution = 0.35,
+			Friction = 0.7,
+			SpinKeep = 0.6,
+			GroundDrag = 26,
+			-- In front of the palm: the centre a little ahead of the grip so the rock sits against the hand.
+			GripPoint = Vector3.new(0, 0, 0.34),
+			HoldRight = Vector3.new(1, 0, 0),
+			HoldUp = Vector3.new(0, 1, 0),
+		},
+	},
 }
 
 Tuning.Bindings = {
-	-- Keyboard and mouse only for Pass 1. Names are Enum.KeyCode members.
+	-- Keyboard and mouse only. Names are Enum.KeyCode members.
 	MoveUp = "W",
 	MoveDown = "S",
 	MoveLeft = "A",
@@ -377,6 +506,10 @@ Tuning.Bindings = {
 	Reset = "R",
 	DebugToggle = "F3",
 	CursorToggle = "M",
+	PickUp = "E", -- Pass 2: pick up the targeted item
+	PowerThrow = "MouseRightButton", -- Pass 2: hold to charge, release to set the power; press again to cancel it
+	Throw = "MouseLeftButton", -- Pass 2: throw the held item at the set power
+	ViewToggle = "Q", -- Pass 2: first person or the shoulder view
 }
 
 return Tuning

@@ -75,15 +75,17 @@ function DebugView.new(): DebugView
 	hint.Name = "Hint"
 	hint.AnchorPoint = Vector2.new(0.5, 1)
 	hint.Position = UDim2.new(0.5, 0, 1, -8)
-	hint.Size = UDim2.fromOffset(640, 22)
+	hint.Size = UDim2.fromOffset(800, 22)
 	hint.BackgroundTransparency = 0.6
 	hint.BackgroundColor3 = Color3.new(0, 0, 0)
 	hint.TextColor3 = Color3.new(1, 1, 1)
 	hint.Font = Enum.Font.Code
 	hint.TextSize = 14
 	hint.Text = string.format(
-		"WASD move | %s sprint | mouse look | %s get up | %s reset | %s debug | %s cursor",
+		"WASD move | %s sprint | mouse look | %s pick up | RMB power, LMB throw | %s view | %s get up | %s reset | %s debug | %s cursor",
 		bindings.Sprint,
+		bindings.PickUp,
+		bindings.ViewToggle,
 		bindings.Recover,
 		bindings.Reset,
 		bindings.DebugToggle,
@@ -161,7 +163,7 @@ local function placeArrow(arrow: Part, from: Vector3, vector: Vector3, scale: nu
 	arrow.CFrame = CFrame.lookAt(from + vector.Unit * (length * 0.5), from + vector.Unit * length)
 end
 
-function DebugView.update(self: DebugView, state: Controller.State, fps: number)
+function DebugView.update(self: DebugView, state: Controller.State, fps: number, pickupLine: string?)
 	if not self.visible then
 		return
 	end
@@ -253,6 +255,7 @@ function DebugView.update(self: DebugView, state: Controller.State, fps: number)
 			c.falls,
 			c.resets
 		),
+		pickupLine or "",
 	}, "\n")
 end
 

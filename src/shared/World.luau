@@ -74,11 +74,18 @@ end
 function World.sweep(self: World, a: Vector3, b: Vector3, radius: number): Hit?
 	local delta = b - a
 	local best: Hit? = nil
+	-- The swept segment's bounds: a box (grown by the radius) entirely outside them cannot be entered, so it is skipped
+	-- before the slab test. This only saves work; the result is the same.
+	local minX, maxX = math.min(a.X, b.X) - radius, math.max(a.X, b.X) + radius
+	local minY, maxY = math.min(a.Y, b.Y) - radius, math.max(a.Y, b.Y) + radius
+	local minZ, maxZ = math.min(a.Z, b.Z) - radius, math.max(a.Z, b.Z) + radius
 	for _, box in self.boxes do
-		local lo = box.min - Vector3.new(radius, radius, radius)
-		local hi = box.max + Vector3.new(radius, radius, radius)
-		local inside = a.X > lo.X and a.X < hi.X and a.Y > lo.Y and a.Y < hi.Y and a.Z > lo.Z and a.Z < hi.Z
-		if not inside then
+		local bmin, bmax = box.min, box.max
+		local apart = maxX < bmin.X or minX > bmax.X or maxY < bmin.Y or minY > bmax.Y or maxZ < bmin.Z or minZ > bmax.Z
+		local lo = if apart then bmin else bmin - Vector3.new(radius, radius, radius)
+		local hi = if apart then bmax else bmax + Vector3.new(radius, radius, radius)
+		local inside = not apart and a.X > lo.X and a.X < hi.X and a.Y > lo.Y and a.Y < hi.Y and a.Z > lo.Z and a.Z < hi.Z
+		if not apart and not inside then
 			local tEnter, tExit = 0, 1
 			local enterAxis = 0
 			local enterSign = 0

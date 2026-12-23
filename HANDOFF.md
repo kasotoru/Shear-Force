@@ -1,6 +1,46 @@
 # Shear-Force — Claude handoff
 
-Read this file and the [active milestone prompt](docs/milestones/PASS-01/PROMPT.md) at session start. Inspect the current checkout before editing.
+Read this file and the [active milestone prompt](docs/milestones/PASS-02/PROMPT.md) at session start. Inspect the current checkout before editing.
+
+## Pass 2 — sword and rock pickups (branch `claude/pass-02-pickups-throws`, from `c7daa0e`)
+
+**Status: Phases 1 to 3 approved. Phase 4 (cancel, reset, regression) plus Founder-requested changes (shoulder camera, Q first person, mouse throwing, arc through the crosshair): awaiting final Founder approval. Next after that: hits and limb damage (not started).** README has the controls, item spawns and tuning paths.
+
+Evidence (latest run of `python tools/check.py`): STATIC tool versions, rojo build, wiring (now including `ThrowView`), stylua, selene and luau-lsp strict all PASS; SCRIPT-RUNTIME offline tests 133/133 PASS (`pickups` 9, `throws` 8, `charge` 11, `interrupts` 5, plus the unchanged Pass 1 movement specs, including the walk-over and sprint-trip crate routes); the whitespace scan FAILS only on the untracked `assets/` Blender files (not part of the build). Nothing here ran in Studio: every client view, the camera, the bindings and the frame cost of the preview are Founder-checked only. Offline, the per-frame launch solve plus preview costs about 3.4 ms on the table-based Vector3 test shim (the solve 0.3 ms); Roblox's native Vector3 should be faster, but that is unmeasured.
+
+**Phase 4 and the camera changes:**
+- Fall: every frame the robot is not Upright or Stumble, `Main.client` calls `Pickups.dropOnFall`. It cancels any charge and drops the held item from the hand's pose with the body's velocity (`ItemFlight.dropLaunch`, tumble `Throw.DropSpin`); it flies and settles like a throw but does not count as one.
+- Throw input (Founder request, replaces G): `Tuning.Bindings.PowerThrow` (right mouse) and `Throw` (left mouse). `Pickups.throwMode` is `Idle`, `Charging` (right held; charge rises after `Throw.TapTime`) or `Set` (right released; the charge is kept, meter and arc stay). `beginCharge` starts charging, or cancels a Set power ("cancelled"); `holdCharge` sets it; `fire` throws once from Charging or Set and returns to Idle, and does nothing from Idle.
+- Aim (Founder request): `ItemFlight.launch` solves the launch so the path passes through the crosshair (`interceptTime`, on the fixed step's own discrete gravity path, allowing for the inherited velocity). In reach, the item's centre aims one `CollisionRadius` off the crosshair's surface point, so it lands on it. Out of reach, it aims through the farthest reachable point along the crosshair ray (from `Throw.MinThrough` studs out), so on screen it still crosses the crosshair. If that point is behind the hand (hugging a wall), the throw goes straight along the ray. `TossLoft` and `ChargedLoft` are gone; `power` returns speed and power fraction.
+- Speed-ups that change no result: `World.sweep` skips boxes outside the swept segment's bounds, and `ItemFlight` depenetration skips boxes the sphere cannot touch.
+- Cancels: `UserInputService.WindowFocusReleased` and M freeing the cursor call `Pickups.cancelThrow`; the right button off the feet or with the cursor free starts nothing, and the left button does nothing then. A left click after any cancel throws nothing; the next charge starts from zero.
+- R (`resetToSpawn`) resets the controller, camera and `Pickups.reset` (both items to their spawn poses, hand empty, no pending throw, same records) from held, charging, flying, dropped or resting. An item below `Throw.KillY` returns to its spawn once (no duplicate), pickable there.
+- Camera (Founder request): third person is now over the right shoulder (`Tuning.Camera.ShoulderRight` 3.0, `ShoulderUp` 0.6, `Distance` 14, down from 22) and looks along the aim, so the robot and the held item sit left of the crosshair. Q (`Tuning.Bindings.ViewToggle`) toggles first person from the head (`Tuning.Camera.FirstPerson`: eye offset, wider pitch for lobs, FOV 78), turning with the mouse directly; the head and visor are hidden locally (`RobotView.setHeadHidden`). First person applies only on the feet; while down the shoulder view is used. The arc and aim always use the current camera, so they follow the view in both modes.
+- HUD (`ThrowView`): the reticle is now a crosshair in both views, with a label under it naming the held item and the G action.
+- Teardown: `cleanup` disconnects the focus connection and destroys input, pickup view, throw view (dots, disc, HUD), debug view and robot view (which shows the head again), then releases the camera.
+- Offline: `tests/spec/interrupts.spec.luau` (5 specs: a fall mid-charge with a real Controller knockdown, drop momentum by the crate, cancel then re-press, reset from four states, out-of-arena returns for a throw and a drop).
+
+Remaining Founder checks (Studio play, about 8 min): see the Phase 4 report; in short, fall while charging, M and alt-tab while charging, R from held, charging and flying, a throw over the wall, Q in and out while charging, and WASD, Shift, Space, R, F3, M plus the walk-over and sprint-trip crate routes unchanged.
+
+Phase 1 notes (spawn, target and carry; approved):
+- State: `src/shared/Pickups.luau` (pure; `Grounded` or `Held`, one item in the right hand, camera-centre targeting, reach, occlusion, reset). Assets: `src/shared/PickupAssets.luau` (find and validate `Workspace.ShearForceSword` (Model) and `Workspace.ShearForceRock` (MeshPart), make them inert, build pose CFrames). View: `src/client/PickupView.luau` (pivots, Highlight, "E Pick up" hint). Wiring: `Main.client` and `Input` (E = `Tuning.Bindings.PickUp`). Server: `Arena.server` anchors the assets and parks them at their spawns, leaves them out of the overlap hiding, and sets `ReplicationFocus` to the arena floor because streaming is on and the rock cannot be Persistent.
+- Tuning: `Tuning.Pickups` holds reach, aim cone, ties, and, per item, the recorded bounds, spawn, rest axes, aim segment, throw collision extents (Phase 2), grip point and hold axes. Spawns: sword (-3.8, -3.5), rock (3.6, -1.8), both beyond the crate's ends on its far side.
+- Offline: `tests/spec/pickups.spec.luau` (9 specs).
+
+Phase 3 notes (charge, aim and trajectory preview; approved):
+- G: a release within `Throw.TapTime` (0.15 s) is the quick toss. Holding longer charges on the fixed step (`Pickups.throwHeld`, `charge`, `charging`). The charge rises evenly over the item's `ChargeTime` and clamps at 1 (`ItemFlight.chargeOf`). `ItemFlight.power` maps it to speed (`TossSpeed` to `MaxSpeed`, shaped by `ChargeCurve`) and loft (`TossLoft` to `ChargedLoft`). Sword: 30→62 studs/s over 1.0 s, curve 1.4. Rock: 36→80 over 0.8 s, curve 1.0. `Pickups.cancelThrow` drops a pending throw; Phase 4 wired it to falls, focus loss and M.
+- `ItemFlight.launch` now takes the charge; `Main.client`'s `heldLaunch` builds both the throw and the preview from the hand's pose, the camera centre and the controller's velocity.
+- Preview: `ItemFlight.predict` runs the same `start` and `step` on a scratch body at the fixed step, stopping at the first contact `step` reports (a swept hit or a push out) or after `Preview.MaxTime`. The arc's last point is that contact.
+- `src/client/ThrowView.luau`: the centre reticle, a charge meter (cap mark, "MAX" at the cap), up to `Preview.MaxDots` reused neon dots spaced `DotSpacing` apart, and an impact disc. Dots and the disc live under the local camera.
+- Offline: `tests/spec/charge.spec.luau` (7 specs).
+
+Phase 2 notes (quick toss, contact and retrieval; approved):
+- G (`Tuning.Bindings.Throw`): pressing arms a throw only while holding, and releasing throws once (`Pickups.pressThrow` and `releaseThrow`). Throws happen only on the feet.
+- `src/shared/ItemFlight.luau` (pure) has the one launch calculation, `ItemFlight.launch`, which the Phase 3 preview will reuse. The aim point is the camera centre ray's first World hit beyond the hand, or the open-sky point at `Throw.AimDistance`. The throw goes from the held pose toward that point at `TossSpeed`, lifted by `TossLoft`, plus `Throw.InheritVelocity` of the robot's planar velocity, spinning end over end at `Spin`.
+- The same file holds the one flight pipeline for both items: gravity `Throw.Gravity`, then collide-and-slide of the collision capsule's sample spheres against the World. Impacts are judged at the contact point (spin counts), with `Restitution`, `Friction` and `SpinKeep`; any overlap is pushed out. On the ground an item slides to a stop (`GroundDrag`) and a long item lies flat. It settles after `SettleTime` below `SettleSpeed` at its `RestHeight`. Below `KillY`, or past `MaxFlightTime` with no ground, it returns to spawn.
+- `Pickups` stays the only owner of item state (`Grounded`, `Held`, `InFlight`). It is stepped right after the Controller in the same fixed step (`Main.client`). F3 shows each item's flight time and last impact.
+- Offline: `tests/spec/throws.spec.luau` (8 specs).
+
 
 ## 1. Repository and workflow
 
@@ -25,7 +65,7 @@ Then connect the Rojo plugin in the Shear-Force place and play solo.
 
 ### Controls
 
-WASD camera-relative movement · mouse aims, the robot always turns to face the aim (idle or moving) and the camera is hooked behind the robot (cursor locked; **M** frees it) · **Left Shift** sprint · **Space** get up when down · **R** reset to spawn · **F3** debug display. Bindings are `Tuning.Bindings`.
+WASD camera-relative movement · mouse aims, the robot always turns to face the aim (idle or moving) and the camera is hooked behind the robot (cursor locked; **M** frees it) · **Left Shift** sprint · **Space** get up when down · **R** reset to spawn · **F3** debug display · Pass 2: **E** pick up, **right mouse** hold and release to set throw power (again to cancel), **left mouse** throw, **Q** first person; the shoulder camera sits right of the robot. Bindings are `Tuning.Bindings`.
 
 ### How it works
 

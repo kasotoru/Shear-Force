@@ -42,6 +42,9 @@ EXPECTED_WIRING = {
     "ReplicatedStorage/ShearForce/ArmBalance": "ModuleScript",
     "ReplicatedStorage/ShearForce/Legs": "ModuleScript",
     "ReplicatedStorage/ShearForce/TorsoBody": "ModuleScript",
+    "ReplicatedStorage/ShearForce/Pickups": "ModuleScript",
+    "ReplicatedStorage/ShearForce/PickupAssets": "ModuleScript",
+    "ReplicatedStorage/ShearForce/ItemFlight": "ModuleScript",
     "ServerScriptService/ShearForce/Arena": "Script",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/Main": "LocalScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/Input": "ModuleScript",
@@ -49,6 +52,8 @@ EXPECTED_WIRING = {
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/RobotView": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/Ragdoll": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/DebugView": "ModuleScript",
+    "StarterPlayer/StarterPlayerScripts/ShearForceClient/PickupView": "ModuleScript",
+    "StarterPlayer/StarterPlayerScripts/ShearForceClient/ThrowView": "ModuleScript",
 }
 
 results = []

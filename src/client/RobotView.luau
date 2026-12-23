@@ -668,15 +668,43 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 	self.root.CFrame = pose.Pelvis * RobotR15.ROOT_FROM_PELVIS
 end
 
--- World transform of a hand's grip (the palm centre), for picking things up later. side is "Left" or "Right".
+-- World transform of a hand's grip (the palm centre): the rig's <Side>GripAttachment, or, if the rig has none, the
+-- same offset (Tuning.Arm.GripOffset) from the hand as posed this frame. It follows the ragdoll too. side is "Left"
+-- or "Right".
 function RobotView.getGrip(self: RobotView, side: string): CFrame
-	local grip = self.parts[side .. "Hand"]:FindFirstChild(side .. "GripAttachment") :: Attachment
-	return grip.WorldCFrame
+	local hand = self.parts[side .. "Hand"]
+	local grip = hand:FindFirstChild(side .. "GripAttachment")
+	if grip ~= nil and grip:IsA("Attachment") then
+		return grip.WorldCFrame
+	end
+	return hand.CFrame * CFrame.new(Tuning.Arm.GripOffset)
 end
 
--- Tearing the view down takes apart a live ragdoll and leaves the client's working copy where it is: a restarted
--- script finds it again (the saved robot in the place is never touched from here).
+-- The head as posed this frame (the first-person eye).
+function RobotView.getHead(self: RobotView): CFrame
+	return self.parts.Head.CFrame
+end
+
+-- Hide the head and visor from this client only (first person), or show them again.
+function RobotView.setHeadHidden(self: RobotView, hidden: boolean)
+	local modifier = if hidden then 1 else 0
+	for _, name in { "Head", "Visor" } do
+		local part: BasePart? = self.parts[name]
+		if part ~= nil and part.LocalTransparencyModifier ~= modifier then
+			part.LocalTransparencyModifier = modifier
+			for _, descendant in part:GetDescendants() do
+				if descendant:IsA("Decal") then
+					descendant.LocalTransparencyModifier = modifier
+				end
+			end
+		end
+	end
+end
+
+-- Tearing the view down takes apart a live ragdoll, shows the head again, and leaves the client's working copy where
+-- it is: a restarted script finds it again (the saved robot in the place is never touched from here).
 function RobotView.destroy(self: RobotView)
+	self:setHeadHidden(false)
 	self:endRagdoll(false)
 end
 

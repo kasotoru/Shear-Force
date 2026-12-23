@@ -1,9 +1,12 @@
 --!strict
--- Third-person chase camera. The mouse is locked to the centre and its movement sets the AIM direction (M
--- frees the cursor); the robot turns to face the aim, and the camera is hooked to the robot's back, so it
--- always looks the way the robot is looking. While the robot is down (fall, get-up) the camera eases to the
--- aim instead. The camera follows a smoothed focus point with time-based easing and owns the camera
--- exclusively by keeping it Scriptable.
+-- The camera. The mouse is locked to the centre and its movement sets the AIM direction (M frees the cursor); the
+-- robot turns to face the aim. Two views (Q toggles):
+--   third person: over the right shoulder, hooked to the robot's facing so it always looks the way the robot is
+--     looking, the robot offset left of the centre reticle (Tuning.Camera ShoulderRight, ShoulderUp);
+--   first person: from the robot's head, turning with the mouse directly (the robot follows); only while on the
+--     feet: while the robot is down the third-person view is used.
+-- While the robot is down (fall, get-up) the camera eases to the aim instead. The camera follows a smoothed focus
+-- point with time-based easing and owns the camera exclusively by keeping it Scriptable.
 
 local UserInputService = game:GetService("UserInputService")
 
@@ -23,6 +26,9 @@ export type CameraRig = typeof(setmetatable(
 		fovBoost: number, -- 0..1 sprint share, eased by a spring
 		fovVelocity: number,
 		cursorFree: boolean,
+		firstPerson: boolean, -- the chosen view (Q)
+		firstPersonActive: boolean, -- the view used last frame (first person only while hooked)
+		eye: Vector3?, -- smoothed first-person eye
 	},
 	CameraRig
 ))
@@ -40,11 +46,28 @@ function CameraRig.new(facing: Vector3): CameraRig
 		fovBoost = 0,
 		fovVelocity = 0,
 		cursorFree = false,
+		firstPerson = false,
+		firstPersonActive = false,
+		eye = nil,
 	}, CameraRig)
 end
 
-function CameraRig.toggleCursor(self: CameraRig)
+-- Free or re-lock the cursor. Returns true when the cursor is now free.
+function CameraRig.toggleCursor(self: CameraRig): boolean
 	self.cursorFree = not self.cursorFree
+	return self.cursorFree
+end
+
+-- Switch between first person and the shoulder view. Returns true when first person is now chosen.
+function CameraRig.toggleView(self: CameraRig): boolean
+	self.firstPerson = not self.firstPerson
+	self.eye = nil
+	return self.firstPerson
+end
+
+-- Whether the camera was in first person last frame (the robot's head is hidden then).
+function CameraRig.isFirstPerson(self: CameraRig): boolean
+	return self.firstPersonActive
 end
 
 -- Snap behind a facing (used on reset).
@@ -53,6 +76,7 @@ function CameraRig.snap(self: CameraRig, facing: Vector3)
 	self.viewYaw = self.yaw
 	self.pitch = Settings.StartPitch
 	self.focus = nil
+	self.eye = nil
 	self.fovBoost = 0
 	self.fovVelocity = 0
 end
@@ -78,8 +102,14 @@ local function wrapAngle(a: number): number
 	return (a + math.pi) % (2 * math.pi) - math.pi
 end
 
--- `facing` is the robot's facing; `hooked` is true while the robot is on its feet (camera locked behind it).
-function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: Vector3, hooked: boolean, speed: number)
+-- `facing` is the robot's facing; `hooked` is true while the robot is on its feet (camera locked behind it). `head`
+-- is the robot's head as posed this frame (the first-person eye).
+function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: Vector3, hooked: boolean, speed: number, head: CFrame?)
+	local firstPerson = self.firstPerson and hooked and head ~= nil
+	self.firstPersonActive = firstPerson
+	local fp = Settings.FirstPerson
+	local minPitch = if firstPerson then fp.MinPitch else Settings.MinPitch
+	local maxPitch = if firstPerson then fp.MaxPitch else Settings.MaxPitch
 	if self.cursorFree then
 		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 		UserInputService.MouseIconEnabled = true
@@ -88,10 +118,13 @@ function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: 
 		UserInputService.MouseIconEnabled = false
 		local delta = UserInputService:GetMouseDelta()
 		self.yaw -= delta.X * Settings.Sensitivity
-		self.pitch = math.clamp(self.pitch - delta.Y * Settings.Sensitivity, Settings.MinPitch, Settings.MaxPitch)
+		self.pitch = self.pitch - delta.Y * Settings.Sensitivity
 	end
+	self.pitch = math.clamp(self.pitch, minPitch, maxPitch)
 
-	if hooked then
+	if firstPerson then
+		self.viewYaw = self.yaw -- the view turns with the mouse at once; the robot turns to follow
+	elseif hooked then
 		self.viewYaw = yawOf(facing)
 	else
 		self.viewYaw += wrapAngle(self.yaw - self.viewYaw) * (1 - math.exp(-Settings.DownFollowSharpness * dt))
@@ -114,10 +147,23 @@ function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: 
 	local k = Settings.FovSharpness
 	self.fovVelocity += ((goalBoost - self.fovBoost) * k * k - 2 * k * self.fovVelocity) * dt
 	self.fovBoost = math.clamp(self.fovBoost + self.fovVelocity * dt, 0, 1)
-	camera.FieldOfView = Settings.BaseFov + Settings.SprintFovBoost * self.fovBoost
+	local baseFov = if firstPerson then fp.Fov else Settings.BaseFov
+	camera.FieldOfView = baseFov + Settings.SprintFovBoost * self.fovBoost
 	local rotation = CFrame.Angles(0, self.viewYaw, 0) * CFrame.Angles(self.pitch, 0, 0)
-	local position = (focus :: Vector3) + rotation:VectorToWorldSpace(Vector3.new(0, 0, Settings.Distance))
-	camera.CFrame = CFrame.lookAt(position, focus :: Vector3)
+	if firstPerson then
+		local headCFrame = head :: CFrame
+		local flat = Vector3.new(-math.sin(self.viewYaw), 0, -math.cos(self.viewYaw))
+		local goalEye = headCFrame.Position + flat * fp.EyeForward + Vector3.new(0, fp.EyeUp, 0)
+		local eye = self.eye
+		eye = if eye == nil then goalEye else eye:Lerp(goalEye, 1 - math.exp(-fp.Sharpness * dt))
+		self.eye = eye
+		camera.CFrame = CFrame.new(eye :: Vector3) * rotation
+		return
+	end
+	self.eye = nil
+	-- Over the shoulder: orbit the focus, shifted to the robot's right and up, looking along the aim.
+	local offset = Vector3.new(Settings.ShoulderRight, Settings.ShoulderUp, Settings.Distance)
+	camera.CFrame = CFrame.new((focus :: Vector3) + rotation:VectorToWorldSpace(offset)) * rotation
 end
 
 function CameraRig.release(_self: CameraRig)

@@ -2,13 +2,17 @@
 -- Uses the arena that lives in the place: the Workspace model "ShearForceArena" is the arena, always (see
 -- Shared/Arena.luau). It is never rebuilt or replaced here; if it has been deleted, a fresh copy is built from
 -- Tuning.Arena as a fallback and a warning says so. The client reads its collision boxes from the same parts.
--- Also keeps the default character from spawning: the robot is a client-side, single-player prototype.
+-- Also keeps the default character from spawning: the robot is a client-side, single-player prototype, and holds the
+-- authored pickup assets (Pass 2) at their spawns for the client to take over.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Shared = ReplicatedStorage:WaitForChild("ShearForce")
 local Arena = require(Shared:WaitForChild("Arena"))
+local World = require(Shared:WaitForChild("World"))
+local Pickups = require(Shared:WaitForChild("Pickups"))
+local PickupAssets = require(Shared:WaitForChild("PickupAssets"))
 
 Players.CharacterAutoLoads = false
 for _, player in Players:GetPlayers() do
@@ -46,9 +50,13 @@ for _, entry in layout do
 	arenaMin = arenaMin:Min(entry.center - half)
 	arenaMax = arenaMax:Max(entry.center + half)
 end
+local pickupAssetNames = {}
+for _, def in Pickups.defs() do
+	pickupAssetNames[def.Asset] = true
+end
 local hidden = {}
 for _, child in workspace:GetChildren() do
-	if child:IsA("BasePart") and not child:IsA("Terrain") then
+	if child:IsA("BasePart") and not child:IsA("Terrain") and not pickupAssetNames[child.Name] then
 		local half = child.Size * 0.5
 		local position = child.Position
 		local overlaps = position.X - half.X < arenaMax.X
@@ -77,4 +85,32 @@ for _, child in workspace:GetChildren() do
 end
 if #hidden > 0 then
 	print("[ShearForce] hid for this session (overlapping the arena): " .. table.concat(hidden, ", "))
+end
+
+-- Pickups (Pass 2). The authored assets are saved unanchored and away from the arena, so without this they would fall
+-- out of the world before the client takes them over, and with streaming on they might never reach the client. For
+-- this session only: anchor them, make them inert, and move each by its pivot to its spawn. The client poses them
+-- from then on (single player, client-local like the robot). A missing asset is reported, never replaced.
+local pickupWorld = World.fromLayout(layout)
+for _, def in Pickups.defs() do
+	local asset, why = PickupAssets.find(def, workspace)
+	if asset == nil then
+		warn(PickupAssets.diagnostic(def, why))
+	else
+		PickupAssets.makeInert(asset)
+		asset:PivotTo(PickupAssets.poseCFrame(Pickups.spawnPose(pickupWorld, def)))
+	end
+end
+
+-- There is no Character to stream around, so stream around the arena floor: everything in the 80 x 80 arena is
+-- within Workspace.StreamingMinRadius (64) of its centre, including a BasePart pickup that cannot be Persistent.
+local floor = arena and arena:FindFirstChild("Floor")
+local function focusOnArena(player: Player)
+	if floor ~= nil and floor:IsA("BasePart") then
+		player.ReplicationFocus = floor
+	end
+end
+Players.PlayerAdded:Connect(focusOnArena)
+for _, player in Players:GetPlayers() do
+	focusOnArena(player)
 end

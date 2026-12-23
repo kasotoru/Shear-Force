@@ -1,6 +1,7 @@
 --!strict
 -- Keyboard bindings through the Input Action System. One high-priority, sinking InputContext owns WASD,
--- Left Shift, Space, R, F3 and M while the prototype runs, so the default player scripts do not also act on
+-- Left Shift, Space, R, F3, M, E (pick up), the right mouse button (throw power), the left mouse button (throw) and Q
+-- (first person) while the prototype runs, so the default player scripts do not also act on
 -- them. Built at runtime from Tuning.Bindings; destroy() removes it.
 
 local Players = game:GetService("Players")
@@ -52,7 +53,8 @@ function Input.removeStale()
 	end
 end
 
--- handlers: onRecover, onReset, onDebugToggle, onCursorToggle
+-- handlers: onRecover, onReset, onDebugToggle, onCursorToggle, onPickUp, onPowerPressed, onPowerReleased, onThrow,
+-- onViewToggle
 function Input.new(handlers: { [string]: () -> () }): Input
 	Input.removeStale()
 	local bindings = Tuning.Bindings
@@ -85,6 +87,17 @@ function Input.new(handlers: { [string]: () -> () }): Input
 	pressAction("Reset", bindings.Reset, handlers.onReset)
 	pressAction("DebugToggle", bindings.DebugToggle, handlers.onDebugToggle)
 	pressAction("CursorToggle", bindings.CursorToggle, handlers.onCursorToggle)
+	pressAction("PickUp", bindings.PickUp, handlers.onPickUp)
+	pressAction("ViewToggle", bindings.ViewToggle, handlers.onViewToggle)
+	pressAction("Throw", bindings.Throw, handlers.onThrow)
+	local power = action(context, "PowerThrow", Enum.InputActionType.Bool)
+	keyBinding(power, bindings.PowerThrow)
+	if handlers.onPowerPressed then
+		table.insert(connections, power.Pressed:Connect(handlers.onPowerPressed))
+	end
+	if handlers.onPowerReleased then
+		table.insert(connections, power.Released:Connect(handlers.onPowerReleased))
+	end
 
 	context.Parent = Players.LocalPlayer:WaitForChild("PlayerScripts")
 	return setmetatable({ context = context, move = move, sprint = sprint, connections = connections }, Input)
