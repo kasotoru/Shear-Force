@@ -32,6 +32,7 @@ local Pickups = require(Shared:WaitForChild("Pickups"))
 local PickupAssets = require(Shared:WaitForChild("PickupAssets"))
 local ItemFlight = require(Shared:WaitForChild("ItemFlight"))
 local DuelItems = require(Shared:WaitForChild("DuelItems"))
+local DuelEdges = require(Shared:WaitForChild("DuelEdges"))
 
 local Input = require(script.Parent:WaitForChild("Input"))
 local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
@@ -355,6 +356,9 @@ function DuelClient.run(script: LuaSourceContainer)
 		end,
 		onCursorToggle = function()
 			if cameraRig:toggleCursor() then
+				-- Cancellation wins over queued input: drop the queued charge, release and throw edges.
+				pendingDown, pendingUp, pendingThrow = false, false, false
+				powerKeyDown = false
 				cancelPending = true
 			end
 		end,
@@ -377,6 +381,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			powerKeyDown = true
 			local own = controller
 			if own == nil or not onFeetMode(own:getState().mode) or cameraRig.cursorFree then
+				pendingDown, pendingThrow = false, false
 				cancelPending = true
 				return
 			end
@@ -477,34 +482,20 @@ function DuelClient.run(script: LuaSourceContainer)
 		local own = prediction
 		if own ~= nil then
 			fixed:advance(frameTime, function(dt: number)
-				-- This record's edges (each goes into exactly one record). A pending power cancel is two records: up while it
-				-- is charging, then down once it is set. A power key that is up while the hand still charges (the up edge was
-				-- dropped by a rebase) sends the up again.
-				local down: boolean, up: boolean, throw: boolean, pickup: number = pendingDown, pendingUp, false, pendingPickup
-				if cancelPending then
-					if hand.mode == "Charging" then
-						up = true
-					elseif hand.mode == "Set" then
-						down = true
-						cancelPending = false
-					else
-						cancelPending = false
-					end
-				end
-				if not powerKeyDown and hand.mode == "Charging" then
-					up = true
-				end
-				-- A click throws only from a pending power (Charging or Set) with the item in hand: a plain click sends nothing.
-				if pendingThrow and hand.held ~= 0 and hand.mode ~= "Idle" then
-					throw = true
-				end
+				-- This record's edges (each goes into exactly one record); DuelEdges decides them, and a pending cancel
+				-- beats any queued charge or throw (see DuelEdges).
+				local actions: DuelNet.Actions?
+				actions, cancelPending = DuelEdges.build({
+					pendingDown = pendingDown,
+					pendingUp = pendingUp,
+					pendingThrow = pendingThrow,
+					pendingPickup = pendingPickup,
+					cancelPending = cancelPending,
+					powerKeyDown = powerKeyDown,
+					handMode = hand.mode,
+					held = hand.held,
+				})
 				pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
-				local actions: DuelNet.Actions? = nil
-				if down or up or throw or pickup ~= 0 then
-					local edges: DuelNet.Actions = {}
-					edges.powerDown, edges.powerUp, edges.throw, edges.pickup = down, up, throw, pickup
-					actions = edges
-				end
 				local tick = DuelNet.quantize(move, sprint, forward, pitch, pendingRecover, actions)
 				pendingRecover = false
 				own:step(tick, dt)

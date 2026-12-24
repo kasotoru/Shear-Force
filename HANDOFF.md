@@ -4,7 +4,57 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock) is built on it and checked offline, with a one-client Studio smoke test; the two-client Founder check is pending.** Phases 3-4 have not started.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`) and its throw ordering and cancellation follow-up are checked offline; the two-client Founder check is pending.** Phases 3-4 have not started.
+
+### Phase 2 follow-up: throw ordering and cancellation (built on `0a17170`)
+
+The review found two bugs. This follow-up fixes both. It is checked offline, and the **Founder two-client check is pending**.
+
+- **The launch sample belongs to its record (`src/shared/DuelSession.luau`).**
+  - **Before:** `takeHold` replaced `fighter.hold` with every arriving packet's hand report. When the throw packet and the packet before it, with different in-bounds hand samples, arrived in reverse order, the launch origin moved by **0.602 studs**.
+  - **Now:** a packet's report is the client's sample at its newest record, `L = first + #ticks - 1`. `takeRecords` stores it per seq in `fighter.samples`:
+    - an exact sample (`seq == L`) is written once and never replaced;
+    - a record first queued from a later packet keeps that packet's report only provisionally, until an exact one arrives;
+    - duplicates, stepped records and out-of-bounds reports never write.
+  - The stepper copies a record's sample into `fighter.hold` as it steps that record. So a throw launches from its own sample, else the last stepped valid sample, else the default hold. The drop on fall or disconnect uses the same step-ordered hold.
+  - `clearQueue` (rebase, resync, leave) clears the samples. A pickup still clears the hold, and a rejoin starts as a new fighter.
+  - The server checks are unchanged, and no wire format changed.
+  - **After:** in order, reversed, duplicated, interleaved, and a resend of the throw with a moved camera give the same origin, velocity and charge. `[throw order] origin delta old rule (reversed vs in order): 0.602 studs; new rule: 0.000 studs`.
+- **Cancellation beats queued input (`src/client/Duel.luau`, new `src/shared/DuelEdges.luau`).**
+  - **Before:**
+    - A left-click queued while charging, then M before the next fixed step, sent one record with the cancel's power release *and* the throw. `DuelItems.stepHand` set the power and then threw.
+    - A charge pressed and then cursor-freed before the step also left the queued power press in place.
+  - **Now:**
+    - The per-step edge decision is the pure function `DuelEdges.build`, and the client uses it directly.
+    - While a cancel is pending, a record never carries a throw, and never carries a power press other than the one that cancels a set power.
+    - Freeing the cursor (M) clears the queued press, release and throw, and resets the power key. A focus loss already cleared every edge.
+    - A press refused while the cursor is free, or while off the feet, clears the queued press and throw too.
+    - A fresh charge starts at 0.
+    - Tap, hold, release, throw from Charging or Set, and right-click to cancel a set power are unchanged.
+  - **After:** `[dueledges] bug sequence throws: before=1 after=0`.
+- **Specs:**
+  - `tests/spec/duelitems.spec.luau` has 4 new tests:
+    - arrival order, duplicates and resend;
+    - an invalid sample, and a record without a sample;
+    - a correction clearing samples so an old one can't reach the new numbering or another item;
+    - a rejoin, where an old fighter's sample can't reach the new assignment.
+    - One existing codec test now steps once, because the hold is set at step time.
+  - `tests/spec/dueledges.spec.luau` has 8 new tests: the bug sequence, before and after, a click after the cancel, a cursor free with a queued charge, a fresh charge from zero, focus loss, a cancel from Set, and the normal gestures.
+- **Checks:**
+
+  | Command | Result |
+  |---|---|
+  | `python tools/run_tests.py --only duel,duelitems,dueledges,pickups,throws,charge,interrupts,injury,posture` | SCRIPT-RUNTIME: PASS, 110 passed, 0 failed, including the hitch repro (one correction each, no-hitch controls none) and the reconnect regressions |
+  | `python tools/check.py` | 7 passed, 1 failed |
+  | `git diff --check` | exit 0 |
+
+  The `check.py` steps that pass (STATIC unless marked) are tool versions, the rojo build, the sourcemap, stylua, selene and luau-lsp strict, plus the offline tests (SCRIPT-RUNTIME, 231/231). The one failure is the file scan, which flags only the untracked `assets/`.
+- **Studio:** no playtest was run for this follow-up. The Phase 2 smoke test showed that Studio's synthetic mouse can't aim the camera or click, so it couldn't exercise either bug.
+- **Founder check (8 min, pending):**
+  1. In a two-client duel, race for the sword and confirm there is one holder. The other fighter takes the rock.
+  2. Charge while moving and turning, throw, and compare the preview with the launch and the first impact.
+  3. Charge and press M, or switch focus, before releasing. The item should stay held and the preview should clear. A fresh charge should start at zero.
+  4. Repeat a fall and a disconnect while charging. Each item should drop once and the other fighter should be able to retrieve it.
 
 ### Phase 2: shared sword and rock (built on `a810e5f`)
 

@@ -379,6 +379,7 @@ T.test("duel items: the hand report round-trips within quantization; bad ones ar
 	local far: DuelNet.HandReport = { item = Vector3.new(50, 0, 0), right = hand.right, up = hand.up, view = hand.view }
 	session:receive(1, { first = 2, ticks = ticks, ack = 0, hand = far })
 	local f = session:fighterOf(1) :: DuelSession.Fighter
+	session:step(0.05) -- the first record is stepped: its sample becomes the hold
 	T.check(f.hold ~= nil and (f.hold :: DuelNet.HandReport).item == hand.item, "a far hold is ignored, the last valid stays")
 	-- Malformed and short packets.
 	T.check(DuelNet.decodeInput(buffer.create(10)) == nil, "short")
@@ -1136,6 +1137,240 @@ T.test("duel items: a leave and rejoin with the old packets still in flight acts
 			.. tostring(fresh.holding)
 	)
 	T.check(session.items.pickedUp == 2 and session.items.dropped == 1, "one pickup before, one now; one drop")
+end)
+
+-- ---------------------------------------------------------------------------------------------------------
+-- The launch sample belongs to its record (Pass 4 Phase 2 follow-up): arrival order cannot move the launch
+
+local function holdShifted(dx: number): DuelNet.HandReport
+	local item = DEFAULT_HOLD.item + Vector3.new(dx, 0, 0)
+	return DuelNet.quantizeHand({
+		item = item,
+		right = DEFAULT_HOLD.right,
+		up = DEFAULT_HOLD.up,
+		view = DEFAULT_HOLD.view + Vector3.new(0, dx, 0),
+	}) :: DuelNet.HandReport
+end
+
+local HOLD_A, HOLD_B, HOLD_C = holdShifted(-0.3), holdShifted(0.3), holdShifted(-1.5)
+
+-- Records 1..THROW_AT: 1 pickup, 2 power down, THROW_AT-8 power up (Set at a charge above zero), THROW_AT throw. Two adjacent packets: the
+-- earlier records 1..9 sampled at HOLD_A, and the throw record alone sampled at HOLD_B.
+local THROW_AT = 58
+local FRAMES = 60
+
+local function throwTicks(): { DuelNet.Tick }
+	local ticks = {}
+	for seq = 1, THROW_AT do
+		local a: DuelNet.Actions? = nil
+		if seq == 1 then
+			a = { pickup = SWORD }
+		elseif seq == 2 then
+			a = { powerDown = true }
+		elseif seq == THROW_AT - 8 then
+			a = { powerUp = true }
+		elseif seq == THROW_AT then
+			a = { throw = true }
+		end
+		table.insert(ticks, act(a))
+	end
+	return ticks
+end
+
+local function packetsAB(generation: number?): (DuelNet.InputPacket, DuelNet.InputPacket)
+	local ticks = throwTicks()
+	local g = generation or 0
+	local early = { first = 1, ticks = { table.unpack(ticks, 1, THROW_AT - 1) }, ack = g, hand = HOLD_A } :: DuelNet.InputPacket
+	local late = { first = THROW_AT, ticks = { ticks[THROW_AT] }, ack = g, hand = HOLD_B } :: DuelNet.InputPacket
+	return early, late
+end
+
+local function swordLaunch(session: DuelSession.Session): any
+	return session.items.launches[(session.items:itemAt(SWORD) :: Pickups.Item).id]
+end
+
+-- Delivers `send` (each a packet), steps, and returns the sword's launch with the session.
+local function deliver(send: (DuelSession.Session) -> ()): (any, DuelSession.Session)
+	local session = sessionTwo()
+	send(session)
+	stepFrames(session, FRAMES)
+	return swordLaunch(session), session
+end
+
+local function sameLaunch(a: any, b: any): boolean
+	return a ~= nil and b ~= nil and (a.position - b.position).Magnitude < 1e-9 and (a.velocity - b.velocity).Magnitude < 1e-9
+end
+
+T.test("duel items: the throw launches from its own record's sample whatever order the packets arrive in", function()
+	local reference, refSession = deliver(function(s)
+		local early, late = packetsAB()
+		s:receive(1, early)
+		s:receive(1, late)
+	end)
+	T.check(reference ~= nil and refSession.items.thrown == 1, "in order: thrown")
+	-- The charge the throw carries: the hand at record 9, from the early packet alone.
+	local probe = sessionTwo()
+	probe:receive(1, (packetsAB()))
+	stepFrames(probe, FRAMES)
+	local charge = (probe:fighterOf(1) :: DuelSession.Fighter).hand.setCharge
+	T.check(charge > 0, "the throw carries a real charge: " .. charge)
+	local tick = throwTicks()[THROW_AT]
+	local state = (refSession:fighterOf(1) :: DuelSession.Fighter).controller:getState()
+	-- Before the fix: the last packet to arrive replaced the sample, so the launch followed the arrival order.
+	local def = DEFS[SWORD]
+	local oldInOrder = DuelItems.throwLaunch(world, def, state, HOLD_B, tick, charge)
+	local oldReversed = DuelItems.throwLaunch(world, def, state, HOLD_A, tick, charge)
+	local before = (oldInOrder.position - oldReversed.position).Magnitude
+	T.check(before > 0.5, "the old rule moves the origin by more than half a stud: " .. before)
+
+	local reversed = deliver(function(s)
+		local early, late = packetsAB()
+		s:receive(1, late)
+		s:receive(1, early)
+	end)
+	local duplicated = deliver(function(s)
+		local early, late = packetsAB()
+		s:receive(1, early)
+		s:receive(1, late)
+		s:receive(1, late)
+		s:receive(1, early)
+		s:receive(1, late)
+	end)
+	local interleaved = deliver(function(s)
+		local early, late = packetsAB()
+		s:receive(1, late)
+		s:receive(1, early)
+		s:receive(1, late)
+		s:receive(1, early)
+	end)
+	-- A resend of the throw packet carrying a moved camera, before the record is stepped.
+	local resent = deliver(function(s)
+		local early, late = packetsAB()
+		s:receive(1, early)
+		s:receive(1, late)
+		s:receive(1, { first = THROW_AT, ticks = late.ticks, ack = 0, hand = HOLD_C })
+	end)
+	T.check(sameLaunch(reference, reversed), "reversed = in order")
+	T.check(sameLaunch(reference, duplicated), "duplicated = in order")
+	T.check(sameLaunch(reference, interleaved), "interleaved = in order")
+	T.check(sameLaunch(reference, resent), "a resend with a moved camera keeps the sample")
+	local after = (reference.position - reversed.position).Magnitude
+	T.check(
+		after == 0
+			and (reference.velocity.Magnitude - reversed.velocity.Magnitude) == 0
+			and reference.velocity.Unit == reversed.velocity.Unit,
+		"identical origin, direction and charge speed"
+	)
+	T.check(
+		math.abs(reference.velocity.Magnitude - DuelItems.throwLaunch(world, def, state, HOLD_B, tick, charge).velocity.Magnitude) < 1e-6,
+		"the launch speed is the one for the record's charge"
+	)
+	-- The launch used HOLD_B (the throw record's own sample), not HOLD_A.
+	T.check(
+		(reference.position - oldInOrder.position).Magnitude < 1e-6 and (reference.position - oldReversed.position).Magnitude > 0.5,
+		"the origin is the throw record's own sample"
+	)
+	print(string.format("[throw order] origin delta old rule (reversed vs in order): %.3f studs; new rule: %.3f studs", before, after))
+
+	-- A resend after the record was stepped changes nothing either, and the store is empty (bounded).
+	local late = select(2, packetsAB())
+	local f = refSession:fighterOf(1) :: DuelSession.Fighter
+	refSession:receive(1, { first = THROW_AT, ticks = late.ticks, ack = 0, hand = HOLD_C })
+	stepFrames(refSession, 4)
+	T.check(sameLaunch(reference, swordLaunch(refSession)) and refSession.items.thrown == 1, "a resend after the step")
+	T.check(next(f.samples) == nil, "no sample is kept for stepped records")
+	T.check(f.hold ~= nil and (f.hold :: DuelNet.HandReport).item == HOLD_B.item, "the stepped hold is the record's sample")
+end)
+
+T.test("duel items: an invalid sample never replaces a valid one, and a record without one uses the last stepped", function()
+	local session = sessionTwo()
+	local early, late = packetsAB()
+	local far: DuelNet.HandReport = { item = Vector3.new(50, 0, 0), right = HOLD_A.right, up = HOLD_A.up, view = HOLD_A.view }
+	session:receive(1, late)
+	session:receive(1, { first = THROW_AT, ticks = late.ticks, ack = 0, hand = far })
+	session:receive(1, { first = 1, ticks = early.ticks, ack = 0, hand = far }) -- records before the throw with no valid sample at all
+	stepFrames(session, FRAMES)
+	local f = session:fighterOf(1) :: DuelSession.Fighter
+	T.check(session.items.thrown == 1, "thrown")
+	-- Records 1..9 had no valid sample: the throw record's own sample (B) is used, not the invalid report.
+	T.check(f.hold ~= nil and (f.hold :: DuelNet.HandReport).item == HOLD_B.item, "the valid sample of the throw record wins")
+	-- No sample at all: the default hold (the same launch as a nil hold).
+	local bare = sessionTwo()
+	local ticks = throwTicks()
+	bare:receive(1, { first = 1, ticks = ticks, ack = 0 })
+	stepFrames(bare, FRAMES)
+	local bf = bare:fighterOf(1) :: DuelSession.Fighter
+	T.check(bare.items.thrown == 1 and bf.hold == nil, "no samples: thrown from the default hold")
+end)
+
+T.test("duel items: a correction clears the samples; an old sample cannot reach the new numbering or another item", function()
+	local session = sessionTwo()
+	local f = session:fighterOf(1) :: DuelSession.Fighter
+	local early, late = packetsAB()
+	session:receive(1, early)
+	session:receive(1, late)
+	T.check(f.queued == THROW_AT and next(f.samples) ~= nil, "every record queued with samples")
+	-- A rebase (the server restarts the client's numbering): the queue and every sample go.
+	T.check(session:resync(1), "resync")
+	T.check(f.queued == 0 and next(f.samples) == nil, "the queue and its samples are cleared")
+	local generation = f.generation
+	session:drain()
+	-- The old numbering's packets (generation below the rebase) are ignored entirely: no queue, no sample.
+	local ok = session:receive(1, packetsAB(0))
+	T.check(not ok and f.queued == 0 and next(f.samples) == nil, "old-generation packets leave no sample")
+	-- The new numbering: the same record numbers with no hand report. The throw launches from the default hold, never A or B.
+	local ticks = throwTicks()
+	session:receive(1, { first = 1, ticks = ticks, ack = generation })
+	stepFrames(session, FRAMES)
+	T.check(session.items.thrown == 1 and f.hold == nil, "thrown with no carried sample")
+	local launch = swordLaunch(session)
+	local state = f.controller:getState()
+	local charge = DuelItems.copyHand(f.hand).setCharge
+	local probe = sessionTwo()
+	probe:receive(1, { first = 1, ticks = { table.unpack(ticks, 1, THROW_AT - 1) }, ack = 0 })
+	stepFrames(probe, FRAMES)
+	charge = (probe:fighterOf(1) :: DuelSession.Fighter).hand.setCharge
+	local expected = DuelItems.throwLaunch(world, DEFS[SWORD], state, nil, ticks[THROW_AT], charge)
+	local asA = DuelItems.throwLaunch(world, DEFS[SWORD], state, HOLD_A, ticks[THROW_AT], charge)
+	local asB = DuelItems.throwLaunch(world, DEFS[SWORD], state, HOLD_B, ticks[THROW_AT], charge)
+	T.check((launch.position - expected.position).Magnitude < 1e-9, "launched from the default hold")
+	T.check(
+		(launch.position - asA.position).Magnitude > 0.1 and (launch.position - asB.position).Magnitude > 0.1,
+		"not from the old samples"
+	)
+end)
+
+T.test("duel items: a rejoin starts with no samples and an old fighter's sample cannot reach the new assignment", function()
+	local session = sessionTwo()
+	local old = session:fighterOf(1) :: DuelSession.Fighter
+	local early, late = packetsAB()
+	session:receive(1, early)
+	session:receive(1, late)
+	stepFrames(session, 1) -- only part of the records stepped, the rest (and their samples) queued
+	T.check(next(old.samples) ~= nil, "samples are queued")
+	session:leave(1)
+	session:drain()
+	session:join(1, "a again")
+	local fresh = session:fighterOf(1) :: DuelSession.Fighter
+	T.check(fresh ~= old and fresh.assignment ~= old.assignment, "a new fighter object and assignment")
+	T.check(next(fresh.samples) == nil and fresh.hold == nil and fresh.queued == 0, "nothing carried over")
+	stepFrames(session, 240) -- the sword the old fighter dropped comes to rest, pickable again
+	T.check((session.items:itemAt(SWORD) :: Pickups.Item).status == "Grounded", "the dropped sword rests")
+	-- The old occupant's packets, still in flight, are old-generation packets of the new fighter.
+	local ok = session:receive(1, late)
+	T.check(not ok and next(fresh.samples) == nil, "ignored, no sample")
+	-- The new fighter throws from its own report only.
+	local ticks = throwTicks()
+	session:receive(1, { first = 1, ticks = ticks, ack = fresh.generation, hand = HOLD_C })
+	stepFrames(session, FRAMES)
+	T.check(fresh.hand.held == 0 and session.items.thrown == 1, "the new fighter picked up and threw")
+	local launch = swordLaunch(session)
+	local probe = sessionTwo()
+	probe:receive(1, { first = 1, ticks = { table.unpack(ticks, 1, THROW_AT - 1) }, ack = 0 })
+	stepFrames(probe, FRAMES)
+	local charge = (probe:fighterOf(1) :: DuelSession.Fighter).hand.setCharge
+	local mine = DuelItems.throwLaunch(world, DEFS[SWORD], fresh.controller:getState(), HOLD_C, ticks[THROW_AT], charge)
+	T.check((launch.position - mine.position).Magnitude < 1e-9, "launched from the new fighter's own sample")
 end)
 
 T.test("duel items: a throw that leaves the arena returns the item to its spawn, resting", function()

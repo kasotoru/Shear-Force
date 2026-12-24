@@ -64,6 +64,7 @@ export type Fighter = {
 	started: boolean, -- a first packet arrived: from then on the fighter is paced by server time
 	nextSeq: number, -- the next record to step
 	queue: { [number]: DuelNet.Tick },
+	samples: { [number]: { hold: DuelItems.Hold, exact: boolean } }, -- hand sample per queued record seq (see takeRecords)
 	queued: number,
 	maxReceived: number, -- highest record seq taken from the current generation (or kept across a continue)
 	last: DuelNet.Tick?, -- the last record stepped (a neutral step keeps its aim); before the first step, a neutral record aimed along the spawn's facing
@@ -165,6 +166,7 @@ end
 
 local function clearQueue(fighter: Fighter)
 	table.clear(fighter.queue)
+	table.clear(fighter.samples)
 	fighter.queued = 0
 	table.clear(fighter.checks)
 	fighter.checkCount = 0
@@ -243,6 +245,7 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		started = false,
 		nextSeq = 1,
 		queue = {},
+		samples = {},
 		queued = 0,
 		maxReceived = 0,
 		last = DuelNet.aimed(spawn.facing),
@@ -342,19 +345,24 @@ local function judge(fighter: Fighter, check: DuelNet.Check, position: Vector3, 
 	end
 end
 
--- The newest hand report of a packet (already decoded): kept when within bounds, otherwise the last valid one stays.
-local function takeHold(fighter: Fighter, packet: DuelNet.InputPacket)
-	local hold = DuelItems.acceptHold(packet.hand)
-	if hold ~= nil then
-		fighter.hold = hold
-	end
-end
-
+-- A packet's hand report (already decoded; kept only within bounds) is the client's sample at the packet's newest
+-- record, seq L. The sample belongs to that record, not to the arrival: an exact sample (L == seq) is written once and
+-- never replaced; a record first queued from a packet whose L is later holds that report provisionally, until an exact
+-- one arrives; duplicates and out-of-order packets never overwrite. The stepper applies the sample of the record it steps
+-- to fighter.hold, so a throw launches from its own sample (else the last stepped one, else the default hold).
 local function takeRecords(fighter: Fighter, packet: DuelNet.InputPacket)
+	local hold = DuelItems.acceptHold(packet.hand)
+	local newest = packet.first + #packet.ticks - 1
 	for index, tick in packet.ticks do
 		local seq = packet.first + index - 1
-		if seq < fighter.nextSeq or fighter.queue[seq] ~= nil then
+		if seq < fighter.nextSeq then
 			fighter.duplicates += 1
+		elseif fighter.queue[seq] ~= nil then
+			fighter.duplicates += 1
+			local sample = fighter.samples[seq]
+			if hold ~= nil and seq == newest and (sample == nil or not sample.exact) then
+				fighter.samples[seq] = { hold = hold, exact = true }
+			end
 		elseif seq >= fighter.nextSeq + Duel.MaxQueue then
 			fighter.dropped += 1
 		else
@@ -362,6 +370,9 @@ local function takeRecords(fighter: Fighter, packet: DuelNet.InputPacket)
 			fighter.queued += 1
 			if seq > fighter.maxReceived then
 				fighter.maxReceived = seq
+			end
+			if hold ~= nil then
+				fighter.samples[seq] = { hold = hold, exact = seq == newest }
 			end
 		end
 	end
@@ -398,7 +409,6 @@ function DuelSession.receive(self: Session, id: number, packet: DuelNet.InputPac
 			end
 			return false, "old generation"
 		end
-		takeHold(fighter, packet)
 		takeRecords(fighter, packet)
 		return true, "old generation"
 	end
@@ -407,7 +417,6 @@ function DuelSession.receive(self: Session, id: number, packet: DuelNet.InputPac
 		fighter.holding = false
 		fighter.lastReal = self.time
 	end
-	takeHold(fighter, packet)
 	takeRecords(fighter, packet)
 	local check = packet.check
 	if check and check.seq > fighter.correctionSeq then
@@ -448,6 +457,12 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 		if tick then
 			fighter.queue[seq] = nil
 			fighter.queued -= 1
+			-- The record's own hand sample becomes the hold from this step on (until the next record with a sample).
+			local sample = fighter.samples[seq]
+			if sample then
+				fighter.samples[seq] = nil
+				fighter.hold = sample.hold
+			end
 			fighter.stale = false
 			fighter.lastReal = self.time
 		elseif self.time - fighter.lastReal > Duel.StaleTime then
