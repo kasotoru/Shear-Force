@@ -106,12 +106,31 @@ end
 
 -- Draw every item, and the highlight and hint for `target` (nil for none). `grip` is the right hand's grip transform
 -- this frame. With `handFull` the hint says so instead of offering the pickup.
-function PickupView.update(self: PickupView, pickups: Pickups.Pickups, grip: CFrame, target: Pickups.Target?, handFull: boolean)
+-- `heldPivot` (Pass 3), when given, is where the held item's pivot is drawn instead of at the hand's grip (a swing
+-- poses the sword).
+function PickupView.update(
+	self: PickupView,
+	pickups: Pickups.Pickups,
+	grip: CFrame,
+	target: Pickups.Target?,
+	handFull: boolean,
+	heldPivot: CFrame?
+)
 	for _, item in pickups.items do
 		local view = self.views[item.id]
+		-- The copy this view took can be set aside by the server (a duplicate in the place): use the one left.
+		if view ~= nil and view.asset.Parent ~= workspace then
+			local found = PickupAssets.find(view.def, workspace)
+			if found ~= nil then
+				PickupAssets.makeInert(found)
+				view.asset = found
+				view.hintPart = PickupAssets.mainPart(found)
+				view.last = nil
+			end
+		end
 		if view ~= nil then
 			local cframe = if item.status == "Held"
-				then PickupAssets.heldCFrame(item.def, grip)
+				then (heldPivot or PickupAssets.heldCFrame(item.def, grip))
 				else PickupAssets.poseCFrame(item.position, item.right, item.up)
 			if view.last == nil or view.last ~= cframe then
 				view.asset:PivotTo(cframe)

@@ -1,6 +1,146 @@
 # Shear-Force — Claude handoff
 
-Read this file and the [active milestone prompt](docs/milestones/PASS-02/PROMPT.md) at session start. Inspect the current checkout before editing.
+Read this file and the [active milestone prompt](docs/milestones/PASS-03/PROMPT.md) at session start. Inspect the current checkout before editing.
+
+## Pass 3 — sword hits and limb damage (branch `claude/pass-03-sword-limb-damage`, from `6e79338`)
+
+**Phase 1 (sword swings and mouse input): approved by the Founder.** **Phase 2 (visible blade path and six hit regions): awaiting Founder Studio verification.** Phases 3 and 4 not started.
+
+### Phase 4: fight through player injuries (awaiting the Founder's Studio check)
+
+- **Rules:** `src/shared/PlayerInjury.luau` gives the player its own `Damage` state (the Phase 3 rules, unchanged) and turns breaks into consequences:
+  - **Holding arm lost:** `Swing.cancel` plus `Pickups.dropOnFall`, the Pass 2 drop path, so the item drops once and the charge clears. The grip moves to the other hand.
+  - **One arm:** quick cuts only (`Swing.setLimits(side, allowCommitted, enabled)`); pickup and throws still work. No arms: no pickup, throw or swing.
+  - **Legs:** `Controller.setLegs`.
+  - **Head or torso lost:** `Controller.destroy` makes the robot fall, and Space answers "destroyed: press R to reset".
+  - **No legs:** `Pickups.chargeCap` = `Tuning.Injury.LightThrowCap` (0.35).
+- **Left-hand grip:** `Swing.poseAt` takes `aim.side`. -1 mirrors the whole attack pose: the right axis, the plane normal, and the grip offset across the palm. RobotView draws the side's arm and hand, and the held item uses `getGrip(gripName)`.
+- **Legs (`Controller.luau`, `stepInjured`):** with fewer than two legs, the intact `stepOnFeet` gait is not run at all, so it is unchanged. `state.legMissing[i]` marks a foot that never plants, steps or counts as support.
+  - **One leg:** the foot stands `HopStance` 0.1 s, then hops `HopTime` 0.3 s.
+    - It lands under the hips at landing, `HopSideOffset` 0.25 toward its own side, half the stance's travel ahead, plus `HopBalanceGain` times the capture point.
+    - Top speed is `HopSpeed` 6; in the air only `HopAirControl` 0.35 of the steering applies.
+    - The torso is the same pendulum on the one footprint (in a hop, its landing relative to the hips at landing). It falls only past `MinFallTilt` when that support cannot bring it back.
+    - Get-up keeps the missing leg and stands on the remaining one (`placeOneLegStance`).
+  - **No legs:** the pelvis drops to the ground (at twice the crouch rate) and the robot crawls at `CrawlSpeed` 3. The body collides from 0.15 up, so the crate blocks it. There are no falls.
+- **View:** `RobotView.setBroken` hides broken regions' parts; the shoulder ball stays as a stump, and a lost torso is not hidden (the robot is down). `Ragdoll.start(..., excluded)` leaves hidden parts, their riders and their joints out of the physics.
+- **HUD:** a top-centre line ("LOST: right arm · quick cuts only", or "DESTROYED (Head lost) · press R to reset"). F3 adds a `player` line with the damage, grip, legs, limits and debug selection.
+- **Debug control (F3 shown only):** 1-6 select Head, Torso, LeftArm, RightArm, LeftLeg, RightLeg; Z, X and C apply a glance, a clean quick cut and a clean committed cut through `PlayerInjury.apply`.
+- **R:** after the existing resets, `PlayerInjury.reset` repairs every component, restores both legs and the right grip, and lifts the limits.
+- **Checks:** `tests/spec/injury.spec.luau` (7 specs):
+  - holding-arm loss drops once and clears a set power and a drawing swing; the free arm keeps the item;
+  - the swapped grip picks up, makes only quick cuts, throws, and has a mirrored pose (grip, tip, wrist, shoulder);
+  - no arms, no actions;
+  - per leg: standing steady, hopping forward, sideways, back and stopping with no fall, speed capped, at most one contact, the missing foot never moving;
+  - a leg lost at five points of a walking stride: the hop carries on;
+  - the crawl: speed, low pelvis, capped charge, the crate face blocking it;
+  - head and torso loss: down, no get-up, the R notice; R restores everything and the intact sprint with both feet stepping;
+  - a one-legged robot that falls gets up on its one leg.
+  - Also run in Studio's engine (Edit, temporary module copies, removed): hop 6 studs/s with no fall, crawl 3, head loss destroys, R gives back a 15 studs/s walk on two legs.
+- **Known limits:**
+  - A leg lost mid-sprint can end in a fall (the hop must shed 25 → 6 studs/s): one of four sampled timings fell offline.
+  - Hops have no catch steps or stumble mode.
+  - The player's broken parts are hidden, not shed as debris.
+  - Ragdoll exclusion and the one-legged look have not been checked in a playtest.
+
+### Phase 3: component damage and break rules (awaiting the Founder's Studio check)
+
+- **Rules (`src/shared/Damage.luau`, `Tuning.Damage`):**
+  - Rig-independent: they know only the six region IDs, so Phase 4 can reuse them for the player.
+  - Thresholds: head 2, torso 3, arms 3, legs 4. A glance deals 1, a clean quick cut 2, a clean committed cut 3.
+  - Damage stops at the threshold. A region breaks once; later hits on it return `ignored = "already broken"`.
+  - A head or torso break sets `down`; later hits return `"fight over"` and deal nothing. Arm and leg breaks leave the rest in play.
+  - `fromHit(region, result, cut)` returns nil for arena hits. Swing and Strike already stop at the first contact, so one swing damages one region.
+- **Wiring (`Main.client.luau`):** damage is applied on the fixed step, once per hit serial. A break calls `Strike.removeRegion`, so the blade passes where the region was. R runs `Damage.reset`, `Strike.restore` and `TargetView.restore`, besides the existing robot, item and swing resets.
+- **Feedback:**
+  - `TargetView.sync` (every frame): damaged parts scorch toward dark corroded metal with their damage share, and a hit throws sparks at the contact.
+  - A break sheds the region's parts as tumbling debris (`DebrisTime` 2.5 s) and hides them; down greys the rest and darkens the visor.
+  - A board over the head shows `[##.]` per region. The hit label adds `+2 · 2/3`, `BROKEN` or `TARGET DOWN`, and F3 adds a `damage` line.
+- **Checks:** `tests/spec/damage.spec.luau` (8 specs):
+  - every threshold boundary, per region and cut;
+  - break once, and overflow capped at the threshold;
+  - independent left and right; head or torso down;
+  - arena hits deal nothing; reset;
+  - real-swing Founder scenarios: one clean quick head cut, one clean committed torso cut, two clean quick arm cuts, two clean quick leg cuts, with the opposite side intact and the broken leg leaving the blade test;
+  - a guard arm shielding the torso, then the torso being next once the arm breaks.
+- **Studio (Edit, read-only smoke):** a temporary `TargetView` copy shed an arm (3 debris parts, originals hidden), faded the debris within 4 s, restored, and was removed.
+
+### Phase 2: blade path and hit regions
+
+- **Practice robot:** `src/shared/PracticeTarget.luau` (pure) builds the standing robot as 15 oriented boxes from `Tuning.Rig`, `ArmChain` and `Legs.solve`. Each box maps to one of six region IDs (`REGION_OF`):
+  - `Head`;
+  - `Torso` (torso and pelvis);
+  - `LeftArm` and `RightArm` (upper arm, forearm and hand);
+  - `LeftLeg` and `RightLeg` (thigh, shin and foot).
+
+  `Tuning.Practice` puts it at (0, 0, −2.5), facing the spawn, just past the crate's far face, so a low cut from the near side meets the crate first.
+- **Drawing the target:** `src/client/TargetView.luau` draws exactly those boxes as inert parts (no collision, queries or touches; each part has a `ShearForceRegion` attribute) plus a decorative visor, and flashes a hit region. The target is not in the `World`, so movement, the gait and thrown items ignore it. The player can walk through it.
+- **Sweep (`src/shared/Strike.luau`, run from `Swing.step` on the fixed step during Active):**
+  - The cutting blade (`BladeStart` 0.55 past the grip, to the tip) is sampled every 0.25 studs.
+  - Each tick's arc, from the last swept pose to the current one, is split into sub-steps of at most 3° using the same `Swing.poseAt`. Each sample is swept as a 0.1-radius sphere (slab test) against the arena boxes and the target boxes.
+  - The earliest contact wins. Ties go to the sample nearer the grip, then to the box listed first.
+  - Any contact ends the active window: the blade stops at the contact angle (`recoverFrom`) and recovers from there. A swing resolves at most one contact; a crate, wall or floor contact names no region.
+- **Clean or glance:**
+  - Edge: the contact sample's motion against the leading edge must be ≥ `CleanEdge` 0.7.
+  - Bite: the blade length inside the hit region, `BiteDistance` (0.3 studs) further along the arc, must be ≥ `CleanBite` 0.45. Arms and legs are 0.6 thick.
+  - A blade that is already inside a box when its active window starts glances.
+- **Aim height:** `Swing.aimPitch` now takes the crosshair ray's first hit in the scene (`Strike.raycast`). Within `AimReach` (6 studs ahead of the fan centre), the cut plane passes through that point; beyond it, the old `StrikeReach` rule applies. `MaxPitchDown` is now 65° (was 45°) so low cuts reach the shins and the crate top.
+- **Feedback:** `src/client/StrikeView.luau` draws:
+  - the tip's swept path (`Swing.trail`) during the cut, fading through recovery;
+  - on each contact, once: a marker at the contact point and a label such as "LEFT ARM · CLEAN" or "BLOCKED · CRATE".
+
+  The region flashes orange for a clean contact and yellow for a glance. F3 adds a `hit` line: cut, result, part, edge, bite and distance along the blade. R clears the cue and the flash.
+- **Offline:** `tests/spec/strike.spec.luau` (9 specs):
+  - region mapping, and the target clear of the World, the crate and the item spawns;
+  - high cuts reach the head and low cuts a leg, from the front and both sides, quick and committed;
+  - a guarding arm takes the contact in front of the torso;
+  - a tip graze glances (the farthest contact, 7.8 studs out), a contact in range is clean, and the same input repeats exactly;
+  - with the crate between, a low cut stops on the crate and a −30° cut goes over it into the target;
+  - a cut short of the target has no contact;
+  - a blade that starts inside glances, once, and repeated swings count one contact each;
+  - the same first contact at 1/30 and 1/240 s steps, and a thin post on the arc is hit where a 40° chord would miss it;
+  - the crosshair's hit sets the aim height.
+- **Cost:** offline shim, 1.1 ms mean and 3.4 ms worst per active tick; the crosshair raycast is 0.07 ms. Native Roblox vectors are unmeasured.
+- **Not run anywhere:** the target and strike views, and how the trail and cues read in both camera modes.
+- **Fixes after the first Founder playtest:**
+  - **Practice robot under the floor:** the saved place's arena sits higher (floor top Y = 14.4), and the robot was placed at a fixed Y = 0. It now stands on the World's ground at its planar spot (`PracticeTarget.default(world)`; covered by a raised-arena spec).
+  - **Two swords:** the place holds two `ShearForceSword` models. During play the server keeps one copy of each item and moves the extras to `ServerStorage.ShearForceDuplicateAssets` with a warning; `PickupView` re-finds an asset whose copy left the Workspace. The saved place still has both until one is deleted.
+  - **ModelStreamingMode warning:** `PickupAssets.makeInert` now sets `ModelStreamingMode` only on the server.
+- **Crosshair pickup (Founder request):** `Pickups.findTarget` targets an item only when the camera's centre ray enters its bounds grown by `Tuning.Pickups.HoverPadding` (0.2), within `HoverDistance`, with no World box in front of it, and within reach as before. The nearest item along the ray wins. `AimCone` and `TieAngle` are gone. New reasons: "not under the crosshair", "behind <box>", "another item is nearer the crosshair". `pickups.spec` covers the floor beside the rock or blade (no target), the rock's edge, the nearest of two, and the crate in front.
+- **Rig matched to the saved `ShearForceRobotR15` (Founder request):**
+  - **From the saved rig:** arms (`UpperArmLength` 1.4, `ForeArmLength` 1.3), hand (`HandSize` 0.5 × 0.75 × 0.4), feet 0.31 forward of the ankle (`FootForward`; drawn, ragdoll, `RobotR15.build`, target foot boxes), and the 0.48 higher body (`HipHeight` 4.08, `BodyHeight` 8.2, `Body.CenterHeight` 5.08, `Camera.Height` 5.68).
+  - **Legs lengthened and gait retuned (Founder request):** the saved rig's legs stand nearly locked, beyond the simulation's 98% reach. They are now 1.935 per segment (× 1.173), so standing keeps the old 86% knee bend.
+    - Scaled by the same factor: `MaxCrouch` 1.29, `MaxStepReach` 3.05, `StepUpMax` 2.29, `StepDownMax` 2.8, `MaxLead` 3.17, `RecoveryReach` 3.17.
+    - `KneeOut` 0.15 → 0.25, so the longer thighs keep the knees a leg's width apart.
+  - **Fixes and test updates:**
+    - `Legs.solve` takes the same 1e-6 reach slack as `Legs.canReach`: a foot exactly at reach counted as unreached.
+    - `Swing.MaxPitchDown` 75°, so a low cut still reaches the crate top from its face.
+    - The practice target moved to z −3.0, clear of the crate with its longer legs.
+  - **Balance footprint:** still centred under the ankle. Shifting it 0.31 forward fails 6 balance and sprint specs.
+  - **Specs:**
+    - Hands hang 0.79 below the pelvis joint (0.773 on the saved rig).
+    - The front low cut is taken from 4 studs, because closer in the long arms hang the target's hand in front of its thigh.
+    - The ledge-clip test needs more than half of 18 runs to clip (11 do; the longer stride steps over the crate more often; every clip still falls for the right reason).
+    - The stance shove uses `Legs.maxReach()`.
+
+- **State:** `src/shared/Swing.luau` (pure, beside `Pickups`). `Idle → Held → Windup → Active → Recovery → Idle`. The left press chooses the action (`Swing.press`):
+  - a throw pending (Charging or Set) → `Pickups.fire`, once; the release does nothing;
+  - else the sword held → `Held` (draws back from `GuardAngle`);
+  - else nothing (rock or empty hand).
+
+  A release before `HoldThreshold` (0.18 s) is the quick cut; holding past it makes it the committed cut, which holds at full draw until released. The aim (yaw and height) follows the view until `Active` starts, then is locked through recovery. `Swing.powerPress` refuses the right button (`"blocked"`) in every phase but Idle. `Swing.step` runs on the fixed step right after `Pickups.step` and cancels on item loss or off the feet; `Main` also cancels on focus loss, M, a fall (`dropOnFall`) and R (`swing:reset`).
+- **Attack pose:** `Swing.poseAt(waist, aim, roll, angle, weight)` is the one blade pose (grip, blade axis, leading edge, tip, hand frame, wrist). The blade fans about `Center` (near the right shoulder) at `GripRadius`, in a plane yawed to the aim, pitched toward the crosshair's height `StrikeReach` studs ahead (`Swing.aimPitch`, clamped) and rolled (quick 12° flat, committed 38° diagonal). `RobotView` draws the sword exactly there and solves the right arm to it (`ArmChain.reachTo`), blending from the carry pose by `weight` (1 throughout Active). Phase 2's hit sweep will use the same function.
+- **Tuning (`Tuning.Swing`):** quick: windup 0.10 s after the release, active 0.12, recovery 0.22, arc 85° → −55°. Committed: full draw 0.40 s from the press, active 0.22, recovery 0.42, arc 140° → −65°. Measured on the 120 Hz step: tap press→active 0.167 s, idle at 0.517 s; committed released at 0.30 s → active at 0.400 s, idle at 1.050 s.
+- **Input:** `Input` now also reports the left release (`onThrowReleased`). The HUD label names the cut when the sword is held; F3 adds a `swing` line (phase, kind, aim pitch, lock, counts, `ARM SHORT` if the drawn arm ever misses the wrist).
+- **Offline:** `tests/spec/swing.spec.luau` has 11 specs:
+  - tap and hold timings, and the threshold boundary;
+  - throw priority from Charging and Set (thrown once, the release inert);
+  - the swing blocking the throw through recovery, and no queued second cut;
+  - rock and empty hand;
+  - cancels (fall, item loss, reset, focus, cursor) in each of the four phases;
+  - aim lock, and aim height high and low;
+  - arm reach (farthest wrist 1.89 of 2.10) and no pops (tip ≤ 90 studs/s, wrist ≤ 20 studs/s outside the cut);
+  - orthonormal frames, and the edge leading the cut.
+- **Not run anywhere:** the client path (input events, arm IK drawing, sword placement, HUD and F3 text) and how the cut reads in both camera modes.
 
 ## Pass 2 — sword and rock pickups (branch `claude/pass-02-pickups-throws`, from `c7daa0e`)
 

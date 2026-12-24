@@ -7,6 +7,7 @@ Shear-Force is a standalone Roblox arena game prototype about clumsy robot fight
 Pass 2 adds two physical objects to the Pass 1 movement baseline: a sword and a rock the robot can pick up, carry, and throw (set the power with the right mouse button, throw with the left, along a previewed arc through the crosshair). Pass 1 built one controllable robot in a graybox arena with a low crate, to learn whether momentum, procedural foot placement, and recoverable trips feel deliberate. Swinging, hits, and limb damage come later.
 
 - [Project handoff](HANDOFF.md)
+- [Pass 3 implementation prompt](docs/milestones/PASS-03/PROMPT.md)
 - [Pass 2 implementation prompt](docs/milestones/PASS-02/PROMPT.md)
 - [Pass 1 implementation prompt](docs/milestones/PASS-01/PROMPT.md)
 
@@ -34,15 +35,28 @@ Edit on disk. Claude must not use the Roblox Studio GUI, click Play, Run, or Sta
 | Mouse | Aim: the robot turns to face the centre crosshair (even idle); the camera sits over the robot's right shoulder (cursor locked to centre) |
 | Left Shift (hold) | Sprint |
 | Space | Get up when down (after 0.8 s, once there is clear floor) |
-| E | Pick up the highlighted item (one at a time, in the right hand) |
+| E | Pick up the highlighted item (one at a time, in the right hand; the left once the right arm is lost) |
 | Right mouse (hold, release) | Charge the throw power (meter under the crosshair, MAX at the cap) and set it where you release; the meter and the dotted arc stay. A quick click sets the quick toss. Right click again cancels the set power |
-| Left mouse | Throw the held item once at the set power. The arc passes through the crosshair: it lands on the crosshair's point when that is in reach, otherwise it crosses the crosshair and falls short. Nothing happens with no power set |
+| Left mouse | With a power set (or charging): throw the held item once. The arc passes through the crosshair: it lands on the crosshair's point when that is in reach, otherwise it crosses the crosshair and falls short. With the sword and no power set (Pass 3): tap for a quick cut, hold and release for a slower committed cut, aimed at the crosshair's direction and height. A swing blocks throwing until it recovers. With the rock or an empty hand and no power set, nothing happens |
 | Q | Toggle first person (on the feet only; the view returns to the shoulder while down) |
-| R | Reset the robot and both items to their spawns, from any state |
-| F3 | Toggle the debug display (item states, last impact, charge) |
+| R | Reset the robot (every injury repaired), both items and the practice robot (every region repaired) to their spawns, from any state |
+| F3 | Toggle the debug display (item states, last impact, charge, damage, injuries) |
+| 1-6, Z, X, C (F3 shown only) | Debug: 1-6 pick one of the player's components (head, torso, left arm, right arm, left leg, right leg); Z hits it with a glance, X a clean quick cut, C a clean committed cut |
 | M | Free or re-lock the cursor (freeing it cancels a charge) |
 
-A fall drops the held item and cancels a pending throw; losing window focus or freeing the cursor also cancels it. A left click after any cancel throws nothing. An item that leaves the arena returns to its spawn.
+A practice robot stands just past the crate's far face (Pass 3). A cut stops at the first thing the blade meets: a target region (head, torso, either arm or either leg) or the arena (crate, wall, floor). A label at the contact names it and says "clean" or "glance", and F3 shows the details. The robot is not solid: you can walk through it.
+
+Each region takes damage until it breaks (Phase 3): head 2, torso 3, each arm 3, each leg 4. A glance deals 1, a clean quick cut 2, a clean committed cut 3, and only the first region the blade meets is damaged. Damaged parts scorch, a broken region falls off as debris and no longer takes hits, and a board over the target lists all six. Losing the head or torso puts the target down (later hits deal nothing); losing an arm or leg does not. R repairs it.
+
+The player robot has the same six components and rules (Phase 4; damage them with the F3 debug keys):
+- **Holding arm lost:** the held item drops once and any throw or swing is cancelled.
+- **One arm:** the other hand picks up, tosses and throws, and makes quick cuts only.
+- **No arms:** the robot can still move and aim.
+- **One leg:** the robot hops, at 6 studs/s, with no sprint, quick cuts and full throws.
+- **No legs:** it crawls at 3 studs/s, makes light throws only (35% power) and cannot swing.
+- **Head or torso lost:** the robot goes down for good; press R.
+
+A fall drops the held item and cancels a pending throw or swing; losing window focus, freeing the cursor or R also cancels them. A left click after any cancel throws nothing. An item that leaves the arena returns to its spawn.
 
 Bindings live in `Tuning.Bindings` in [src/shared/Tuning.luau](src/shared/Tuning.luau).
 
@@ -53,7 +67,7 @@ Bindings live in `Tuning.Bindings` in [src/shared/Tuning.luau](src/shared/Tuning
 | Sword | (-3.8, -3.5), beyond the crate's -X end, lying flat | 30 studs/s | 62 studs/s after 1.0 s |
 | Rock | (3.6, -1.8), beyond the crate's +X end | 36 studs/s | 80 studs/s after 0.8 s |
 
-Tuning paths: `Tuning.Pickups` (reach, aim cone, per-item spawn, grip, collision and throw feel in `Items`), `Tuning.Pickups.Throw` (gravity, tap time, nearest out-of-reach aim point, inherited velocity, settling, drop spin), `Tuning.Pickups.Preview` (arc length and dots), `Tuning.Camera` (shoulder offset, distance, `FirstPerson`).
+Tuning paths: `Tuning.Swing` (hold threshold, windup, active window, recovery and arc per cut, aim height limits), `Tuning.Strike` (blade sampling, clean and glance thresholds, cue time), `Tuning.Practice` (target spot), `Tuning.Pickups` (reach, aim cone, per-item spawn, grip, collision and throw feel in `Items`), `Tuning.Pickups.Throw` (gravity, tap time, nearest out-of-reach aim point, inherited velocity, settling, drop spin), `Tuning.Pickups.Preview` (arc length and dots), `Tuning.Camera` (shoulder offset, distance, `FirstPerson`).
 
 ## Layout
 

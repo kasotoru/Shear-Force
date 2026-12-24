@@ -182,7 +182,7 @@ T.test("stance frame: a contact pushed out of reach stops counting and steps, it
 		local s = c:getState()
 		-- Shove the hips sideways, away from the foot on `sideSign`, further than that leg reaches.
 		local away = Legs.right(s.facing) * -sideSign
-		s.position += away * 3.0
+		s.position += away * Legs.maxReach() -- past the leg's reach, whatever its length
 		local index = if s.feet[1].sideSign == sideSign then 1 else 2
 		local before = s.feet[index].position
 		c:step({ move = Vector3.zero, sprint = false }, DT)

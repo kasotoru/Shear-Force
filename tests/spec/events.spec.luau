@@ -245,7 +245,8 @@ T.test("events: no reachable ground carries the stumble into the fall, and F3 sa
 		end
 	end
 	print(string.format("clips at a ledge: %d of %d fell", falls, clips))
-	expect(clips >= 12, "most runs clip the crate")
+	-- More than half of the 18 runs (the longer Pass 3 legs step clean over it more often than the 1.65 legs did).
+	expect(clips > 9, "most runs clip the crate")
 	finish()
 end)
 

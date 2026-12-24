@@ -34,6 +34,8 @@ export type ThrowView = typeof(setmetatable(
 		capLabel: TextLabel,
 		heldLabel: TextLabel,
 		heldText: string,
+		injuryLabel: TextLabel, -- Phase 4: the player's injuries, top centre
+		injuryText: string,
 	},
 	ThrowView
 ))
@@ -132,6 +134,19 @@ function ThrowView.new(): ThrowView
 	heldLabel.Text = ""
 	heldLabel.Visible = false
 	heldLabel.Parent = hud
+	local injuryLabel = Instance.new("TextLabel")
+	injuryLabel.Name = "Injury"
+	injuryLabel.AnchorPoint = Vector2.new(0.5, 0)
+	injuryLabel.Position = UDim2.new(0.5, 0, 0, 56)
+	injuryLabel.Size = UDim2.fromOffset(520, 48)
+	injuryLabel.BackgroundTransparency = 1
+	injuryLabel.Font = Enum.Font.GothamBold
+	injuryLabel.TextSize = 18
+	injuryLabel.TextColor3 = Color3.fromRGB(255, 200, 120)
+	injuryLabel.TextStrokeTransparency = 0.3
+	injuryLabel.Text = ""
+	injuryLabel.Visible = false
+	injuryLabel.Parent = hud
 
 	local meter = frame("Charge", UDim2.fromOffset(120, 8), Color3.new(0, 0, 0), hud)
 	meter.AnchorPoint = Vector2.new(0.5, 0)
@@ -169,7 +184,21 @@ function ThrowView.new(): ThrowView
 		capLabel = capLabel,
 		heldLabel = heldLabel,
 		heldText = "",
+		injuryLabel = injuryLabel,
+		injuryText = "",
 	}, ThrowView)
+end
+
+-- Phase 4: what the player has lost ("" hides it); `alert` (the attempt is over) shows it large and red.
+function ThrowView.setInjury(self: ThrowView, text: string, alert: boolean)
+	if text == self.injuryText then
+		return
+	end
+	self.injuryText = text
+	self.injuryLabel.Text = text
+	self.injuryLabel.Visible = text ~= ""
+	self.injuryLabel.TextSize = if alert then 26 else 18
+	self.injuryLabel.TextColor3 = if alert then Color3.fromRGB(255, 80, 70) else Color3.fromRGB(255, 200, 120)
 end
 
 local function hide(part: BasePart)
@@ -178,13 +207,17 @@ local function hide(part: BasePart)
 end
 
 -- Show the charge (power fraction 0..1; nil hides the meter), the predicted path (nil hides the arc), the held
--- item's name (nil: the hand is empty) and the throw mode ("Idle", "Charging" or "Set") for the label. Dots are spaced evenly along the path from SkipNear past the release point;
+-- item's name (nil: the hand is empty) and the mode ("Idle", "Charging" or "Set"; Pass 3: "Sword" holding the
+-- sword with nothing pending, "Swing" mid-cut) for the label. Dots are spaced evenly along the path from SkipNear past the release point;
 -- the disc sits on the first contact.
 function ThrowView.update(self: ThrowView, power: number?, prediction: ItemFlight.Prediction?, held: string?, mode: string)
 	local text = if held == nil
 		then ""
 		elseif mode == "Charging" then `{held}  ·  release right click to set power`
 		elseif mode == "Set" then `{held}  ·  left click throw  ·  right click cancel`
+		elseif mode == "Swing" then `{held}  ·  swinging`
+		elseif mode == "Sword" then `{held}  ·  left click cut (hold for a heavy cut)  ·  hold right click for power`
+		elseif mode == "SwordQuick" then `{held}  ·  left click quick cut  ·  hold right click for power`
 		else `Holding {held}  ·  hold right click for power`
 	if text ~= self.heldText then
 		self.heldText = text

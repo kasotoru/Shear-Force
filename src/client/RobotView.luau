@@ -21,6 +21,8 @@ local Legs = require(Shared:WaitForChild("Legs"))
 local ArmChain = require(Shared:WaitForChild("ArmChain"))
 local ArmBalance = require(Shared:WaitForChild("ArmBalance"))
 local RobotR15 = require(Shared:WaitForChild("RobotR15"))
+local Pickups = require(Shared:WaitForChild("Pickups"))
+local Swing = require(Shared:WaitForChild("Swing"))
 local Ragdoll = require(script.Parent:WaitForChild("Ragdoll"))
 
 local Rig = Tuning.Rig
@@ -48,6 +50,12 @@ export type RobotView = typeof(setmetatable(
 		armPose: ArmBalance.Pose, -- the arm angles drawn this frame (frozen while the robot is down)
 		leanView: Vector3, -- body lean low-passed for drawing
 		pushOff: Vector3, -- lean into the current acceleration (push-off and braking), smoothed; visual only
+		swordGrip: CFrame?, -- Pass 3: while swinging, the held sword's grip point with the sword's own axes
+		armReachShort: number, -- studs the drawn holding arm fell short of the swing's wrist this frame (0 when reached)
+		-- Phase 4: broken regions' parts are hidden (Transparency 1) and left out of the ragdoll.
+		hidden: { [string]: boolean }, -- pose names hidden now
+		baseTransparency: { [string]: number },
+		brokenKey: string, -- the broken regions last applied, to change parts only when they change
 	},
 	RobotView
 ))
@@ -57,6 +65,16 @@ local LIMB_COLOR = Color3.fromRGB(120, 126, 136)
 local JOINT_TRANSPARENCY = 0.5
 local ACCENT_LEFT = Color3.fromRGB(70, 140, 220)
 local ACCENT_RIGHT = Color3.fromRGB(230, 120, 60)
+-- Phase 4: the pose parts a broken region takes away. The shoulder ball stays as the stump; a lost torso is not
+-- hidden (it ends the attempt: the robot goes down).
+local REGION_PARTS: { [string]: { string } } = {
+	Head = { "Head", "Visor" },
+	Torso = {},
+	LeftArm = { "LeftUpperArm", "LeftForeArm", "LeftHand", "LeftElbow", "LeftWrist" },
+	RightArm = { "RightUpperArm", "RightForeArm", "RightHand", "RightElbow", "RightWrist" },
+	LeftLeg = { "LeftThigh", "LeftShin", "LeftFoot" },
+	RightLeg = { "RightThigh", "RightShin", "RightFoot" },
+}
 
 local function makePart(model: Model, name: string, size: Vector3, color: Color3, shape: Enum.PartType?): Part
 	local part = Instance.new("Part")
@@ -286,9 +304,11 @@ function RobotView.new(): RobotView
 
 	local names = {}
 	local order = {}
+	local baseTransparency: { [string]: number } = {}
 	for name, part in robotParts do
 		table.insert(names, name)
 		table.insert(order, part)
+		baseTransparency[name] = part.Transparency
 	end
 	return setmetatable({
 		model = robotModel,
@@ -306,7 +326,43 @@ function RobotView.new(): RobotView
 		armPose = ArmBalance.rest(),
 		leanView = Vector3.zero,
 		pushOff = Vector3.zero,
+		swordGrip = nil,
+		armReachShort = 0,
+		hidden = {},
+		baseTransparency = baseTransparency,
+		brokenKey = "",
 	}, RobotView)
+end
+
+-- Phase 4: hide the parts of every broken region (by region ID: Head, LeftArm ...) and show the rest again. Cheap
+-- when nothing changed: call it every frame.
+function RobotView.setBroken(self: RobotView, broken: { [string]: boolean })
+	local regions = {}
+	for region, isBroken in broken do
+		if isBroken then
+			table.insert(regions, region)
+		end
+	end
+	table.sort(regions)
+	local key = table.concat(regions, ",")
+	if key == self.brokenKey then
+		return
+	end
+	self.brokenKey = key
+	table.clear(self.hidden)
+	for _, region in regions do
+		local names = REGION_PARTS[region]
+		if names then
+			for _, name in names do
+				self.hidden[name] = true
+			end
+		end
+	end
+	for name, part in self.parts do
+		if name ~= "BodyCollider" then
+			part.Transparency = if self.hidden[name] then 1 else self.baseTransparency[name]
+		end
+	end
 end
 
 function RobotView.setColliderVisible(self: RobotView, visible: boolean)
@@ -427,7 +483,8 @@ local function uprightPose(
 		sole = leg.sole
 		pose[side .. "Thigh"] = segment(hip, leg.knee, facing)
 		pose[side .. "Shin"] = segment(leg.knee, leg.ankle, facing)
-		pose[side .. "Foot"] = CFrame.lookAt(sole + UP * (Rig.FootSize.Y * 0.5), sole + UP * (Rig.FootSize.Y * 0.5) + footFacing)
+		local footCenter = sole + UP * (Rig.FootSize.Y * 0.5) + footFacing * Rig.FootForward
+		pose[side .. "Foot"] = CFrame.lookAt(footCenter, footCenter + footFacing)
 	end
 
 	local colliderBase = base + UP * Rig.BodyClearance
@@ -521,7 +578,7 @@ function RobotView.beginRagdoll(self: RobotView, controller: Controller.Controll
 		local pose = kinematicFallPose(self, state)
 		-- The body goes down with the angular velocity the torso physics measured (about the support point).
 		local omega = fall.angularVelocity
-		return Ragdoll.start(self.parts, pose, fall.pivot, state.velocity, omega, self.frames)
+		return Ragdoll.start(self.parts, pose, fall.pivot, state.velocity, omega, self.frames, self.hidden)
 	end)
 	if not ok then
 		warn("[ShearForce] ragdoll failed, using the kinematic fall: " .. tostring(created))
@@ -552,10 +609,69 @@ function RobotView.endRagdoll(self: RobotView, freeze: boolean)
 	self.getUpFrom = frozen
 end
 
+local function armSegment(top: Vector3, bottom: Vector3, reference: Vector3): CFrame
+	local axis = top - bottom
+	local y = if axis.Magnitude > 1e-6 then axis.Unit else UP
+	local x = reference:Cross(y)
+	if x.Magnitude < 1e-4 then
+		x = UP:Cross(y)
+		if x.Magnitude < 1e-4 then
+			x = Vector3.new(1, 0, 0)
+		end
+	end
+	return CFrame.fromMatrix((top + bottom) * 0.5, x.Unit, y)
+end
+
+-- The hand's grip offset: Tuning.Arm.GripOffset on the right hand, mirrored across the palm on the left.
+local function gripOffsetFor(side: string): Vector3
+	local offset = Tuning.Arm.GripOffset
+	return if side == "Left" then Vector3.new(-offset.X, offset.Y, offset.Z) else offset
+end
+
+-- Pass 3: put the holding arm (the right, or Phase 4's left when the right is lost) and the held sword on the swing's
+-- attack pose (Swing.pose), blended from the carry pose by its weight. The sword is drawn exactly at the swing pose at
+-- weight 1 (the whole active window); the hand is placed on its grip and the elbow solved from the drawn shoulder to
+-- the wrist.
+local function applySwing(self: RobotView, pose: { [string]: CFrame }, swingPose: Swing.Pose)
+	local def = Pickups.findDef(Tuning.Swing.Item)
+	if def == nil then
+		return
+	end
+	local side = if swingPose.side < 0 then "Left" else "Right"
+	local w = math.clamp(swingPose.weight, 0, 1)
+	local gripOffset = CFrame.new(gripOffsetFor(side))
+	local carryHandGrip = pose[side .. "Hand"] * gripOffset
+	local carrySwordGrip = carryHandGrip * CFrame.fromMatrix(Vector3.zero, def.HoldRight, def.HoldUp)
+	local swingSwordGrip = CFrame.fromMatrix(swingPose.grip, swingPose.edge, swingPose.blade)
+	local swingHandGrip = CFrame.fromMatrix(swingPose.grip, swingPose.handRight, swingPose.handUp)
+	self.swordGrip = carrySwordGrip:Lerp(swingSwordGrip, w)
+	local hand = carryHandGrip:Lerp(swingHandGrip, w) * gripOffset:Inverse()
+	local wrist = hand.Position + hand.UpVector * (Rig.HandSize.Y * 0.5)
+	local shoulder = pose[side .. "Shoulder"].Position
+	local ikElbow, reached, reachedWrist = ArmChain.reachTo(shoulder, wrist, swingPose.elbowHint)
+	self.armReachShort = if reached then 0 else (wrist - reachedWrist).Magnitude
+	local elbow = pose[side .. "Elbow"].Position:Lerp(ikElbow, w)
+	local reference = swingPose.forward
+	pose[side .. "UpperArm"] = armSegment(shoulder, elbow, reference)
+	pose[side .. "Elbow"] = CFrame.new(elbow)
+	pose[side .. "ForeArm"] = armSegment(elbow, wrist, reference)
+	pose[side .. "Wrist"] = CFrame.new(wrist)
+	pose[side .. "Hand"] = hand
+end
+
+-- The held sword's grip (grip point, sword axes) while a swing poses it this frame, else nil (the item is held at the
+-- hand's grip as in Pass 2). The sword's pivot is this * CFrame.new(-GripPoint).
+function RobotView.getSwordGrip(self: RobotView): CFrame?
+	return self.swordGrip
+end
+
 -- `aim` is the camera look direction: its planar yaw and vertical pitch drive the neck and waist.
 export type Aim = { direction: Vector3, pitch: number }
 
-function RobotView.update(self: RobotView, controller: Controller.Controller, dt: number, aim: Aim?)
+-- `swing` (Pass 3) is the sword's attack pose this frame, or nil when no swing is under way.
+function RobotView.update(self: RobotView, controller: Controller.Controller, dt: number, aim: Aim?, swing: Swing.Pose?)
+	self.swordGrip = nil
+	self.armReachShort = 0
 	local state = controller:getState()
 	local speed = state.velocity.Magnitude
 	-- Arm swing phase advances with distance travelled (one cycle per two strides, roughly).
@@ -657,6 +773,9 @@ function RobotView.update(self: RobotView, controller: Controller.Controller, dt
 			Posture.step(self.posture, aimYaw - facingYaw, aim.pitch, state.stumbleBlend, dt)
 		end
 		pose = uprightPose(self, state, state.position, feetWorld)
+		if swing ~= nil then
+			applySwing(self, pose, swing)
+		end
 	end
 
 	local cframes = table.create(#self.order)
@@ -677,7 +796,7 @@ function RobotView.getGrip(self: RobotView, side: string): CFrame
 	if grip ~= nil and grip:IsA("Attachment") then
 		return grip.WorldCFrame
 	end
-	return hand.CFrame * CFrame.new(Tuning.Arm.GripOffset)
+	return hand.CFrame * CFrame.new(gripOffsetFor(side))
 end
 
 -- The head as posed this frame (the first-person eye).

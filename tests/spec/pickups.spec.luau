@@ -8,7 +8,6 @@ local Controller = require(Shared.Controller)
 local world = World.fromLayout(Tuning.Arena.Boxes)
 local Settings = Tuning.Pickups
 local DT = 1 / 120
-local UP = Vector3.new(0, 1, 0)
 
 local function crateBox(): World.Box
 	for _, box in world.boxes do
@@ -66,14 +65,15 @@ T.test("pickups: aiming at an item in reach targets it; outside reach or aimed a
 	local away = aimAt(near, rock)
 	away.direction = Vector3.new(0, 0, 1)
 	local missed, whyAway = pickups:findTarget(away)
-	T.check(missed == nil and whyAway.Rock == "not aimed at", "aimed away: " .. tostring(whyAway.Rock))
-	-- Just outside the aim cone.
-	local query = aimAt(near, rock)
-	local side = query.direction:Cross(UP).Unit
-	local angle = Settings.AimCone + math.rad(1)
-	query.direction = (query.direction * math.cos(angle) + side * math.sin(angle)).Unit
-	local outside, whyCone = pickups:findTarget(query)
-	T.check(outside == nil and whyCone.Rock == "not aimed at", "outside the aim cone")
+	T.check(missed == nil and whyAway.Rock == "not under the crosshair", "aimed away: " .. tostring(whyAway.Rock))
+	-- In reach and looking its way is not enough: the crosshair must be on the rock itself. Aiming at the floor
+	-- just beside it (well inside the old 11 degree cone) targets nothing.
+	local beside = rock + Vector3.new(Settings.Items[2].Bounds.X * 0.5 + Settings.HoverPadding + 0.15, -rock.Y, 0)
+	local offTarget, whyBeside = pickups:findTarget(aimAt(near, beside))
+	T.check(offTarget == nil and whyBeside.Rock == "not under the crosshair", "the floor beside it: " .. tostring(whyBeside.Rock))
+	local edge = rock + Vector3.new(Settings.Items[2].Bounds.X * 0.5, 0, 0)
+	local onEdge = pickups:findTarget(aimAt(near, edge))
+	T.check(onEdge ~= nil and onEdge.id == "Rock", "the crosshair on its edge targets it")
 end)
 
 T.test("pickups: the sword can be targeted anywhere along its blade", function()
@@ -85,6 +85,10 @@ T.test("pickups: the sword can be targeted anywhere along its blade", function()
 		local target = pickups:findTarget(aimAt(body, a:Lerp(b, s)))
 		T.check(target ~= nil and target.id == "Sword", "sword targeted at blade fraction " .. s)
 	end
+	-- Beside the blade (past its width and the padding) is not on it.
+	local off = sword.position + sword.right * (sword.def.Bounds.X * 0.5 + Settings.HoverPadding + 0.2)
+	local missed = pickups:findTarget(aimAt(body, off))
+	T.check(missed == nil or missed.id ~= "Sword", "the floor beside the blade does not target the sword")
 end)
 
 T.test("pickups: the crate blocks an item behind it; walking round clears it", function()
@@ -136,31 +140,28 @@ T.test("pickups: one item in the hand; a full hand keeps its item and leaves the
 	T.check(not (pickups:pickUp("Sword")), "picking up the held item again is refused")
 end)
 
-T.test("pickups: ties resolve the same way every time (angle, then reach, then item order)", function()
-	local swordDef = Settings.Items[1]
-	local savedHalf = swordDef.AimHalfLength
-	local ok, err = pcall(function()
-		swordDef.AimHalfLength = 0 -- make the sword a point so the two can mirror each other exactly
-		local pickups = Pickups.new(world)
-		local sword = pickups:get("Sword") :: Pickups.Item
-		local rock = pickups:get("Rock") :: Pickups.Item
-		sword.position = Vector3.new(-2, 0.33, -3)
-		rock.position = Vector3.new(2, 0.33, -3)
-		local body = Vector3.new(0, 0, -3.5)
-		local query =
-			{ origin = Vector3.new(0, 12, 16.5), direction = (Vector3.new(0, 0.33, -3) - Vector3.new(0, 12, 16.5)).Unit, body = body }
-		for _ = 1, 3 do
-			local target = pickups:findTarget(query)
-			T.check(target ~= nil and target.id == "Sword", "exact tie goes to the first item in Tuning order")
-		end
-		-- Within TieAngle the nearer item wins even with a slightly larger angle.
-		rock.position = Vector3.new(1.9, 0.33, -3)
-		query.direction = (Vector3.new(-0.02, 0.33, -3) - query.origin).Unit
-		local target = pickups:findTarget(query)
-		T.check(target ~= nil and target.id == "Rock", "near-tie goes to the nearer item")
-	end)
-	swordDef.AimHalfLength = savedHalf
-	T.check(ok, tostring(err))
+T.test("pickups: with two items under the crosshair the nearest along the ray wins, every time", function()
+	local pickups = Pickups.new(world)
+	local sword = pickups:get("Sword") :: Pickups.Item
+	local rock = pickups:get("Rock") :: Pickups.Item
+	local body = Vector3.new(0, 0, -3.5)
+	local origin = Vector3.new(0, 12, 16.5)
+	local far = Vector3.new(0, 0.125, -6)
+	sword.position = far
+	-- The rock on the same line of sight, nearer the camera.
+	local direction = (far - origin).Unit
+	rock.position = origin + direction * ((far - origin).Magnitude - 2)
+	local query = { origin = origin, direction = direction, body = body }
+	for _ = 1, 3 do
+		local target, reasons = pickups:findTarget(query)
+		T.check(target ~= nil and target.id == "Rock", "the nearer rock wins")
+		T.check(reasons.Sword == "another item is nearer the crosshair", "the sword's reason: " .. tostring(reasons.Sword))
+	end
+	-- An arena box between the camera and the item hides it.
+	rock.position = Vector3.new(0, 0.33, -1.9) -- just behind the crate, seen through it from low down
+	local low = Vector3.new(0, 0.6, 6)
+	local _, why = pickups:findTarget({ origin = low, direction = (rock.position - low).Unit, body = Vector3.new(0, 0, -4.5) })
+	T.check(why.Rock == "behind Crate", "hidden behind the crate: " .. tostring(why.Rock))
 end)
 
 T.test("pickups: reset reuses both items, restores their spawn transforms and empties the hand", function()

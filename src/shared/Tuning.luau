@@ -32,14 +32,17 @@ Tuning.Arena = {
 }
 
 Tuning.Rig = {
-	-- Sized so the whole robot is about 7.75 studs tall (the game's maximum avatar height is 8): the previous
-	-- 4.9-stud robot scaled by 1.5, with a longer torso (2.5) and slightly longer arms (1.4 per segment).
-	HipHeight = 3.6, -- pelvis above the average planted sole
+	-- Matches the Founder's saved rig Workspace.ShearForceRobotR15 (measured 2026-12-24): pelvis, torso and head
+	-- 0.48 higher than Pass 2 (about 8.15 studs standing tall), long arms, the feet set forward of the ankles. Its
+	-- legs stand nearly locked at 1.65 per segment; here they are 1.935 (x 1.173), so standing keeps the Pass 1-2
+	-- knee bend (hip-to-ankle 86% of reach) and the gait has room. Leg-scaled tuning followed by the same factor:
+	-- MaxCrouch, MaxStepReach, StepUpMax, StepDownMax, MaxLead, RecoveryReach; Body.CenterHeight rose 0.48.
+	HipHeight = 4.08, -- pelvis centre above the average planted sole (was 3.6)
 	-- Long enough that every foot the gait can plant is within reach once the pelvis settles a little (Legs.luau):
 	-- a foot is never dragged along the floor to stay attached.
-	ThighLength = 1.65,
-	ShinLength = 1.65,
-	MaxCrouch = 1.1, -- most the pelvis drops (studs) to keep the legs on their feet
+	ThighLength = 1.935, -- was 1.65
+	ShinLength = 1.935,
+	MaxCrouch = 1.29, -- most the pelvis drops (studs) to keep the legs on their feet
 	-- The stance frame (Legs.luau) the simulation and the view share. The crouch follows what the planted feet will
 	-- need over the next CrouchLookahead seconds and what the swing foot needs at its landing, dropping at most
 	-- CrouchDropRate studs/s and rising back at CrouchRiseSharpness (1/s); it drops at once only as a guard, when a
@@ -50,20 +53,23 @@ Tuning.Rig = {
 	CrouchRiseSharpness = 8,
 	StumbleCrouch = 0.25,
 	-- Knees bend forward over the foot and KneeOut of that toward their own side: never inward across the other leg.
-	KneeOut = 0.15,
+	KneeOut = 0.25, -- was 0.15: the longer thighs need more to keep the knees a leg's width apart
 	-- The hip-to-ankle distance never folds below this share of the leg: the knee does not collapse.
 	MinLegFold = 0.38,
 	StanceHalfWidth = 0.75, -- each hip's sideways offset from the body centre
 	FootSize = Vector3.new(0.98, 0.45, 1.5),
+	-- The foot's centre sits this far ahead of the ankle (toe out front, short heel), as drawn and as hit. The balance
+	-- footprint (Controller addFootprint) stays centred under the ankle, as Founder-approved in Pass 1.
+	FootForward = 0.31,
 	PelvisSize = Vector3.new(2.1, 0.75, 1.35),
 	TorsoSize = Vector3.new(2.7, 2.5, 1.65),
 	HeadSize = Vector3.new(1.5, 1.2, 1.5),
 	-- Each arm: shoulder -> upper arm -> elbow -> forearm -> wrist -> hand (see ArmChain.luau). Relaxed and upright,
-	-- the bottom of each hand hangs about 0.2 studs below the pelvis joint (measured in tests/spec/arms.spec.luau).
+	-- the bottom of each hand hangs about 0.8 studs below the pelvis joint (0.77 on the saved rig) (measured in tests/spec/arms.spec.luau).
 	ArmThickness = 0.6,
-	UpperArmLength = 1.1,
-	ForeArmLength = 1.0,
-	HandSize = Vector3.new(0.7, 0.75, 0.4), -- the hand hangs from the wrist along its long (Y) side
+	UpperArmLength = 1.4, -- was 1.1
+	ForeArmLength = 1.3, -- was 1.0
+	HandSize = Vector3.new(0.5, 0.75, 0.4), -- the hand hangs from the wrist along its long (Y) side (was 0.7 wide)
 	JointSize = 0.8, -- diameter of the shoulder and elbow joint caps
 	WristSize = 0.5, -- diameter of the wrist joint cap
 	LegThickness = 0.6,
@@ -71,7 +77,7 @@ Tuning.Rig = {
 	-- the legs, not the body, deal with anything lower than that (the crate top is 1.0).
 	BodyRadius = 1.4,
 	BodyClearance = 1.2,
-	BodyHeight = 7.7,
+	BodyHeight = 8.2, -- collider top: sole to head top standing (was 7.7)
 }
 
 Tuning.Posture = {
@@ -165,15 +171,15 @@ Tuning.Movement = {
 Tuning.Footing = {
 	StepTimeWalk = 0.22, -- swing duration at walk speed and below
 	StepTimeSprint = 0.15, -- swing duration at sprint speed
-	MaxStepReach = 2.6, -- planar distance from the hip (projected to landing time) a foot may land
-	StepUpMax = 1.95, -- highest step up onto a surface
-	StepDownMax = 2.4,
+	MaxStepReach = 3.05, -- planar distance from the hip (projected to landing time) a foot may land
+	StepUpMax = 2.29, -- highest step up onto a surface
+	StepDownMax = 2.8,
 	StepTrigger = 0.68, -- planted foot error from its ideal spot that starts a step while moving
 	SettleTrigger = 0.45, -- error that starts a tidy-up step while standing
 	-- Landing lead ahead of the projected hip, as a fraction of travel during the swing: a half centres the stance, so
 	-- a planted foot travels from as far ahead of its hip to as far behind it (within the comfortable reach).
 	StanceLead = 0.5,
-	MaxLead = 2.7,
+	MaxLead = 3.17,
 	-- A foot never lands closer to the body's centreline than this on the wrong side of it, so the legs do not
 	-- cross over when moving sideways or diagonally.
 	MinSideOffset = 0.45,
@@ -256,7 +262,7 @@ Tuning.Balance = {
 	-- StumbleMaxStepWait without one), so the recovery reads.
 	StumbleMinTime = 0.3,
 	StumbleMaxStepWait = 0.8,
-	RecoveryReach = 2.7, -- farthest from the hip (planar) a catch step may land (the leg's own reach also applies)
+	RecoveryReach = 3.17, -- farthest from the hip (planar) a catch step may land (the leg's own reach also applies)
 	-- Trips: a swing foot that hits a face below the top of an obstacle gives the torso an angular kick (rad/s).
 	TripMinSpeed = 17, -- below this a caught foot is a scuff
 	TripKickBase = 0.5,
@@ -275,7 +281,7 @@ Tuning.Balance = {
 -- compliant drive pushes it upright, but only as hard as the feet's support allows (a limited restoring torque);
 -- unheld braking and turning demand, trips and impacts push it.
 Tuning.Body = {
-	CenterHeight = 4.6, -- centre of mass above the soles (studs)
+	CenterHeight = 5.08, -- centre of mass above the soles (studs)
 	Gravity = 12, -- omega0^2 (1/s^2): a tipping body diverges at e^(omega0 t), omega0 = 3.5/s
 	DriveKp = 45, -- upright drive stiffness (1/s^2)
 	DriveKd = 12, -- and damping (1/s)
@@ -357,7 +363,7 @@ Tuning.Camera = {
 	-- shifted ShoulderRight to the robot's right and ShoulderUp above, and looks along the aim, so the robot (and
 	-- the item in its right hand) sits left of the centre reticle and the throw arc is in plain view.
 	Distance = 14,
-	Height = 5.2, -- pivot above the body base
+	Height = 5.68, -- pivot above the body base (raised with the 0.48 taller Pass 3 body)
 	ShoulderRight = 3.0,
 	ShoulderUp = 0.6,
 	MinPitch = -1.2,
@@ -394,10 +400,10 @@ Tuning.Pickups = {
 	-- The hand approaches an item at the item's own height: a probe of this radius is swept from the body centre
 	-- (at that height) to the item. Anything in the World in between (the crate, a wall) blocks the pickup.
 	ReachProbeRadius = 0.08,
-	-- Camera-centre targeting: the item's aim line must lie within this angle of the camera's centre ray.
-	AimCone = math.rad(11),
-	-- Candidates within this angle of each other are ordered by reach distance, then by their order below.
-	TieAngle = math.rad(0.5),
+	-- Crosshair targeting: the camera's centre ray must pass through the item's bounds grown by HoverPadding, within
+	-- HoverDistance, with nothing in the arena in front of it. Several under the crosshair: the nearest wins.
+	HoverPadding = 0.2,
+	HoverDistance = 60,
 	-- Throwing (ItemFlight). Hold the right mouse button to charge toward the item's MaxSpeed (per item below) and
 	-- release it to set the power (a quick click sets the quick toss, TossSpeed); the meter keeps it. Left click
 	-- throws at that power along an arc through the crosshair; right click again cancels.
@@ -495,6 +501,118 @@ Tuning.Pickups = {
 	},
 }
 
+-- Pass 3: sword swings (Swing.luau). Left mouse with the sword held and no throw pending: a tap (released before
+-- HoldThreshold) is the quick cut, a hold draws the committed cut and its release lets it go. Times are seconds on
+-- the fixed step. The blade sweeps a fan about a centre near the right shoulder, in a plane that turns with the aim
+-- (yaw) and pitches toward the crosshair's height (aim height); the aim is locked when the active window starts.
+-- Angles are measured in that plane from straight ahead, positive toward the robot's right (the windup side).
+Tuning.Swing = {
+	Item = "Sword", -- the only item that swings; the rock and an empty hand have no attack
+	HoldThreshold = 0.18, -- a press held this long becomes the committed cut
+	BlendIn = 0.08, -- the arm moves from the carry pose onto the swing path over this long after the press
+	-- The fan: its centre relative to the waist (right, up, forward in the attack frame) and the grip's radius.
+	Center = Vector3.new(1.3, 2.2, 0.3),
+	GripRadius = 1.15,
+	GuardAngle = math.rad(35), -- where a press starts drawing from and where recovery returns to
+	-- Aim height: the crosshair ray is read at StrikeReach studs ahead of the fan centre, and the plane pitches toward
+	-- that point, within these limits. The centre also rises or drops with the pitch.
+	StrikeReach = 4.5,
+	AimReach = 6.0, -- Phase 2: a crosshair hit this close ahead of the centre (about the tip's reach) is aimed at directly
+	MinAimAhead = 1.5, -- a hit nearer than this ahead is pitched toward as if this far (no near-vertical planes)
+	MaxPitchUp = math.rad(35),
+	MaxPitchDown = math.rad(75), -- deep enough for a low cut to reach the shins and, from its near face, the crate top
+	CenterRisePerPitch = 0.3, -- studs per radian of pitch
+	ElbowHint = Vector3.new(0.5, -0.8, -0.3), -- where the elbow points while swinging (right, up, forward)
+	HandUpNormal = 1.0, -- studs: share of the plane normal in the wrist direction, so the hand frame never flips
+	Quick = {
+		Windup = 0.10, -- from the release (the draw already started at the press)
+		Active = 0.12,
+		Recovery = 0.22,
+		WindupAngle = math.rad(85),
+		EndAngle = math.rad(-55),
+		Roll = math.rad(12), -- plane roll: the right side higher, a flat cut
+	},
+	Committed = {
+		Windup = 0.40, -- from the press: the full draw; a release before it completes the draw first
+		Active = 0.22,
+		Recovery = 0.42,
+		WindupAngle = math.rad(140), -- drawn back over the shoulder
+		EndAngle = math.rad(-65),
+		Roll = math.rad(38), -- a diagonal cut, high right to low left
+	},
+}
+
+-- Pass 3 Phase 2: the blade's contact test (Strike.luau). The cutting blade runs from BladeStart past the grip to the
+-- tip; it is sampled every SampleSpacing studs and each sample is swept as a BladeRadius sphere along the arc, in
+-- sub-steps of at most MaxSubAngle.
+Tuning.Strike = {
+	BladeStart = 0.55, -- studs from the grip: the hilt and guard before this do not cut
+	SampleSpacing = 0.25,
+	BladeRadius = 0.1, -- about half the blade's width across its flat
+	MaxSubAngle = math.rad(3),
+	-- Clean or glancing: the bite is measured BiteDistance further along the arc at the contact point.
+	BiteDistance = 0.3,
+	CleanBite = 0.45, -- studs of blade inside the region (an arm or leg is 0.6 thick)
+	CleanEdge = 0.7, -- the leading edge within about 45 degrees of the blade's motion
+	-- Feedback: the impact marker and label.
+	CueTime = 1.2,
+}
+
+-- Pass 3 Phase 3: component damage and break rules (Damage.luau), the same for the practice target and (Phase 4)
+-- the player. A region breaks once its damage reaches its threshold. One swing damages at most the one region its
+-- blade met first. A glance deals Glance whatever the cut; a clean cut deals by kind. Head or torso loss ends the
+-- fight; a broken arm or leg leaves the rest in play.
+Tuning.Damage = {
+	Thresholds = { Head = 2, Torso = 3, LeftArm = 3, RightArm = 3, LeftLeg = 4, RightLeg = 4 },
+	Glance = 1,
+	Clean = { Quick = 2, Committed = 3 },
+	Vital = { Head = true, Torso = true }, -- losing one ends the fight
+	-- Feedback (TargetView): the parts darken and scorch with damage; a break sheds them as debris.
+	DebrisTime = 2.5, -- seconds a broken part tumbles and lies before fading
+}
+
+-- Pass 3 Phase 4: player injuries (PlayerInjury.luau, the one-legged and legless paths in Controller.luau). The
+-- player takes the same damage and break rules as the target (Tuning.Damage).
+Tuning.Injury = {
+	-- One leg: the robot hops. The foot stays planted at least HopStance seconds, then hops HopTime to a landing under
+	-- the body (HopSideOffset toward its own side, HopLead of the travel during the hop ahead, plus where the torso is
+	-- falling), lifting the body HopBodyLift at mid-hop. Top speed HopSpeed; in the air only HopAirControl of the
+	-- usual control steers. Standing, it hops only to correct a foot more than HopTrigger from where it should be.
+	HopSpeed = 6,
+	HopTime = 0.3,
+	HopStance = 0.1,
+	HopTrigger = 0.3,
+	HopSideOffset = 0.25,
+	HopLead = 0.5, -- share of the stance travel the foot lands ahead
+	HopBalanceGain = 0.6,
+	HopBodyLift = 0.35,
+	HopCrouch = 0.3, -- the standing leg's bend (studs of crouch) between hops
+	HopAirControl = 0.35,
+	-- No legs: the pelvis rests on the ground and the arms drag the body (CrawlSpeed, CrawlControl of the usual
+	-- control), the torso bent forward CrawlTilt radians. The body collides from CrawlClearance above the ground, so
+	-- the crate blocks it.
+	CrawlSpeed = 3,
+	CrawlControl = 0.5,
+	CrawlTilt = 0.55,
+	CrawlClearance = 0.15,
+	-- Throws: with no legs only light throws (power capped at LightThrowCap of the full charge).
+	LightThrowCap = 0.35,
+	-- The F3-only debug control: 1-6 pick a player component (Tuning.Damage regions in PracticeTarget.REGIONS
+	-- order), Z, X and C apply a glance, a clean quick cut and a clean committed cut to it.
+	DebugSelect = { "One", "Two", "Three", "Four", "Five", "Six" },
+	DebugGlance = "Z",
+	DebugQuick = "X",
+	DebugCommitted = "C",
+}
+
+-- Pass 3: the stationary practice robot (PracticeTarget.luau). Just past the crate's far face, facing the spawn, so a
+-- low cut from the near side meets the crate first. It is not in the World: nothing collides with it. Position is planar:
+-- the robot stands on the arena's ground there, wherever the arena sits in the place.
+Tuning.Practice = {
+	Position = Vector3.new(0, 0, -3.0),
+	Facing = Vector3.new(0, 0, 1),
+}
+
 Tuning.Bindings = {
 	-- Keyboard and mouse only. Names are Enum.KeyCode members.
 	MoveUp = "W",
@@ -508,7 +626,7 @@ Tuning.Bindings = {
 	CursorToggle = "M",
 	PickUp = "E", -- Pass 2: pick up the targeted item
 	PowerThrow = "MouseRightButton", -- Pass 2: hold to charge, release to set the power; press again to cancel it
-	Throw = "MouseLeftButton", -- Pass 2: throw the held item at the set power
+	Throw = "MouseLeftButton", -- Pass 2: throw the held item at the set power; Pass 3: otherwise cut with the sword
 	ViewToggle = "Q", -- Pass 2: first person or the shoulder view
 }
 

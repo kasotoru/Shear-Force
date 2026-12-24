@@ -54,7 +54,7 @@ export type Query = {
 
 export type Target = {
 	id: string,
-	angle: number, -- radians between the camera centre ray and the item's nearest aim point
+	angle: number, -- unused since crosshair hover targeting (always 0); kept for the debug display
 	reach: number, -- planar studs from the body centre to the item's nearest point
 	point: Vector3, -- the point the hand reaches for
 }
@@ -73,11 +73,10 @@ export type Pickups = typeof(setmetatable(
 		throwMode: ThrowMode,
 		throwHeld: number, -- seconds the power key has been held while Charging (fixed-step time)
 		setCharge: number, -- the charge kept while Set
+		chargeCap: number, -- Phase 4: the most charge a throw can have (1, or less for light throws when legless)
 	},
 	Pickups
 ))
-
-local AIM_SAMPLES = 24 -- points along a long item's aim segment
 
 function Pickups.defs(): { ItemDef }
 	return Settings.Items
@@ -102,7 +101,7 @@ end
 -- `available` lists the ids whose assets exist in the place (all items when omitted). Missing assets have no item.
 function Pickups.new(world: World.World, available: { string }?): Pickups
 	local self = setmetatable(
-		{ world = world, items = {}, byId = {}, held = nil, throwMode = "Idle" :: ThrowMode, throwHeld = 0, setCharge = 0 },
+		{ world = world, items = {}, byId = {}, held = nil, throwMode = "Idle" :: ThrowMode, throwHeld = 0, setCharge = 0, chargeCap = 1 },
 		Pickups
 	)
 	for order, def in Settings.Items do
@@ -187,28 +186,6 @@ local function nearestPlanar(a: Vector3, b: Vector3, body: Vector3): Vector3
 	return a:Lerp(b, s)
 end
 
--- Smallest angle between the ray and the direction to any point of segment a-b (sampled), or nil if the whole
--- segment is behind the ray's origin.
-local function aimAngle(origin: Vector3, direction: Vector3, a: Vector3, b: Vector3): number?
-	local best: number? = nil
-	local samples = if (b - a).Magnitude < 1e-6 then 0 else AIM_SAMPLES
-	for i = 0, samples do
-		local p = if samples == 0 then a else a:Lerp(b, i / samples)
-		local to = p - origin
-		local distance = to.Magnitude
-		if distance > 1e-6 then
-			local cosine = math.clamp(to:Dot(direction) / distance, -1, 1)
-			if cosine > 0 then
-				local angle = math.acos(cosine)
-				if best == nil or angle < (best :: number) then
-					best = angle
-				end
-			end
-		end
-	end
-	return best
-end
-
 -- Whether a grounded item can be picked up from `body`, ignoring aim. Returns the reach point and distance, or nil
 -- and the reason ("not resting", "out of reach", "too high", "too low", "blocked by <box>").
 function Pickups.reachable(self: Pickups, item: Item, body: Vector3): (Vector3?, number, string)
@@ -238,52 +215,81 @@ function Pickups.reachable(self: Pickups, item: Item, body: Vector3): (Vector3?,
 	return point, reach, ""
 end
 
--- The item the camera's centre aim selects: grounded, within reach and unobstructed, inside the aim cone. The
--- smallest aim angle wins; candidates within TieAngle of it go by reach distance, then by item order. The second
--- result maps every item id to why it was not selected ("" for the target), for the debug display and the specs.
+-- The item's hover box: its recorded bounds (Bounds) around the pivot along its own axes, grown by HoverPadding.
+function Pickups.hoverBox(item: Item): (Vector3, { Vector3 }, { number })
+	local back = item.right:Cross(item.up)
+	local half = item.def.Bounds * 0.5
+	local pad = Settings.HoverPadding
+	return item.position, { item.right, item.up, back }, { half.X + pad, half.Y + pad, half.Z + pad }
+end
+
+-- Distance along the ray (unit `direction`) to where it enters the item's hover box, or nil when it misses within
+-- HoverDistance. A ray starting inside the box counts as 0.
+function Pickups.rayHit(item: Item, origin: Vector3, direction: Vector3): number?
+	local center, axes, halves = Pickups.hoverBox(item)
+	local d = origin - center
+	local tEnter, tExit = 0, Settings.HoverDistance
+	for i = 1, 3 do
+		local axis = axes[i]
+		local p, v = d:Dot(axis), direction:Dot(axis)
+		local h = halves[i]
+		if math.abs(v) < 1e-12 then
+			if p < -h or p > h then
+				return nil
+			end
+		else
+			local t1, t2 = (-h - p) / v, (h - p) / v
+			if t1 > t2 then
+				t1, t2 = t2, t1
+			end
+			tEnter = math.max(tEnter, t1)
+			tExit = math.min(tExit, t2)
+			if tEnter > tExit then
+				return nil
+			end
+		end
+	end
+	return tEnter
+end
+
+-- The item under the crosshair: the camera's centre ray must pass through the item's own hover box (its bounds plus
+-- HoverPadding) with nothing in the arena in front of it, and the item must be grounded, within reach and not
+-- blocked from the body. Several under the crosshair: the nearest along the ray, then item order. The second result
+-- maps every item id to why it was not selected ("" for the target), for the debug display and the specs.
 function Pickups.findTarget(self: Pickups, query: Query): (Target?, { [string]: string })
 	local reasons: { [string]: string } = {}
 	local direction = if query.direction.Magnitude > 1e-9 then query.direction.Unit else Vector3.new(0, 0, -1)
-	local candidates: { Candidate } = {}
+	local best: Candidate? = nil
+	local bestDistance = math.huge
 	for _, item in self.items do
 		local point, reach, why = self:reachable(item, query.body)
 		if point == nil then
 			reasons[item.id] = why
 		else
-			local a, b = Pickups.aimSegment(item)
-			local angle = aimAngle(query.origin, direction, a, b)
-			if angle == nil or angle > Settings.AimCone then
-				reasons[item.id] = "not aimed at"
+			local distance = Pickups.rayHit(item, query.origin, direction)
+			if distance == nil then
+				reasons[item.id] = "not under the crosshair"
 			else
-				table.insert(candidates, { item = item, angle = angle, reach = reach, point = point })
+				local entry = query.origin + direction * distance
+				local hit = if distance > 1e-6 then self.world:sweep(query.origin, entry, 0) else nil
+				if hit ~= nil and hit.t < 1 - 1e-6 then
+					reasons[item.id] = "behind " .. hit.box.name
+				else
+					reasons[item.id] = "another item is nearer the crosshair"
+					if distance < bestDistance - 1e-6 then
+						best = { item = item, angle = 0, reach = reach, point = point }
+						bestDistance = distance
+					end
+				end
 			end
 		end
 	end
-	if #candidates == 0 then
+	if best == nil then
 		return nil, reasons
 	end
-	local bestAngle = math.huge
-	for _, candidate in candidates do
-		bestAngle = math.min(bestAngle, candidate.angle)
-	end
-	local best: Candidate? = nil
-	for _, candidate in candidates do
-		if candidate.angle <= bestAngle + Settings.TieAngle then
-			local current = best
-			if
-				current == nil
-				or candidate.reach < current.reach - 1e-6
-				or (math.abs(candidate.reach - current.reach) <= 1e-6 and candidate.item.order < current.item.order)
-			then
-				best = candidate
-			end
-		end
-	end
-	local chosen = assert(best, "a candidate")
-	for _, candidate in candidates do
-		reasons[candidate.item.id] = if candidate == chosen then "" else "another item is closer to the aim"
-	end
-	return { id = chosen.item.id, angle = chosen.angle, reach = chosen.reach, point = chosen.point }, reasons
+	local chosen = best :: Candidate
+	reasons[chosen.item.id] = ""
+	return { id = chosen.item.id, angle = 0, reach = chosen.reach, point = chosen.point }, reasons
 end
 
 -- Take a grounded item into the right hand. Refused, changing nothing, when the hand is already full or the item is
@@ -341,9 +347,9 @@ function Pickups.charge(self: Pickups): number
 		return 0
 	end
 	if self.throwMode == "Set" then
-		return self.setCharge
+		return math.min(self.setCharge, self.chargeCap)
 	end
-	return ItemFlight.chargeOf(item.def, self.throwHeld)
+	return math.min(ItemFlight.chargeOf(item.def, self.throwHeld), self.chargeCap)
 end
 
 -- Whether a throw is pending (Charging or Set) with an item in hand: the meter and the preview show.

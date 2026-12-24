@@ -260,7 +260,13 @@ function RobotR15.build(source: Model?, parent: Instance, at: Vector3): Model
 			RobotR15.boneFrame(kneePoint, anklePoint, forward),
 			sourcePart("LowerLeg")
 		)
-		local foot = newPart(model, side .. "Foot", Rig.FootSize, CFrame.new(x, at.Y + Rig.FootSize.Y * 0.5, at.Z), sourcePart("Foot"))
+		local foot = newPart(
+			model,
+			side .. "Foot",
+			Rig.FootSize,
+			CFrame.new(x, at.Y + Rig.FootSize.Y * 0.5, at.Z - Rig.FootForward), -- the rig faces -Z: the toe out front
+			sourcePart("Foot")
+		)
 		noCollide(lower, upperLeg)
 		noCollide(lower, foot)
 		joint(lower, upperLeg, side .. "Hip", hipPoint)

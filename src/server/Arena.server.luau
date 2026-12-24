@@ -97,6 +97,24 @@ for _, def in Pickups.defs() do
 	if asset == nil then
 		warn(PickupAssets.diagnostic(def, why))
 	else
+		-- One asset per item: extra copies in the Workspace would sit there undriven (seen as a second item that
+		-- cannot be picked up), so for this session they are moved to ServerStorage. The saved place is not changed.
+		local extra = PickupAssets.duplicates(def, workspace, asset)
+		if #extra > 0 then
+			local holding = game:GetService("ServerStorage"):FindFirstChild("ShearForceDuplicateAssets")
+			if holding == nil then
+				holding = Instance.new("Folder")
+				holding.Name = "ShearForceDuplicateAssets"
+				holding.Parent = game:GetService("ServerStorage")
+			end
+			for _, copy in extra do
+				copy.Parent = holding
+			end
+			warn(
+				`[ShearForce] {#extra + 1} copies of Workspace.{def.Asset} in the place; using one and setting aside `
+					.. `{#extra} for this session. Delete the extra copy from the place and save.`
+			)
+		end
 		PickupAssets.makeInert(asset)
 		asset:PivotTo(PickupAssets.poseCFrame(Pickups.spawnPose(pickupWorld, def)))
 	end

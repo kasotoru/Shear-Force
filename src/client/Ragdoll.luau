@@ -135,7 +135,7 @@ local function buildJoints(): { Joint }
 			side .. "Shin",
 			CFrame.new(0, 0, -Rig.ShinLength * 0.5),
 			side .. "Foot",
-			CFrame.new(0, Rig.FootSize.Y * 0.5, 0),
+			CFrame.new(0, Rig.FootSize.Y * 0.5, Rig.FootForward), -- the ankle: top of the foot, behind its centre
 			false,
 			Settings.AnkleAngle
 		)
@@ -156,16 +156,19 @@ end
 
 -- Snap `parts` to `pose`, join and release them. `velocity` is the body's planar velocity and `omega` its angular
 -- velocity about `pivot` (the support point), so every part starts with the velocity a rigid body would have.
--- Returns everything it created, for stop().
+-- Returns everything it created, for stop(). `excluded` (Pass 3 Phase 4) names broken parts: they stay anchored and
+-- out of the simulation (hidden by the view), and no joint or rider weld touches them.
 function Ragdoll.start(
 	parts: { [string]: BasePart },
 	pose: { [string]: CFrame },
 	pivot: Vector3,
 	velocity: Vector3,
 	omega: Vector3,
-	frames: { [string]: CFrame }?
+	frames: { [string]: CFrame }?,
+	excluded: { [string]: boolean }?
 ): { Instance }
 	local created: { Instance } = {}
+	local gone = excluded or {}
 	-- `frames[name]` turns the pose's frame for a part into the part's own (the R15 legs run along Y, the pose's along Z).
 	local function frameOf(name: string): CFrame
 		return if frames then frames[name] or CFrame.identity else CFrame.identity
@@ -179,12 +182,18 @@ function Ragdoll.start(
 
 	local physical = PhysicalProperties.new(Settings.Density, Settings.Friction, Settings.Elasticity, 1, 1)
 	for _, name in BODY do
+		if gone[name] then
+			continue
+		end
 		local part = parts[name]
 		part.CanCollide = true
 		part.Massless = false
 		part.CustomPhysicalProperties = physical
 	end
 	for name, hostName in RIDERS do
+		if gone[name] or gone[hostName] then
+			continue
+		end
 		local part = parts[name]
 		part.CanCollide = false
 		part.Massless = true
@@ -197,6 +206,9 @@ function Ragdoll.start(
 	end
 
 	for _, joint in JOINTS do
+		if gone[joint.a] or gone[joint.b] then
+			continue
+		end
 		local partA, partB = parts[joint.a], parts[joint.b]
 		local attachmentA = attachment(partA, joint.name .. "A", frameOf(joint.a):Inverse() * joint.offsetA, created)
 		local attachmentB = attachment(partB, joint.name .. "B", frameOf(joint.b):Inverse() * joint.offsetB, created)
@@ -235,12 +247,19 @@ function Ragdoll.start(
 	end
 
 	for _, name in BODY do
-		parts[name].Anchored = false
+		if not gone[name] then
+			parts[name].Anchored = false
+		end
 	end
-	for name in RIDERS do
-		parts[name].Anchored = false
+	for name, hostName in RIDERS do
+		if not gone[name] and not gone[hostName] then
+			parts[name].Anchored = false
+		end
 	end
 	for _, name in BODY do
+		if gone[name] then
+			continue
+		end
 		local part = parts[name]
 		part.AssemblyLinearVelocity = velocity + omega:Cross(part.Position - pivot)
 		part.AssemblyAngularVelocity = omega
@@ -267,6 +286,7 @@ end
 function Ragdoll.sample(parts: { [string]: BasePart }): (Vector3, number)
 	local speed = 0
 	for _, name in { "Pelvis", "Torso", "Head" } do
+		-- A broken (anchored, excluded) head reads 0 and does not hold the body awake.
 		speed = math.max(speed, parts[name].AssemblyLinearVelocity.Magnitude)
 	end
 	return parts.Pelvis.Position, speed

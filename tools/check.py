@@ -45,6 +45,11 @@ EXPECTED_WIRING = {
     "ReplicatedStorage/ShearForce/Pickups": "ModuleScript",
     "ReplicatedStorage/ShearForce/PickupAssets": "ModuleScript",
     "ReplicatedStorage/ShearForce/ItemFlight": "ModuleScript",
+    "ReplicatedStorage/ShearForce/Swing": "ModuleScript",
+    "ReplicatedStorage/ShearForce/Damage": "ModuleScript",
+    "ReplicatedStorage/ShearForce/PlayerInjury": "ModuleScript",
+    "ReplicatedStorage/ShearForce/Strike": "ModuleScript",
+    "ReplicatedStorage/ShearForce/PracticeTarget": "ModuleScript",
     "ServerScriptService/ShearForce/Arena": "Script",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/Main": "LocalScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/Input": "ModuleScript",
@@ -54,6 +59,8 @@ EXPECTED_WIRING = {
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/DebugView": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/PickupView": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/ThrowView": "ModuleScript",
+    "StarterPlayer/StarterPlayerScripts/ShearForceClient/TargetView": "ModuleScript",
+    "StarterPlayer/StarterPlayerScripts/ShearForceClient/StrikeView": "ModuleScript",
 }
 
 results = []

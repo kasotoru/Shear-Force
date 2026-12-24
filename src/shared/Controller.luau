@@ -30,6 +30,7 @@ local Rig = Tuning.Rig
 local Ragdoll = Tuning.Ragdoll
 local FootTuning = Tuning.Footing
 local Body = Tuning.Body
+local Injury = Tuning.Injury
 
 local ZERO = Vector3.new(0, 0, 0)
 local UP = Vector3.new(0, 1, 0)
@@ -148,6 +149,11 @@ export type State = {
 	lastNotice: string, -- last rejected request (e.g. get-up blocked)
 	events: { Event },
 	counters: Counters,
+	-- Pass 3 Phase 4: injuries. legMissing[i] for feet[i] (1 left, 2 right): a missing leg never plants, counts as
+	-- support or steps; with one leg the robot hops, with none it crawls (stepInjured). `destroyed` (head or torso
+	-- lost) ends the attempt: the robot falls and only R brings it back.
+	legMissing: { boolean },
+	destroyed: string?,
 }
 
 local Controller = {}
@@ -268,6 +274,8 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		lastNotice = "",
 		events = {},
 		counters = newCounters(),
+		legMissing = { false, false },
+		destroyed = nil,
 	}
 end
 
@@ -1200,6 +1208,8 @@ end
 -- ---------------------------------------------------------------------------------------------------------
 -- Upright / Stumble step
 
+local stepInjured: (self: Controller, input: Input, dt: number) -> ()
+
 local function stepOnFeet(self: Controller, input: Input, dt: number)
 	local state = self.state
 	local stumbling = state.mode == "Stumble"
@@ -1499,6 +1509,303 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 end
 
 -- ---------------------------------------------------------------------------------------------------------
+-- Injured legs (Pass 3 Phase 4)
+
+local function legCount(state: State): number
+	return (if state.legMissing[1] then 0 else 1) + (if state.legMissing[2] then 0 else 1)
+end
+
+-- The index of the one remaining leg's foot, or nil (both or neither).
+local function soleLeg(state: State): number?
+	if state.legMissing[1] == state.legMissing[2] then
+		return nil
+	end
+	return if state.legMissing[1] then 2 else 1
+end
+
+-- Where a one-legged hop lands if it leaves now and flies `flight` seconds: under the body (a little toward the leg's
+-- own side) where the hips will be, a share of the travel ahead, and toward where the torso is falling.
+local function hopLanding(self: Controller, foot: Footing.Foot, flight: number): (Vector3?, string?)
+	local state = self.state
+	-- The hips at landing, from the speed and the push this tick (a first hop from rest is already speeding up).
+	local velocity = state.velocity + state.push * flight
+	if velocity.Magnitude > Injury.HopSpeed then
+		velocity = velocity.Unit * Injury.HopSpeed
+	end
+	local centre = state.position + (state.velocity + velocity) * (0.5 * flight)
+	local right = Footing.right(state.facing)
+	-- Land a share of the stance's travel ahead, so the body passes over the foot while it is down.
+	local desired = centre + right * (foot.sideSign * Injury.HopSideOffset) + velocity * (Injury.HopStance * Injury.HopLead)
+	desired += planar(TorsoBody.capture(state.tilt, state.tiltRate)) * Injury.HopBalanceGain
+	local hip = Footing.hipAnchor(centre, state.facing, foot.sideSign)
+	local query = landingQuery(state, desired, hip, FootTuning.MaxStepReach)
+	query.shorten = true
+	query.preferHigher = false
+	return Footing.findLanding(self.world, query)
+end
+
+-- A standing one-legged stance: the remaining foot under the body, so the torso stands over it.
+function Controller.placeOneLegStance(self: Controller)
+	local state = self.state
+	local index = soleLeg(state)
+	if index == nil then
+		return
+	end
+	local foot = state.feet[index]
+	if foot.state ~= "Planted" then
+		return
+	end
+	local spot = state.position + Footing.right(state.facing) * (foot.sideSign * Injury.HopSideOffset)
+	local y = self.world:groundAt(spot.X, spot.Z, state.position.Y + FootTuning.StepUpMax)
+	if y ~= nil and math.abs(y - state.position.Y) <= FootTuning.FlatTolerance then
+		foot.position = Vector3.new(spot.X, y, spot.Z)
+		foot.target = foot.position
+		foot.facing = state.facing
+	end
+end
+
+-- Remove or restore legs (true = the leg is there). A leg that goes mid-step is simply gone: its foot stops where it
+-- is (drawn nowhere, never support); the other leg carries on with its own swing, or hops next.
+function Controller.setLegs(self: Controller, left: boolean, right: boolean)
+	local state = self.state
+	local before = legCount(state)
+	state.legMissing = { not left, not right }
+	for index, foot in state.feet do
+		if state.legMissing[index] then
+			foot.state = "Planted"
+			foot.target = foot.position
+		elseif foot.state == "Recovering" then
+			foot.state = "Stepping"
+		end
+	end
+	local after = legCount(state)
+	state.balance.planted = math.min(state.balance.planted, after) -- a missing leg's foot is no contact from now on
+	if after ~= before then
+		pushEvent(state, "injury", string.format("legs %d -> %d", before, after))
+	end
+end
+
+function Controller.legCount(self: Controller): number
+	return legCount(self.state)
+end
+
+-- Head or torso lost: the attempt ends. On the feet the robot goes down; it cannot get up again until R.
+function Controller.destroy(self: Controller, reason: string)
+	local state = self.state
+	if state.destroyed then
+		return
+	end
+	state.destroyed = reason
+	pushEvent(state, "destroyed", reason)
+	if state.mode == "Upright" or state.mode == "Stumble" then
+		if state.tilt.Magnitude < 0.2 then
+			-- Topple from wherever it is leaning (forward if it stands straight).
+			state.tilt = state.tilt + state.facing * 0.2
+		end
+		enterFall(self, "destroyed: " .. reason)
+	end
+end
+
+-- One tick on one leg (hopping) or none (crawling). Mode stays Upright: there are no catch steps, a stumble in
+-- progress eases out, and a fall comes only from the torso tipping past what the one foot can hold.
+function stepInjured(self: Controller, input: Input, dt: number)
+	local state = self.state
+	local legs = legCount(state)
+	local index = soleLeg(state)
+	local foot = if index then state.feet[index] else nil
+	if state.mode == "Stumble" then
+		state.mode = "Upright"
+		pushEvent(state, "recovered", "no catch steps without both legs")
+	end
+	state.stumbleBlend = math.max(0, state.stumbleBlend - dt / Balance.StumbleBlendOut)
+	local move = input.move
+	if move.Magnitude > 1 then
+		move = move.Unit
+	end
+	local hasInput = move.Magnitude > 1e-3
+	local top = if legs == 1 then Injury.HopSpeed else Injury.CrawlSpeed
+	local desired = planar(move) * top
+	for _ = 1, 2 do
+		for _, wall in state.walls do
+			local into = desired:Dot(wall.normal)
+			if into < 0 then
+				desired -= wall.normal * into
+			end
+		end
+	end
+	state.intentTime = if hasInput then state.intentTime + dt else 0
+	local previousVelocity = state.velocity
+
+	-- Support: the one foot while it is planted and in reach; in a hop its landing, as support about to arrive.
+	local planted = foot ~= nil and foot.state == "Planted"
+	local inReach = foot ~= nil and (not planted or contactValid(state, foot))
+	state.supported = legs == 0 or inReach
+	state.support = if state.supported then 1 else Movement.UnsupportedControl
+	local control = if legs == 0 then Injury.CrawlControl elseif planted then 1 else Injury.HopAirControl
+	control *= state.support
+	local result = Locomotion.step(state.velocity, desired, dt, control)
+	state.velocity = result.velocity
+	state.push = planar(result.requested)
+	local rawAccel = (state.velocity - previousVelocity) / dt
+	if rawAccel.Magnitude > 3 * Movement.Acceleration then
+		rawAccel = rawAccel.Unit * (3 * Movement.Acceleration)
+	end
+	state.accel = state.accel:Lerp(rawAccel, 1 - math.exp(-FootTuning.AccelSmoothing * dt))
+	state.demand = state.demand:Lerp(state.push, 1 - math.exp(-FootTuning.AccelSmoothing * dt))
+
+	-- Torso.
+	local info = state.balance
+	local hull: TorsoBody.Support = nil
+	if legs == 0 then
+		state.tilt, state.tiltRate = state.facing * Injury.CrawlTilt, ZERO
+	elseif foot then
+		local points = {}
+		if planted then
+			if inReach then
+				addFootprint(points, foot.position, foot.facing, state.position)
+			end
+		else
+			-- In a hop: the landing, about to arrive, where it will be relative to the hips when it lands.
+			local remaining = math.max(0, foot.duration - foot.elapsed)
+			addFootprint(points, foot.target, foot.targetFacing, state.position + state.velocity * remaining)
+		end
+		hull = if #points > 0 then TorsoBody.hull(points) else nil
+		local push = ZERO
+		if not state.supported then
+			push = travelDirection(state) * Body.UnsupportedTip
+			disrupt(state, "ground", "no planted foot within reach")
+		end
+		state.tilt, state.tiltRate = TorsoBody.stepSupported(state.tilt, state.tiltRate, hull, push, dt)
+		state.tilt, state.tiltRate = planar(state.tilt), planar(state.tiltRate)
+	end
+	state.lean = state.tilt / Balance.TorsoPitchPerLean
+	info.planted = if planted and inReach then 1 else 0
+	info.room = 0
+	info.outside = if hull then TorsoBody.outside(hull, TorsoBody.centerOffset(state.tilt)) else 0
+	info.capturePoint = state.position + planar(TorsoBody.capture(state.tilt, state.tiltRate))
+	info.tilt = state.tilt.Magnitude
+	info.tiltRate = state.tiltRate.Magnitude
+	info.comVelocity = state.velocity
+	info.catchViable, info.catchReason, info.inevitable = true, "", false
+	info.catchPoint, info.bestLanding = nil, nil
+	info.catchOutcome = if legs == 0 then "crawling" else "hopping"
+
+	-- Facing (the walking turn rate: a hop or a crawl is never fast).
+	state.facing, state.turnRate = Locomotion.turnSpring(
+		state.facing,
+		if input.aim ~= nil and input.aim.Magnitude > 1e-3 then input.aim elseif hasInput then move else nil,
+		state.turnRate,
+		Movement.FacingTurnRateWalk,
+		Movement.FacingTurnAccelWalk,
+		Movement.FacingTurnStiffness,
+		dt
+	)
+	state.bank += (0 - state.bank) * (1 - math.exp(-Movement.BankSharpness * dt))
+
+	-- Body: slides along walls; crawling it is low enough that the crate stops it.
+	local clearance = if legs == 0 then Injury.CrawlClearance else Rig.BodyClearance
+	local nextPosition = state.position + state.velocity * dt
+	local corrected, normal =
+		self.world:pushOut(nextPosition, Rig.BodyRadius, state.position.Y + clearance, state.position.Y + Rig.BodyHeight)
+	for wallIndex = #state.walls, 1, -1 do
+		local wall = state.walls[wallIndex]
+		wall.age += dt
+		if wall.age > WALL_MEMORY then
+			table.remove(state.walls, wallIndex)
+		end
+	end
+	if normal.Magnitude > 1e-4 then
+		local n = normal.Unit
+		local flat = planar(n)
+		if flat.Magnitude > 1e-4 then
+			rememberWall(state, flat.Unit)
+		end
+		local into = -state.velocity:Dot(n)
+		if into > 0 then
+			state.velocity += n * into
+		end
+	end
+	state.position = Vector3.new(corrected.X, state.position.Y, corrected.Z)
+
+	-- The foot: a hop in flight carries on; a planted foot hops once it has stood HopStance, while moving or when it
+	-- is too far from where it should be under the body.
+	local lift = 0
+	if foot then
+		if foot.state ~= "Planted" then
+			local event = Footing.advance(self.world, foot, dt)
+			if event then
+				if event.kind == "caught" then
+					state.tiltRate += travelDirection(state) * Balance.ScuffKick
+					state.counters.scuffs += 1
+					pushEvent(state, "scuff", "hopping foot bumped " .. (if event.box then event.box.name else "an obstacle"))
+				else
+					state.lastLandTime = state.time
+				end
+			end
+			if (foot.state :: Footing.FootState) ~= "Planted" then -- it may just have landed
+				lift = Injury.HopBodyLift * math.sin(math.pi * math.clamp(foot.elapsed / math.max(foot.duration, 1e-6), 0, 1))
+			end
+		elseif state.time - state.lastLandTime >= Injury.HopStance then
+			local moving = hasInput or state.velocity.Magnitude > 0.5
+			local under = state.position + Footing.right(state.facing) * (foot.sideSign * Injury.HopSideOffset)
+			local off = Footing.planarDistance(foot.position, under)
+			if moving or off > Injury.HopTrigger or not inReach then
+				local landing, reason = hopLanding(self, foot, Injury.HopTime)
+				if landing == nil then
+					disrupt(state, "ground", "no foothold for the hop (" .. (reason or "?") .. ")")
+				elseif
+					Footing.planarDistance(landing, foot.position) > 0.1
+					or Footing.facingError(foot.facing, state.facing) > FootTuning.YawTolerance
+				then
+					Footing.startSwing(self.world, foot, landing, Injury.HopTime, false, state.facing)
+					state.nextPlant = landing
+					state.counters.steps += 1
+				end
+			end
+		end
+	end
+
+	-- Height: the foot's surface (hopping) or the ground under the body (crawling), and the stance frame's crouch.
+	local targetY: number? = nil
+	if legs == 0 then
+		targetY = self.world:groundAt(state.position.X, state.position.Z, state.position.Y + 0.5)
+	elseif foot and foot.state == "Planted" then
+		targetY = foot.position.Y
+	end
+	if targetY then
+		local y = state.position.Y + (targetY - state.position.Y) * (1 - math.exp(-BODY_HEIGHT_SHARPNESS * dt))
+		state.position = Vector3.new(state.position.X, y, state.position.Z)
+	end
+	local crouchTarget: number
+	if legs == 0 or foot == nil then
+		crouchTarget = Rig.HipHeight - Rig.PelvisSize.Y * 0.5
+	else
+		local hip = Footing.hipAnchor(state.position, state.facing, foot.sideSign)
+		local needed = Legs.requiredCrouch(state.position.Y, hip, foot.position)
+		crouchTarget = math.max(Injury.HopCrouch - lift, needed)
+	end
+	-- Into a crawl the body drops at twice the stance frame's rate (no snap); a hop lifts it at once.
+	if crouchTarget > state.crouch then
+		state.crouch = math.min(crouchTarget, state.crouch + Rig.CrouchDropRate * 2 * dt)
+	else
+		state.crouch = crouchTarget
+	end
+
+	-- A fall only when the torso is tipped past what the one foot (or its landing) can bring back.
+	if legs == 1 then
+		local tilt = state.tilt.Magnitude
+		local support = hull
+		local arrested = TorsoBody.arrestsWith(state.tilt, state.tiltRate, function()
+			return support
+		end, ZERO)
+		info.arrested = arrested
+		if tilt >= Body.HardFallTilt or (tilt >= Balance.MinFallTilt and not arrested) then
+			enterFall(self, "one leg: the torso tipped past what the foot can hold")
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------------------------------------
 -- Fallen / GettingUp
 
 local function findStandSpot(self: Controller, fall: FallState): (Vector3?, number?)
@@ -1613,6 +1920,10 @@ local function stepFallen(self: Controller, dt: number)
 
 	if self.recoverRequested then
 		self.recoverRequested = false
+		if state.destroyed then
+			state.lastNotice = "destroyed (" .. (state.destroyed :: string) .. "): press R to reset"
+			return
+		end
 		if not fall.settled or fall.timeDown < Fall.MinDownTime then
 			state.lastNotice = "too soon to stand"
 			return
@@ -1656,7 +1967,12 @@ local function stepGettingUp(self: Controller, dt: number)
 		fresh.disruption = state.disruption
 		fresh.balance.catchOutcome = state.balance.catchOutcome
 		fresh.time = time
+		-- Injuries stay: a robot that lost a leg gets up on the one it has.
+		fresh.legMissing = state.legMissing
 		self.state = fresh
+		if fresh.legMissing[1] ~= fresh.legMissing[2] then
+			Controller.placeOneLegStance(self)
+		end
 		counters.getUps += 1
 		pushEvent(fresh, "upright", "stood up")
 	end
@@ -1668,7 +1984,11 @@ function Controller.step(self: Controller, input: Input, dt: number)
 	state.time += dt
 	if state.mode == "Upright" or state.mode == "Stumble" then
 		self.recoverRequested = false
-		stepOnFeet(self, input, dt)
+		if state.legMissing[1] or state.legMissing[2] then
+			stepInjured(self, input, dt)
+		else
+			stepOnFeet(self, input, dt)
+		end
 	elseif state.mode == "Fallen" then
 		stepFallen(self, dt)
 	else

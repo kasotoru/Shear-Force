@@ -111,7 +111,7 @@ function Legs.solve(hip: Vector3, sole: Vector3, facing: Vector3, footFacing: Ve
 	local reached = true
 	local maxReach = Legs.maxReach()
 	local offset = ankle - hip
-	if offset.Magnitude > maxReach then
+	if offset.Magnitude > maxReach + 1e-6 then -- the same slack as Legs.canReach: a foot exactly at reach is reached
 		reached = false
 		local vertical = offset.Y
 		local horizontal = Vector3.new(offset.X, 0, offset.Z)

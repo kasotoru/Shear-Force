@@ -27,6 +27,17 @@ function PickupAssets.find(def: Pickups.ItemDef, parent: Instance): (PVInstance?
 	return nil, `Workspace.{def.Asset} is a {found.ClassName}, not a Model or BasePart`
 end
 
+-- Every other Workspace child with the asset's name: copies that would be drawn but never driven.
+function PickupAssets.duplicates(def: Pickups.ItemDef, parent: Instance, keep: Instance): { Instance }
+	local extra: { Instance } = {}
+	for _, child in parent:GetChildren() do
+		if child.Name == def.Asset and child ~= keep then
+			table.insert(extra, child)
+		end
+	end
+	return extra
+end
+
 -- The diagnostic for an unusable asset: names it and the place dependency.
 function PickupAssets.diagnostic(def: Pickups.ItemDef, why: string): string
 	return `[ShearForce] pickup {def.id} unavailable: {why}. The pickups use the authored assets saved in the place; `
@@ -57,8 +68,8 @@ function PickupAssets.makeInert(asset: PVInstance)
 		part.CanQuery = false
 		part.CanTouch = false
 	end
-	if asset:IsA("Model") then
-		-- The prototype has no Character to provide a streaming focus.
+	if asset:IsA("Model") and game:GetService("RunService"):IsServer() then
+		-- The prototype has no Character to provide a streaming focus. Only the server may set this.
 		asset.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
 	end
 end

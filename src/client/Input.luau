@@ -1,6 +1,7 @@
 --!strict
 -- Keyboard bindings through the Input Action System. One high-priority, sinking InputContext owns WASD,
--- Left Shift, Space, R, F3, M, E (pick up), the right mouse button (throw power), the left mouse button (throw) and Q
+-- Left Shift, Space, R, F3, M, E (pick up), the right mouse button (throw power), the left mouse button (throw, or
+-- with the sword and no throw pending a cut: tap or hold and release) and Q
 -- (first person) while the prototype runs, so the default player scripts do not also act on
 -- them. Built at runtime from Tuning.Bindings; destroy() removes it.
 
@@ -53,9 +54,13 @@ function Input.removeStale()
 	end
 end
 
+-- Phase 4 debug keys (Tuning.Injury: 1-6 select a player component, Z/X/C damage it); Main only acts on them while
+-- F3 is shown.
+export type DebugHandlers = { select: (number) -> (), damage: (string) -> () }
+
 -- handlers: onRecover, onReset, onDebugToggle, onCursorToggle, onPickUp, onPowerPressed, onPowerReleased, onThrow,
--- onViewToggle
-function Input.new(handlers: { [string]: () -> () }): Input
+-- onThrowReleased (Pass 3: the left button's release lets a held sword cut go), onViewToggle
+function Input.new(handlers: { [string]: () -> () }, debug: DebugHandlers?): Input
 	Input.removeStale()
 	local bindings = Tuning.Bindings
 	local context = Instance.new("InputContext")
@@ -89,7 +94,14 @@ function Input.new(handlers: { [string]: () -> () }): Input
 	pressAction("CursorToggle", bindings.CursorToggle, handlers.onCursorToggle)
 	pressAction("PickUp", bindings.PickUp, handlers.onPickUp)
 	pressAction("ViewToggle", bindings.ViewToggle, handlers.onViewToggle)
-	pressAction("Throw", bindings.Throw, handlers.onThrow)
+	local throw = action(context, "Throw", Enum.InputActionType.Bool)
+	keyBinding(throw, bindings.Throw)
+	if handlers.onThrow then
+		table.insert(connections, throw.Pressed:Connect(handlers.onThrow))
+	end
+	if handlers.onThrowReleased then
+		table.insert(connections, throw.Released:Connect(handlers.onThrowReleased))
+	end
 	local power = action(context, "PowerThrow", Enum.InputActionType.Bool)
 	keyBinding(power, bindings.PowerThrow)
 	if handlers.onPowerPressed then
@@ -97,6 +109,24 @@ function Input.new(handlers: { [string]: () -> () }): Input
 	end
 	if handlers.onPowerReleased then
 		table.insert(connections, power.Released:Connect(handlers.onPowerReleased))
+	end
+
+	if debug then
+		local injury = Tuning.Injury
+		for index, keyName in injury.DebugSelect do
+			pressAction("DebugSelect" .. index, keyName, function()
+				debug.select(index)
+			end)
+		end
+		pressAction("DebugGlance", injury.DebugGlance, function()
+			debug.damage("glance")
+		end)
+		pressAction("DebugQuick", injury.DebugQuick, function()
+			debug.damage("quick")
+		end)
+		pressAction("DebugCommitted", injury.DebugCommitted, function()
+			debug.damage("committed")
+		end)
 	end
 
 	context.Parent = Players.LocalPlayer:WaitForChild("PlayerScripts")

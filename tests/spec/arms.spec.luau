@@ -14,12 +14,13 @@ local function handBottomBelowPelvis(sideSign, pose)
 	return -(torsoCentre + ArmChain.handLowestY(chain))
 end
 
-T.test("arms: relaxed hands hang about 0.2 studs below the pelvis joint", function()
+T.test("arms: relaxed hands hang about 0.8 studs below the pelvis joint, as on the saved rig", function()
 	local rest = ArmBalance.rest()
 	for _, sideSign in { -1, 1 } do
 		local below = handBottomBelowPelvis(sideSign, if sideSign < 0 then rest.Left else rest.Right)
 		T.note(string.format("hand bottom %.3f studs below the pelvis joint (side %d)", below, sideSign))
-		T.near(below, 0.2, 0.03, "relaxed hand bottom")
+		-- Workspace.ShearForceRobotR15 measures 0.773 (its upper arms tilt slightly further forward at rest).
+		T.near(below, 0.79, 0.03, "relaxed hand bottom")
 	end
 end)
 
