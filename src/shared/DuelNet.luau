@@ -29,14 +29,50 @@ local TWO_PI = 2 * math.pi
 local PITCH_RANGE = math.pi / 2
 local SPRINT_BIT = 1
 local RECOVER_BIT = 2
-local FLAG_MASK = 3
+local POWER_DOWN_BIT = 4 -- the power key (right mouse) went down on this step
+local POWER_UP_BIT = 8 -- the power key came up on this step
+local THROW_BIT = 16 -- the throw key (left mouse) was pressed on this step
+local PICKUP_SHIFT = 32 -- bits 32 and 64: the item index (0 none, 1..3) E was pressed for on this step
+local PICKUP_MASK = 3
+local FLAG_MASK = 127
+local UP = Vector3.new(0, 1, 0)
+
+DuelNet.SPRINT_BIT = SPRINT_BIT
+DuelNet.RECOVER_BIT = RECOVER_BIT
+DuelNet.POWER_DOWN_BIT = POWER_DOWN_BIT
+DuelNet.POWER_UP_BIT = POWER_UP_BIT
+DuelNet.THROW_BIT = THROW_BIT
 
 export type Tick = {
 	mx: number, -- planar move X, -127..127 (world space, camera-relative input already resolved)
 	mz: number, -- planar move Z
 	yaw: number, -- aim yaw, 0..65535 over a full turn (the CameraRig convention: forward = (-sin, 0, -cos))
 	pitch: number, -- aim pitch, -127..127 over +-90 degrees (unused by movement; later phases aim with it)
-	flags: number, -- SPRINT_BIT, RECOVER_BIT
+	flags: number, -- SPRINT_BIT, RECOVER_BIT, POWER_DOWN_BIT, POWER_UP_BIT, THROW_BIT, the pickup index in bits 32 and 64
+}
+
+-- The edges one step carries besides movement (all optional): the power key went down or up, the throw key was
+-- pressed, and E was pressed aimed at item `pickup` (1..3, the position in Tuning.Pickups.Items; 0 or nil: none).
+export type Actions = { powerDown: boolean?, powerUp: boolean?, throw: boolean?, pickup: number? }
+
+-- A held item's pose and the camera, in the fighter's BODY frame (see DuelNet.toBody): what the server needs to launch
+-- or drop the item from where the client's hand holds it.
+export type HandReport = { item: Vector3, right: Vector3, up: Vector3, view: Vector3 }
+
+export type HandMode = "Idle" | "Charging" | "Set"
+-- One fighter's item hand (DuelItems steps it): `held` is 0 or the item's index in Tuning.Pickups.Items.
+export type Hand = { held: number, mode: HandMode, throwHeld: number, setCharge: number }
+
+export type ItemStatus = "Grounded" | "Held" | "InFlight"
+export type PoseItem = {
+	index: number,
+	id: string,
+	status: ItemStatus,
+	holder: number, -- the slot holding it (0 when not Held)
+	throws: number,
+	position: Vector3,
+	right: Vector3,
+	up: Vector3,
 }
 
 export type Check = { seq: number, position: Vector3, mode: number }
@@ -46,10 +82,15 @@ export type InputPacket = {
 	ticks: { Tick },
 	ack: number, -- generation of the last correction (or assignment) the client applied
 	check: Check?, -- the client's predicted state after the newest tick
+	hand: HandReport?, -- while holding an item: where the hand holds it and where the camera is (body frame)
 }
 
 function DuelNet.modeCode(mode: string): number
 	return MODE_CODE[mode] or 0
+end
+
+local function finite(x: number): boolean
+	return x == x and math.abs(x) < 1e6
 end
 
 local function round(x: number): number
@@ -57,14 +98,19 @@ local function round(x: number): number
 end
 
 -- Quantize one fixed step of intent. `move` is planar and at most 1 long; `aim` is a planar direction.
-function DuelNet.quantize(move: Vector3, sprint: boolean, aim: Vector3, pitch: number, recover: boolean): Tick
+function DuelNet.quantize(move: Vector3, sprint: boolean, aim: Vector3, pitch: number, recover: boolean, actions: Actions?): Tick
 	local yaw = math.atan2(-aim.X, -aim.Z) % TWO_PI
 	return {
 		mx = math.clamp(round(move.X * 127), -127, 127),
 		mz = math.clamp(round(move.Z * 127), -127, 127),
 		yaw = round(yaw / TWO_PI * 65536) % 65536,
 		pitch = math.clamp(round(pitch / PITCH_RANGE * 127), -127, 127),
-		flags = (if sprint then SPRINT_BIT else 0) + (if recover then RECOVER_BIT else 0),
+		flags = (if sprint then SPRINT_BIT else 0)
+			+ (if recover then RECOVER_BIT else 0)
+			+ (if actions and actions.powerDown then POWER_DOWN_BIT else 0)
+			+ (if actions and actions.powerUp then POWER_UP_BIT else 0)
+			+ (if actions and actions.throw then THROW_BIT else 0)
+			+ (if actions and actions.pickup then math.clamp(math.floor(actions.pickup), 0, PICKUP_MASK) * PICKUP_SHIFT else 0),
 	}
 end
 
@@ -101,6 +147,90 @@ function DuelNet.recovers(tick: Tick): boolean
 	return bit32.band(tick.flags, RECOVER_BIT) ~= 0
 end
 
+function DuelNet.powerDown(tick: Tick): boolean
+	return bit32.band(tick.flags, POWER_DOWN_BIT) ~= 0
+end
+
+function DuelNet.powerUp(tick: Tick): boolean
+	return bit32.band(tick.flags, POWER_UP_BIT) ~= 0
+end
+
+function DuelNet.throws(tick: Tick): boolean
+	return bit32.band(tick.flags, THROW_BIT) ~= 0
+end
+
+-- The item index (0..3) E was pressed for on this step; 0 when there was no press.
+function DuelNet.pickupOf(tick: Tick): number
+	return bit32.band(bit32.rshift(tick.flags, 5), PICKUP_MASK)
+end
+
+-- The 3D look direction the record's quantized yaw and pitch stand for (unit): the CameraRig convention, camera
+-- rotation = Angles(0, yaw, 0) * Angles(pitch, 0, 0), so positive pitch looks up and forward = (-sin yaw, 0, -cos yaw).
+function DuelNet.lookOf(tick: Tick): Vector3
+	local yaw = DuelNet.yawRadians(tick.yaw)
+	local pitch = DuelNet.pitchOf(tick)
+	local flat = math.cos(pitch)
+	return Vector3.new(-math.sin(yaw) * flat, math.sin(pitch), -math.cos(yaw) * flat)
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- The body frame: origin = the fighter's position, local -Z = its planar facing, local Y = up, local X = right
+-- (like a CFrame looking along its facing). Hand reports travel in it so they stay valid as the body moves.
+
+local function bodyAxes(facing: Vector3): (Vector3, Vector3)
+	local flat = Vector3.new(facing.X, 0, facing.Z)
+	local forward = if flat.Magnitude > 1e-6 then flat.Unit else Vector3.new(0, 0, -1)
+	return forward, forward:Cross(UP)
+end
+
+function DuelNet.toBody(position: Vector3, facing: Vector3, v: Vector3, isPoint: boolean): Vector3
+	local forward, right = bodyAxes(facing)
+	local d = if isPoint then v - position else v
+	return Vector3.new(d:Dot(right), d.Y, -d:Dot(forward))
+end
+
+function DuelNet.fromBody(position: Vector3, facing: Vector3, v: Vector3, isPoint: boolean): Vector3
+	local forward, right = bodyAxes(facing)
+	local world = right * v.X + UP * v.Y - forward * v.Z
+	return if isPoint then position + world else world
+end
+
+-- Quantization of a hand report (the wire's): points at 1/256 stud, axes as i8 and renormalized. Returns nil for a
+-- non-finite, out-of-range or degenerate report. The client uses this to compute with exactly what the server decodes.
+local function quantPoint(v: Vector3): Vector3?
+	if not (finite(v.X) and finite(v.Y) and finite(v.Z)) then
+		return nil
+	end
+	local function q(x: number): number
+		return math.clamp(math.floor(x * 256 + 0.5), -32767, 32767) / 256
+	end
+	return Vector3.new(q(v.X), q(v.Y), q(v.Z))
+end
+
+local function quantAxis(v: Vector3): Vector3?
+	if not (finite(v.X) and finite(v.Y) and finite(v.Z)) or v.Magnitude < 1e-6 then
+		return nil
+	end
+	local u = v.Unit
+	local function q(x: number): number
+		return math.clamp(math.floor(x * 127 + 0.5), -127, 127)
+	end
+	local out = Vector3.new(q(u.X), q(u.Y), q(u.Z))
+	if out.Magnitude < 64 then
+		return nil
+	end
+	return out.Unit
+end
+
+function DuelNet.quantizeHand(report: HandReport): HandReport?
+	local item, view = quantPoint(report.item), quantPoint(report.view)
+	local right, up = quantAxis(report.right), quantAxis(report.up)
+	if item == nil or view == nil or right == nil or up == nil then
+		return nil
+	end
+	return { item = item, right = right, up = up, view = view }
+end
+
 -- The Controller input one tick stands for (bounded again here: the server never trusts the record's range).
 function DuelNet.toInput(tick: Tick): Controller.Input
 	local move = Vector3.new(math.clamp(tick.mx, -127, 127) / 127, 0, math.clamp(tick.mz, -127, 127) / 127)
@@ -123,10 +253,32 @@ end
 
 local INPUT_HEADER = 27 -- u8 version, u32 first, u8 count, u32 ack, u32 check seq, 3 x f32 check position, u8 mode
 local TICK_BYTES = 6 -- i8 mx, i8 mz, u16 yaw, i8 pitch, u8 flags
+-- Optional trailer after the ticks (its presence is the packet's length): the hand report, 3 x i16 item and 3 x i16
+-- view at 1/256 stud, then the item's right and up axes as 3 x i8 each.
+local HAND_BYTES = 18
+
+local function writeHand(b: buffer, at: number, hand: HandReport)
+	local function point(offset: number, v: Vector3)
+		buffer.writei16(b, offset, math.clamp(round(v.X * 256), -32767, 32767))
+		buffer.writei16(b, offset + 2, math.clamp(round(v.Y * 256), -32767, 32767))
+		buffer.writei16(b, offset + 4, math.clamp(round(v.Z * 256), -32767, 32767))
+	end
+	local function axis(offset: number, v: Vector3)
+		local u = if v.Magnitude > 1e-6 then v.Unit else Vector3.new(0, 1, 0)
+		buffer.writei8(b, offset, math.clamp(round(u.X * 127), -127, 127))
+		buffer.writei8(b, offset + 1, math.clamp(round(u.Y * 127), -127, 127))
+		buffer.writei8(b, offset + 2, math.clamp(round(u.Z * 127), -127, 127))
+	end
+	point(at, hand.item)
+	point(at + 6, hand.view)
+	axis(at + 12, hand.right)
+	axis(at + 15, hand.up)
+end
 
 function DuelNet.encodeInput(packet: InputPacket): buffer
 	local count = #packet.ticks
-	local b = buffer.create(INPUT_HEADER + TICK_BYTES * count)
+	local hand = packet.hand
+	local b = buffer.create(INPUT_HEADER + TICK_BYTES * count + (if hand then HAND_BYTES else 0))
 	buffer.writeu8(b, 0, DuelNet.VERSION)
 	buffer.writeu32(b, 1, packet.first)
 	buffer.writeu8(b, 5, count)
@@ -146,11 +298,10 @@ function DuelNet.encodeInput(packet: InputPacket): buffer
 		buffer.writei8(b, at + 4, tick.pitch)
 		buffer.writeu8(b, at + 5, tick.flags)
 	end
+	if hand then
+		writeHand(b, INPUT_HEADER + TICK_BYTES * count, hand)
+	end
 	return b
-end
-
-local function finite(x: number): boolean
-	return x == x and math.abs(x) < 1e6
 end
 
 -- Decode and bound a packet from a client. Returns nil and the reason for anything malformed.
@@ -170,7 +321,8 @@ function DuelNet.decodeInput(data: any): (InputPacket?, string)
 	if count < 1 or count > Duel.MaxBatch then
 		return nil, "batch size"
 	end
-	if length ~= INPUT_HEADER + TICK_BYTES * count then
+	local base = INPUT_HEADER + TICK_BYTES * count
+	if length ~= base and length ~= base + HAND_BYTES then
 		return nil, "length"
 	end
 	local first = buffer.readu32(b, 1)
@@ -198,7 +350,26 @@ function DuelNet.decodeInput(data: any): (InputPacket?, string)
 		end
 		check = { seq = checkSeq, position = Vector3.new(x, y, z), mode = mode }
 	end
-	return { first = first, ticks = ticks, ack = buffer.readu32(b, 6), check = check }, ""
+	-- A hand report with a degenerate axis is ignored (the packet's movement still counts).
+	local hand: HandReport? = nil
+	if length == base + HAND_BYTES then
+		local at = base
+		local function point(offset: number): Vector3
+			return Vector3.new(buffer.readi16(b, offset) / 256, buffer.readi16(b, offset + 2) / 256, buffer.readi16(b, offset + 4) / 256)
+		end
+		local function axis(offset: number): Vector3?
+			local v = Vector3.new(buffer.readi8(b, offset), buffer.readi8(b, offset + 1), buffer.readi8(b, offset + 2))
+			if v.Magnitude < 64 then
+				return nil
+			end
+			return v.Unit
+		end
+		local right, up = axis(at + 12), axis(at + 15)
+		if right ~= nil and up ~= nil then
+			hand = { item = point(at), view = point(at + 6), right = right, up = up }
+		end
+	end
+	return { first = first, ticks = ticks, ack = buffer.readu32(b, 6), check = check, hand = hand }, ""
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -239,9 +410,10 @@ export type PoseFighter = {
 	destroyed: boolean,
 	fall: PoseFall?,
 	getUp: PoseGetUp?,
+	hand: Hand, -- the server's item hand after `lastSeq`
 }
 
-export type Pose = { time: number, fighters: { PoseFighter } }
+export type Pose = { time: number, fighters: { PoseFighter }, items: { PoseItem } }
 
 -- `yaw` and `pitch` are the quantized Tick units of the last accepted record (u16 and i8).
 export type PoseSource = {
@@ -253,10 +425,16 @@ export type PoseSource = {
 	yaw: number,
 	pitch: number,
 	state: Controller.State,
+	hand: Hand?, -- the fighter's item hand (empty when omitted)
 }
 
--- slot, userId, lastSeq, mode, flags, u16 aim yaw, i8 aim pitch, u32 assignment, 9 vectors, 4 numbers
-local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 4 + 9 * 12 + 4 * 4
+-- slot, userId, lastSeq, mode, flags, u16 aim yaw, i8 aim pitch, u32 assignment, u8 held, u8 hand mode, f32 throwHeld,
+-- f32 setCharge, 9 vectors, 4 numbers
+local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 4 + 1 + 1 + 4 + 4 + 9 * 12 + 4 * 4
+-- After the fighters: u8 count, then per item u8 index, u8 status, u8 holder slot, u16 throws, position, right, up.
+local ITEM_BYTES = 1 + 1 + 1 + 2 + 3 * 12
+local HAND_MODES = { "Idle", "Charging", "Set" } :: { HandMode }
+local STATUSES = { "Grounded", "Held", "InFlight" } :: { ItemStatus }
 local FALL_BYTES = 5 * 12 + 2 * 4
 local GETUP_BYTES = 3 * 12 + 2 * 4
 
@@ -282,8 +460,9 @@ local function hasFall(state: Controller.State): boolean
 	return state.fall ~= nil and (state.mode == "Fallen" or state.mode == "GettingUp")
 end
 
-function DuelNet.encodePose(time: number, sources: { PoseSource }): buffer
-	local size = 1 + 8 + 1
+function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { PoseItem }?): buffer
+	local itemList: { PoseItem } = items or {}
+	local size = 1 + 8 + 1 + 1 + ITEM_BYTES * #itemList
 	for _, source in sources do
 		size += FIGHTER_BASE
 		if hasFall(source.state) then
@@ -317,7 +496,12 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }): buffer
 		buffer.writeu16(b, at + 15, source.yaw % 65536)
 		buffer.writei8(b, at + 17, math.clamp(source.pitch, -127, 127))
 		buffer.writeu32(b, at + 18, source.assignment % 4294967296)
-		at += 22
+		local hand = source.hand
+		buffer.writeu8(b, at + 22, if hand then hand.held else 0)
+		buffer.writeu8(b, at + 23, if hand then (table.find(HAND_MODES, hand.mode) or 1) - 1 else 0)
+		buffer.writef32(b, at + 24, if hand then hand.throwHeld else 0)
+		buffer.writef32(b, at + 28, if hand then hand.setCharge else 0)
+		at += 32
 		for _, v in { state.position, state.velocity, state.facing, state.lean, state.accel } do
 			at = writeVector(b, at, v)
 		end
@@ -343,6 +527,18 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }): buffer
 			at = writeNumber(b, at, getUp.fromAngle)
 			at = writeNumber(b, at, getUp.elapsed)
 		end
+	end
+	buffer.writeu8(b, at, #itemList)
+	at += 1
+	for _, item in itemList do
+		buffer.writeu8(b, at, item.index)
+		buffer.writeu8(b, at + 1, (table.find(STATUSES, item.status) or 1) - 1)
+		buffer.writeu8(b, at + 2, item.holder)
+		buffer.writeu16(b, at + 3, item.throws % 65536)
+		at += 5
+		at = writeVector(b, at, item.position)
+		at = writeVector(b, at, item.right)
+		at = writeVector(b, at, item.up)
 	end
 	return b
 end
@@ -376,7 +572,13 @@ function DuelNet.decodePose(data: any): Pose?
 		local aimYaw = DuelNet.yawRadians(buffer.readu16(b, at + 15))
 		local aimPitch = DuelNet.pitchRadians(math.clamp(buffer.readi8(b, at + 17), -127, 127))
 		local assignment = buffer.readu32(b, at + 18)
-		at += 22
+		local held = buffer.readu8(b, at + 22)
+		local handMode: HandMode? = HAND_MODES[buffer.readu8(b, at + 23) + 1]
+		if handMode == nil or held > #Tuning.Pickups.Items then
+			return nil
+		end
+		local throwHeld, setCharge = buffer.readf32(b, at + 24), buffer.readf32(b, at + 28)
+		at += 32
 		local v = {}
 		for index = 1, 9 do
 			v[index], at = readVector(b, at)
@@ -409,6 +611,7 @@ function DuelNet.decodePose(data: any): Pose?
 			destroyed = bit32.band(flags, DESTROYED_BIT) ~= 0,
 			fall = nil,
 			getUp = nil,
+			hand = { held = held, mode = handMode :: HandMode, throwHeld = throwHeld, setCharge = setCharge },
 		}
 		if bit32.band(flags, FALL_BIT) ~= 0 then
 			if at + FALL_BYTES > length then
@@ -446,10 +649,40 @@ function DuelNet.decodePose(data: any): Pose?
 		end
 		table.insert(fighters, fighter)
 	end
-	if at ~= length then
+	if at + 1 > length then
 		return nil
 	end
-	return { time = time, fighters = fighters }
+	local itemCount = buffer.readu8(b, at)
+	at += 1
+	if at + ITEM_BYTES * itemCount ~= length then
+		return nil
+	end
+	local items: { PoseItem } = {}
+	for _ = 1, itemCount do
+		local index = buffer.readu8(b, at)
+		local def = Tuning.Pickups.Items[index]
+		local status: ItemStatus? = STATUSES[buffer.readu8(b, at + 1) + 1]
+		if def == nil or status == nil then
+			return nil
+		end
+		local holder, throws = buffer.readu8(b, at + 2), buffer.readu16(b, at + 3)
+		at += 5
+		local position, right, up
+		position, at = readVector(b, at)
+		right, at = readVector(b, at)
+		up, at = readVector(b, at)
+		table.insert(items, {
+			index = index,
+			id = def.id,
+			status = status :: ItemStatus,
+			holder = holder,
+			throws = throws,
+			position = position,
+			right = right,
+			up = up,
+		})
+	end
+	return { time = time, fighters = fighters, items = items }
 end
 
 -- ---------------------------------------------------------------------------------------------------------

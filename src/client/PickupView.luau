@@ -108,13 +108,16 @@ end
 -- this frame. With `handFull` the hint says so instead of offering the pickup.
 -- `heldPivot` (Pass 3), when given, is where the held item's pivot is drawn instead of at the hand's grip (a swing
 -- poses the sword).
+-- `heldPoses` (Pass 4, optional): per item id, the pivot a Held item is drawn at; it takes precedence over `heldPivot`
+-- and `grip`, so two fighters' held items can each sit in their own holder's hand. The solo calls omit it.
 function PickupView.update(
 	self: PickupView,
 	pickups: Pickups.Pickups,
 	grip: CFrame,
 	target: Pickups.Target?,
 	handFull: boolean,
-	heldPivot: CFrame?
+	heldPivot: CFrame?,
+	heldPoses: { [string]: CFrame }?
 )
 	for _, item in pickups.items do
 		local view = self.views[item.id]
@@ -130,7 +133,7 @@ function PickupView.update(
 		end
 		if view ~= nil then
 			local cframe = if item.status == "Held"
-				then (heldPivot or PickupAssets.heldCFrame(item.def, grip))
+				then ((if heldPoses then heldPoses[item.id] else nil) or heldPivot or PickupAssets.heldCFrame(item.def, grip))
 				else PickupAssets.poseCFrame(item.position, item.right, item.up)
 			if view.last == nil or view.last ~= cframe then
 				view.asset:PivotTo(cframe)

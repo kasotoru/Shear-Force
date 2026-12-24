@@ -28,11 +28,21 @@
 -- old numbering or trigger another correction. A packet claiming a generation the server never sent is refused.
 -- Corrections are sent at most every Duel.CorrectionInterval; packets of an old generation can ask for a fresh one
 -- only after Duel.RecoverTimeout, so a client that never answers is not sent full states over and over.
+--
+-- Items (Phase 2, DuelItems). The sword and the rock are one server-owned pool; each fighter has its own hand (what it
+-- holds, its throw charge). Pickup, power and throw presses are edges inside the same records as movement, so each is
+-- decided exactly once, when its record is stepped: a duplicate or already-stepped record is ignored, a record queued
+-- before a rebase is cleared, a packet of an old generation after a rebase is ignored entirely, and a continue keeps
+-- the queued records (stepped once; the client's replay is only its own prediction). Generations never repeat for a
+-- player id across assignments, so packets of a previous occupant of the slot are old-generation packets of the new
+-- fighter and are ignored. Two presses for one item in the same server step resolve in stepping order (it alternates
+-- between slots every step, so neither slot is always first); the second finds the item taken and is refused.
 
 local Tuning = require(script.Parent.Tuning)
 local World = require(script.Parent.World)
 local Controller = require(script.Parent.Controller)
 local DuelNet = require(script.Parent.DuelNet)
+local DuelItems = require(script.Parent.DuelItems)
 
 local Duel = Tuning.Duel
 local RATE = Tuning.Simulation.StepRate
@@ -70,6 +80,8 @@ export type Fighter = {
 	needsCorrection: boolean,
 	lastCorrection: number,
 	stale: boolean,
+	hand: DuelItems.Hand, -- what the fighter holds and its throw charge (empty at a new assignment)
+	hold: DuelItems.Hold?, -- the last valid hand report, in the body frame (cleared when it picks an item up)
 	-- Counters for F3 and the specs.
 	stepped: number,
 	staleSteps: number,
@@ -87,6 +99,7 @@ export type Fighter = {
 export type Message = {
 	to: number,
 	kind: string, -- "assign" | "correction" | "waiting"
+	assignment: number?, -- "assign" only: the fighter's assignment identity (PoseFighter.assignment of its snapshots)
 	slot: number?,
 	seq: number?,
 	generation: number?,
@@ -105,6 +118,10 @@ export type Session = typeof(setmetatable(
 		waiting: { { id: number, name: string } },
 		outbox: { Message },
 		time: number,
+		items: DuelItems.Pool,
+		itemTime: number, -- fixed steps owed to the items in flight
+		stepCount: number,
+		generationFloor: number, -- the lowest generation the next new fighter starts at (above every earlier one)
 	},
 	DuelSession
 ))
@@ -120,7 +137,8 @@ function DuelSession.spawnsFor(spawn: Vector3, facing: Vector3, center: Vector3)
 	return { { position = spawn, facing = flat }, { position = mirrored, facing = -flat } }
 end
 
-function DuelSession.new(world: World.World, spawns: { Spawn }): Session
+-- `available` lists the item ids whose assets exist in the place (all items when omitted).
+function DuelSession.new(world: World.World, spawns: { Spawn }, available: { string }?): Session
 	return setmetatable({
 		world = world,
 		spawns = spawns,
@@ -129,6 +147,10 @@ function DuelSession.new(world: World.World, spawns: { Spawn }): Session
 		waiting = {},
 		outbox = {},
 		time = 0,
+		items = DuelItems.new(world, available),
+		itemTime = 0,
+		stepCount = 0,
+		generationFloor = 0,
 	}, DuelSession)
 end
 
@@ -180,6 +202,7 @@ end
 
 local function assignMessage(self: Session, fighter: Fighter): Message
 	local message = stateMessage(fighter, "assign")
+	message.assignment = fighter.assignment
 	local spawn = self.spawns[fighter.slot]
 	message.spawn = spawn.position
 	message.facing = spawn.facing
@@ -229,13 +252,15 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		checks = {},
 		checkCount = 0,
 		history = table.create(Duel.History),
-		generation = 0,
+		generation = self.generationFloor, -- never equal to a generation an earlier occupant's packets carry
 		correctionSeq = 0,
 		rebased = true,
 		holding = false,
 		needsCorrection = false,
 		lastCorrection = -math.huge,
 		stale = false,
+		hand = DuelItems.newHand(),
+		hold = nil,
 		stepped = 0,
 		staleSteps = 0,
 		packets = 0,
@@ -291,6 +316,9 @@ function DuelSession.leave(self: Session, id: number): number?
 	local slot = fighter.slot
 	self.slots[slot] = nil
 	clearQueue(fighter)
+	-- A held item leaves the hand once, from the last valid hold pose, with the fighter's last velocity.
+	self.items:drop(fighter.hand, fighter.controller:getState(), fighter.hold)
+	self.generationFloor = math.max(self.generationFloor, fighter.generation + 1)
 	local nextUp = table.remove(self.waiting, 1)
 	if nextUp then
 		self:join(nextUp.id, nextUp.name)
@@ -311,6 +339,14 @@ local function judge(fighter: Fighter, check: DuelNet.Check, position: Vector3, 
 	if error > Duel.CheckTolerance or check.mode ~= mode then
 		fighter.needsCorrection = true
 		fighter.lastError = error
+	end
+end
+
+-- The newest hand report of a packet (already decoded): kept when within bounds, otherwise the last valid one stays.
+local function takeHold(fighter: Fighter, packet: DuelNet.InputPacket)
+	local hold = DuelItems.acceptHold(packet.hand)
+	if hold ~= nil then
+		fighter.hold = hold
 	end
 end
 
@@ -362,6 +398,7 @@ function DuelSession.receive(self: Session, id: number, packet: DuelNet.InputPac
 			end
 			return false, "old generation"
 		end
+		takeHold(fighter, packet)
 		takeRecords(fighter, packet)
 		return true, "old generation"
 	end
@@ -370,6 +407,7 @@ function DuelSession.receive(self: Session, id: number, packet: DuelNet.InputPac
 		fighter.holding = false
 		fighter.lastReal = self.time
 	end
+	takeHold(fighter, packet)
 	takeRecords(fighter, packet)
 	local check = packet.check
 	if check and check.seq > fighter.correctionSeq then
@@ -424,6 +462,10 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 		fighter.last = record
 		fighter.stepped += 1
 		local state = fighter.controller:getState()
+		-- Items: decided once, here, from the record (a fall drops the held item, a press picks up or throws).
+		if self.items:applyRecord(fighter.slot, fighter.hand, record, state, fighter.hold, STEP) == "picked" then
+			fighter.hold = nil
+		end
 		local mode = DuelNet.modeCode(state.mode)
 		fighter.history[seq % Duel.History + 1] = { seq = seq, position = state.position, mode = mode }
 		local check = fighter.checks[seq]
@@ -446,11 +488,19 @@ end
 -- Advance server time by dt (any length: each fighter steps in fixed steps as its records allow).
 function DuelSession.step(self: Session, dt: number)
 	self.time += dt
-	for slot = 1, #self.spawns do
-		local fighter = self.slots[slot]
+	self.stepCount += 1
+	local count = #self.spawns
+	for offset = 0, count - 1 do
+		local fighter = self.slots[(offset + self.stepCount) % count + 1]
 		if fighter then
 			stepFighter(self, fighter, dt)
 		end
+	end
+	-- Items in flight move after the fighters, in fixed steps.
+	self.itemTime += dt
+	while self.itemTime >= STEP - 1e-9 do
+		self.items:step(STEP)
+		self.itemTime -= STEP
 	end
 end
 
@@ -478,10 +528,16 @@ function DuelSession.poseSources(self: Session): { DuelNet.PoseSource }
 				yaw = aim.yaw,
 				pitch = aim.pitch,
 				state = fighter.controller:getState(),
+				hand = DuelItems.copyHand(fighter.hand),
 			})
 		end
 	end
 	return out
+end
+
+-- Every item as the pose snapshot carries it, for DuelNet.encodePose.
+function DuelSession.poseItems(self: Session): { DuelNet.PoseItem }
+	return self.items:poseItems()
 end
 
 function DuelSession.count(self: Session): number

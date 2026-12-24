@@ -334,7 +334,7 @@ T.test("duel: input packets round-trip and malformed ones are refused", function
 	})
 	T.check(DuelNet.decodeInput(nan) == nil, "a NaN check")
 	local unknownFlags = DuelNet.encodeInput({ first = 1, ticks = { { mx = 0, mz = 0, yaw = 0, pitch = 0, flags = 255 } }, ack = 0 })
-	T.check((DuelNet.decodeInput(unknownFlags) :: DuelNet.InputPacket).ticks[1].flags == 3, "unknown flag bits dropped")
+	T.check((DuelNet.decodeInput(unknownFlags) :: DuelNet.InputPacket).ticks[1].flags == 127, "unknown flag bits dropped")
 end)
 
 T.test("duel: pose snapshots round-trip, a fall and a get-up included, inside one unreliable packet", function()
@@ -483,11 +483,12 @@ T.test("duel: the pose packet size with both fighters upright, fallen and gettin
 		c.state.getUp = { from = fall.pivot, to = fall.pivot, fromAngle = 1, direction = fall.direction, elapsed = 0.2 }
 	end
 	local gettingUp = DuelNet.encodePose(1, sources())
-	-- 10 header + per fighter 22 (slot, userId, seq, mode, flags, aim, assignment) + 108 vectors + 16 numbers = 145 (+68 fall, +44 get-up).
-	local base, fall, getUp = 1 + 8 + 4 + 1 + 1 + 3 + 4 + 9 * 12 + 4 * 4, 5 * 12 + 2 * 4, 3 * 12 + 2 * 4
-	T.check(buffer.len(upright) == 10 + 2 * base, "two upright: computed size")
-	T.check(buffer.len(fallen) == 10 + 2 * (base + fall), "two fallen: computed size")
-	T.check(buffer.len(gettingUp) == 10 + 2 * (base + fall + getUp), "two getting up: computed size")
+	-- 10 header + 1 item count + per fighter 32 (slot, userId, seq, mode, flags, aim, assignment, hand) + 108 vectors + 16
+	-- numbers = 156 (+68 fall, +44 get-up). No items here.
+	local base, fall, getUp = 1 + 8 + 4 + 1 + 1 + 3 + 4 + 10 + 9 * 12 + 4 * 4, 5 * 12 + 2 * 4, 3 * 12 + 2 * 4
+	T.check(buffer.len(upright) == 11 + 2 * base, "two upright: computed size")
+	T.check(buffer.len(fallen) == 11 + 2 * (base + fall), "two fallen: computed size")
+	T.check(buffer.len(gettingUp) == 11 + 2 * (base + fall + getUp), "two getting up: computed size")
 	T.note(
 		string.format(
 			"duel: pose packet bytes, aim included: %d upright, %d fallen, %d getting up",
@@ -1083,7 +1084,7 @@ T.test("duel: the opponent is interpolated between snapshots and a fall starts o
 	local mid = poses:sample(2, 10.05) :: Controller.State
 	T.check(((p0 + p1) * 0.5 - mid.position).Magnitude < 1e-4, "halfway between snapshots")
 	T.check(((poses:sample(2, 99) :: Controller.State).position - p1).Magnitude < 1e-4, "past the newest: held, not guessed")
-	poses:push({ time = 10.05, fighters = {} })
+	poses:push({ time = 10.05, fighters = {}, items = {} })
 	T.check(poses.late == 1, "an out-of-order snapshot is dropped")
 	Drive.knockOver(c, Vector3.new(0, 0, 1))
 	c:step({ move = NONE, sprint = false }, STEP)
@@ -1091,7 +1092,7 @@ T.test("duel: the opponent is interpolated between snapshots and a fall starts o
 	local between = poses:sample(2, 10.15) :: Controller.State
 	T.check(between.mode == "Fallen" and between.fall ~= nil, "a mode change uses the newer snapshot")
 	-- The slot empties when the fighter leaves.
-	poses:push({ time = 10.3, fighters = {} })
+	poses:push({ time = 10.3, fighters = {}, items = {} })
 	T.check(poses:sample(2, 10.3) == nil, "gone")
 end)
 
@@ -1155,7 +1156,7 @@ T.test("duel: a replacement fighter never inherits the previous occupant's aim",
 	local again = PoseBuffer.new()
 	again:push(aimedSnapshot(10, 2, 1, 1.0, 0.5, c:getState()))
 	again:push(aimedSnapshot(10.1, 2, 1, 1.0, 0.5, c:getState()))
-	again:push({ time = 10.2, fighters = {} })
+	again:push({ time = 10.2, fighters = {}, items = {} })
 	again:push(aimedSnapshot(10.3, 2, 1, 4.0, -0.3, c:getState()))
 	again:push(aimedSnapshot(10.4, 2, 1, 4.0, -0.3, c:getState()))
 	for _, time in { 10.05, 10.25, 10.3, 10.35, 99 } do

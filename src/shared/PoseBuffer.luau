@@ -20,10 +20,13 @@ local PoseBuffer = {}
 PoseBuffer.__index = PoseBuffer
 
 export type Entry = { time: number, fighter: DuelNet.PoseFighter }
+-- The items of one snapshot, by item index (the position in Tuning.Pickups.Items).
+export type ItemEntry = { time: number, byIndex: { [number]: DuelNet.PoseItem } }
 
 export type PoseBuffer = typeof(setmetatable(
 	{} :: {
 		slots: { [number]: { Entry } },
+		items: { ItemEntry }, -- the shared items per snapshot, oldest first (Duel.PoseBuffer kept)
 		newest: number, -- newest snapshot time seen
 		offset: number?, -- server time minus local arrival time of the quickest recent snapshot
 		received: number,
@@ -33,7 +36,7 @@ export type PoseBuffer = typeof(setmetatable(
 ))
 
 function PoseBuffer.new(): PoseBuffer
-	return setmetatable({ slots = {}, newest = -math.huge, offset = nil, received = 0, late = 0 }, PoseBuffer)
+	return setmetatable({ slots = {}, items = {}, newest = -math.huge, offset = nil, received = 0, late = 0 }, PoseBuffer)
 end
 
 -- Add a snapshot that arrived at local time `arrival` (optional). A fighter missing from it has left: its slot is
@@ -51,6 +54,14 @@ function PoseBuffer.push(self: PoseBuffer, pose: DuelNet.Pose, arrival: number?)
 	end
 	self.newest = pose.time
 	self.received += 1
+	local byIndex: { [number]: DuelNet.PoseItem } = {}
+	for _, item in pose.items do
+		byIndex[item.index] = item
+	end
+	table.insert(self.items, { time = pose.time, byIndex = byIndex })
+	while #self.items > Duel.PoseBuffer do
+		table.remove(self.items, 1)
+	end
 	local present: { [number]: boolean } = {}
 	for _, fighter in pose.fighters do
 		present[fighter.slot] = true
@@ -207,6 +218,66 @@ function PoseBuffer.sample(self: PoseBuffer, slot: number, time: number): (Contr
 		end
 	end
 	return viewState(newest.fighter, newest.fighter, 1), newest.fighter, aimOf(newest.fighter, newest.fighter, 1)
+end
+
+-- The items of the newest snapshot, by index (nil before any). Items the viewer's own fighter holds or has thrown are
+-- drawn from this, not from the interpolated past, so a pickup or throw the server confirmed shows at once.
+function PoseBuffer.latestItems(self: PoseBuffer): { [number]: DuelNet.PoseItem }?
+	local entry = self.items[#self.items]
+	return if entry then entry.byIndex else nil
+end
+
+-- One item between two snapshots: a change of status or of the throw count (a new launch, a respawn) uses the newer
+-- outright; otherwise position and axes are blended (the axes renormalized, `up` made square to `right`).
+local function blendItem(a: DuelNet.PoseItem, b: DuelNet.PoseItem, u: number): DuelNet.PoseItem
+	if a.status ~= b.status or a.throws ~= b.throws or a.holder ~= b.holder then
+		return b
+	end
+	local right = blendDirection(a.right, b.right, u)
+	local up = blendDirection(a.up, b.up, u)
+	up = up - right * right:Dot(up)
+	up = if up.Magnitude > 1e-4 then up.Unit else b.up
+	return {
+		index = b.index,
+		id = b.id,
+		status = b.status,
+		holder = b.holder,
+		throws = b.throws,
+		position = a.position:Lerp(b.position, u),
+		right = right,
+		up = up,
+	}
+end
+
+-- Every item as drawn at server time `time` (the same render time as the poses), by index. An item missing from the
+-- older snapshot of the pair is taken from the newer. Past the newest snapshot the newest is held.
+function PoseBuffer.sampleItems(self: PoseBuffer, time: number): { [number]: DuelNet.PoseItem }
+	local entries = self.items
+	local count = #entries
+	if count == 0 then
+		return {}
+	end
+	local newest = entries[count]
+	if time >= newest.time or count == 1 then
+		return newest.byIndex
+	end
+	if time <= entries[1].time then
+		return entries[1].byIndex
+	end
+	for index = count - 1, 1, -1 do
+		local a = entries[index]
+		if a.time <= time then
+			local b = entries[index + 1]
+			local u = (time - a.time) / math.max(b.time - a.time, 1e-6)
+			local result: { [number]: DuelNet.PoseItem } = {}
+			for itemIndex, itemB in b.byIndex do
+				local itemA = a.byIndex[itemIndex]
+				result[itemIndex] = if itemA then blendItem(itemA, itemB, u) else itemB
+			end
+			return result
+		end
+	end
+	return newest.byIndex
 end
 
 return PoseBuffer

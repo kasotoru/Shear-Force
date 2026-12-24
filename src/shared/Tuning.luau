@@ -644,6 +644,15 @@ Tuning.Duel = {
 	PoseRate = 30, -- snapshots per second
 	InterpDelay = 0.1, -- seconds the opponent is drawn behind the newest snapshot (smooths 30 Hz into the frame rate)
 	PoseBuffer = 12, -- snapshots kept per fighter
+	-- Phase 2: the shared sword and rock. The client reports where its hand holds the item and where its camera is, in the
+	-- fighter's body frame (X right, Y up, -Z forward, origin at the fighter's position); the server bounds the report
+	-- and launches or drops from it. With no valid report it uses the defaults, about where the right hand carries an item.
+	Items = {
+		MaxHoldOffset = 6, -- studs: the most the held item's pivot may be from the body origin in a report
+		MaxViewOffset = 24, -- studs: the most the camera may be from the body origin in a report
+		DefaultHold = Vector3.new(1.2, 4.2, -1.0),
+		DefaultView = Vector3.new(3.0, 6.3, 14.0), -- over the right shoulder, behind
+	},
 }
 
 Tuning.Bindings = {

@@ -6,6 +6,10 @@
 --   ReplicatedStorage.ShearForceDuel.Pose     UnreliableRemoteEvent, server -> every client: DuelNet pose snapshots
 --   ReplicatedStorage.ShearForceDuel.Control  RemoteEvent (reliable), server -> one client: assign, correction, waiting
 --
+-- Items (Phase 2): the sword and the rock are one server-owned pool (DuelItems, inside the session), one per authored
+-- asset Arena.server found in the Workspace. The server never clones or moves those instances: each client poses its own
+-- copy from the Pose snapshots (every fighter's hand and every item's status and pose).
+--
 -- Players join in order: the first two get slots 1 and 2, a third waits. Leaving (or disconnecting) frees the slot, its
 -- queued input and checks go with it, and the first waiting player takes it.
 
@@ -18,6 +22,8 @@ local Tuning = require(Shared:WaitForChild("Tuning"))
 local World = require(Shared:WaitForChild("World"))
 local DuelNet = require(Shared:WaitForChild("DuelNet"))
 local DuelSession = require(Shared:WaitForChild("DuelSession"))
+local Pickups = require(Shared:WaitForChild("Pickups"))
+local PickupAssets = require(Shared:WaitForChild("PickupAssets"))
 
 local FOLDER_NAME = "ShearForceDuel"
 
@@ -30,7 +36,14 @@ return function(layout: { World.LayoutBox }, spawn: Vector3)
 			break
 		end
 	end
-	local session = DuelSession.new(world, DuelSession.spawnsFor(spawn, Tuning.Arena.SpawnFacing, center))
+	-- An item exists only when its authored asset does (Arena.server reports and sets aside the rest).
+	local available: { string } = {}
+	for _, def in Pickups.defs() do
+		if PickupAssets.find(def, workspace) ~= nil then
+			table.insert(available, def.id)
+		end
+	end
+	local session = DuelSession.new(world, DuelSession.spawnsFor(spawn, Tuning.Arena.SpawnFacing, center), available)
 
 	local old = ReplicatedStorage:FindFirstChild(FOLDER_NAME)
 	if old then
@@ -117,7 +130,7 @@ return function(layout: { World.LayoutBox }, spawn: Vector3)
 		sincePose += dt
 		if sincePose >= poseEvery then
 			sincePose = math.min(sincePose - poseEvery, poseEvery)
-			poseRemote:FireAllClients(DuelNet.encodePose(workspace:GetServerTimeNow(), session:poseSources()))
+			poseRemote:FireAllClients(DuelNet.encodePose(workspace:GetServerTimeNow(), session:poseSources(), session:poseItems()))
 		end
 	end)
 end

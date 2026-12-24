@@ -8,7 +8,10 @@
 --   * draws every other fighter from the server's pose snapshots, Duel.InterpDelay behind (PoseBuffer);
 --   * keeps its own camera on its own robot only. Q, M and F3 are local. Space is sent as part of the record (the
 --     server's get-up decides). R does nothing here: a duel has no reset (practice mode keeps it).
--- No item, swing or damage input yet (later phases), and the practice robot and its debug keys do not exist here.
+-- Phase 2: the sword and the rock are shared. E, the right button and the left button become edges inside the same
+-- records (DuelNet flags); the server owns the items (DuelItems). This client only predicts its own hand (a ring of its
+-- records replayed over each server snapshot), draws every item from server-confirmed state, shows a pickup cue and the
+-- throw preview. No swing or damage input yet (later phases), and the practice robot and its debug keys do not exist here.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -25,18 +28,26 @@ local DuelNet = require(Shared:WaitForChild("DuelNet"))
 local Prediction = require(Shared:WaitForChild("Prediction"))
 local PoseBuffer = require(Shared:WaitForChild("PoseBuffer"))
 local Posture = require(Shared:WaitForChild("Posture"))
+local Pickups = require(Shared:WaitForChild("Pickups"))
+local PickupAssets = require(Shared:WaitForChild("PickupAssets"))
+local ItemFlight = require(Shared:WaitForChild("ItemFlight"))
+local DuelItems = require(Shared:WaitForChild("DuelItems"))
 
 local Input = require(script.Parent:WaitForChild("Input"))
 local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
 local RobotView = require(script.Parent:WaitForChild("RobotView"))
 local DebugView = require(script.Parent:WaitForChild("DebugView"))
 local ThrowView = require(script.Parent:WaitForChild("ThrowView"))
+local PickupView = require(script.Parent:WaitForChild("PickupView"))
 
 local Duel = Tuning.Duel
 local RENDER_STEP_NAME = "ShearForceDuel"
 local TAG_NAME = "ShearForceDuelTag"
 
 local DuelClient = {}
+
+-- One own record kept for replaying the hand: what was stepped, with the dt and whether the robot was on its feet then.
+type HandRecord = { tick: DuelNet.Tick, dt: number, onFeet: boolean }
 
 local function slotName(slot: number): string
 	return Duel.SlotNames[slot] or ("P" .. slot)
@@ -111,6 +122,17 @@ function DuelClient.run(script: LuaSourceContainer)
 	local cameraRig = CameraRig.new(Tuning.Arena.SpawnFacing)
 	local debugView = DebugView.new()
 	local throwView = ThrowView.new()
+	local pickupView = PickupView.new()
+	-- A display-only mirror of the item pool: its items' status, position and axes are overwritten each frame from the
+	-- server's snapshots (never stepped here), so PickupView, the solo findTarget and the preview reuse the Pickups code.
+	local mirror = Pickups.new(world, pickupView.available)
+	local itemByOrder: { [number]: Pickups.Item } = {}
+	for _, item in mirror.items do
+		itemByOrder[item.order] = item
+	end
+	local heldPoses: { [string]: CFrame } = {} -- reused every frame
+	local previewPath: ItemFlight.Prediction = { points = {}, contact = nil, normal = nil } -- reused every frame
+	local pickupTarget: Pickups.Target? = nil -- what the camera centre selected last frame (confirmed-eligible only)
 	local poses = PoseBuffer.new()
 	local views: { [number]: RobotView.RobotView } = {}
 	-- Per opponent slot: the state drawn this frame, and the view-only source reading it (made once).
@@ -121,6 +143,7 @@ function DuelClient.run(script: LuaSourceContainer)
 	local drawnAssignment: { [number]: number } = {}
 
 	local mySlot: number? = nil
+	local myAssignment: number? = nil -- the server's assignment id for this client's current fighter
 	local controller: Controller.Controller? = nil
 	local prediction: Prediction.Prediction? = nil
 	local status = "connecting to the duel..."
@@ -129,6 +152,93 @@ function DuelClient.run(script: LuaSourceContainer)
 	local sinceSend = 0
 	local sent = 0
 	local frameRate = 60
+
+	-- Own hand. `hand` is the prediction: the server's hand at the newest snapshot's lastSeq with this client's later
+	-- records replayed through DuelItems.stepHand (the same function the server steps). `ring` keeps those records by seq.
+	local hand = DuelItems.newHand()
+	local ring: { [number]: HandRecord } = {}
+	local reconciledFrom: DuelNet.PoseFighter? = nil -- the snapshot `hand` was last rebuilt from
+	local handDirty = false -- a correction changed the ring: rebuild
+	local lastTick: DuelNet.Tick? = nil
+	-- Edges waiting for the next record (each goes into exactly one), and the power key's level.
+	local pendingDown, pendingUp, pendingThrow = false, false, false
+	local pendingPickup = 0 -- item index of the cue target when E was pressed
+	local cancelPending = false -- cancel the pending power (cursor freed, focus lost): up if charging, then down if set
+	local powerKeyDown = false
+	local handNotice = ""
+
+	local function onFeetMode(mode: string): boolean
+		return mode == "Upright" or mode == "Stumble"
+	end
+
+	local function clearHand(target: DuelItems.Hand)
+		target.held = 0
+		target.mode = "Idle"
+		target.throwHeld = 0
+		target.setCharge = 0
+	end
+
+	-- One record through the hand (live, and again when replaying after a snapshot).
+	local function stepHandWith(target: DuelItems.Hand, record: HandRecord): string
+		local def = if target.held ~= 0 then Pickups.defs()[target.held] else nil
+		local result = DuelItems.stepHand(target, record.tick, record.dt, target.held ~= 0, record.onFeet, def)
+		if result == "throw" then
+			-- The server launches here; the item leaves the hand once. The item itself is drawn only when the server
+			-- confirms it, so a throw never shows before the server has it.
+			clearHand(target)
+		end
+		return result
+	end
+
+	-- The hand report: the held item's pivot pose (PickupAssets.heldCFrame at the own robot's right grip) and the camera
+	-- origin, in the body frame of `state` (the predicted state). The preview maps it back through the wire's own
+	-- quantization (DuelNet.quantizeHand), so it computes with what the server decodes.
+	local function handReport(state: Controller.State, item: Pickups.Item, ownView: RobotView.RobotView): DuelNet.HandReport
+		local pivot = PickupAssets.heldCFrame(item.def, ownView:getGrip("Right"))
+		local at, facing = state.position, state.facing
+		return {
+			item = DuelNet.toBody(at, facing, pivot.Position, true),
+			right = DuelNet.toBody(at, facing, pivot.RightVector, false),
+			up = DuelNet.toBody(at, facing, pivot.UpVector, false),
+			view = DuelNet.toBody(at, facing, workspace.CurrentCamera.CFrame.Position, true),
+		}
+	end
+
+	local function resetHandPrediction()
+		table.clear(ring)
+		hand = DuelItems.newHand()
+		reconciledFrom = nil
+		handDirty = false
+		lastTick = nil
+		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
+		cancelPending = false
+	end
+
+	-- Rebuild the hand from the newest snapshot of this fighter: its hand at lastSeq, then every own record after it.
+	local function reconcileHand(serverSelf: DuelNet.PoseFighter, own: Prediction.Prediction)
+		reconciledFrom = serverSelf
+		handDirty = false
+		hand = DuelItems.copyHand(serverSelf.hand)
+		for seq = serverSelf.lastSeq + 1, own.seq do
+			local record = ring[seq]
+			if record ~= nil then
+				stepHandWith(hand, record)
+			end
+		end
+	end
+
+	-- This client's own fighter in the newest snapshot, only if it is the current assignment: a late snapshot of the
+	-- previous occupant (this player before a rejoin) never feeds the new fighter's hand, items or reconcile.
+	local function ownLatest(): DuelNet.PoseFighter?
+		if mySlot == nil then
+			return nil
+		end
+		local latest = poses:latest(mySlot :: number)
+		if latest ~= nil and myAssignment ~= nil and latest.assignment ~= myAssignment then
+			return nil
+		end
+		return latest
+	end
 
 	local function viewFor(slot: number): RobotView.RobotView
 		local existing: RobotView.RobotView? = views[slot]
@@ -170,10 +280,12 @@ function DuelClient.run(script: LuaSourceContainer)
 				controller = fresh
 				prediction = Prediction.new(fresh, message.seq :: number, message.generation :: number)
 				cachedOwnSource = ownSource()
+				resetHandPrediction()
 				if mySlot ~= nil and mySlot ~= slot and views[mySlot] then
 					setTag(views[mySlot], nil, slotColor(mySlot))
 				end
 				mySlot = slot
+				myAssignment = if type(message.assignment) == "number" then message.assignment else nil
 				fixed:reset()
 				cameraRig:snap(facing)
 				notice = "assigned " .. slotName(slot)
@@ -181,8 +293,21 @@ function DuelClient.run(script: LuaSourceContainer)
 				local own = prediction
 				if own ~= nil then
 					local applied = own.corrections
+					local rebasedBefore = own.rebases
 					local moved = own:correct(message.seq :: number, message.state, message.generation :: number, message.rebase == true)
 					if own.corrections > applied then
+						-- The correction renumbered or dropped records: keep the ring in step with Prediction.ticks (a rebase drops
+						-- every unconfirmed record; a replay keeps those up to own.seq).
+						if own.rebases > rebasedBefore then
+							table.clear(ring)
+						else
+							for seq in ring do
+								if seq > own.seq then
+									ring[seq] = nil
+								end
+							end
+						end
+						handDirty = true
 						notice = string.format(
 							"%s #%d gen %d (%.2f studs, %d replayed)",
 							if message.rebase then "rebased at" else "corrected at",
@@ -229,16 +354,53 @@ function DuelClient.run(script: LuaSourceContainer)
 			end
 		end,
 		onCursorToggle = function()
-			cameraRig:toggleCursor()
+			if cameraRig:toggleCursor() then
+				cancelPending = true
+			end
 		end,
 		onViewToggle = function()
 			cameraRig:toggleView()
+		end,
+		-- E: pick up the cue's target (the render step sets it, and only with a server-confirmed empty hand on the feet).
+		onPickUp = function()
+			local chosen = pickupTarget
+			local item = if chosen then mirror.byId[chosen.id] else nil
+			if item == nil then
+				handNotice = "nothing to pick up"
+				return
+			end
+			pendingPickup = item.order
+			handNotice = "pick up " .. item.id
+		end,
+		-- Right button: power charge (edge down), power set (edge up). Only on the feet with the cursor locked.
+		onPowerPressed = function()
+			powerKeyDown = true
+			local own = controller
+			if own == nil or not onFeetMode(own:getState().mode) or cameraRig.cursorFree then
+				cancelPending = true
+				return
+			end
+			pendingDown = true
+		end,
+		onPowerReleased = function()
+			powerKeyDown = false
+			pendingUp = true
+		end,
+		-- Left button: throw. Whether it is sent is decided at the record: only from a pending power (Charging or Set).
+		onThrow = function()
+			local own = controller
+			if own ~= nil and onFeetMode(own:getState().mode) and not cameraRig.cursorFree then
+				pendingThrow = true
+			end
 		end,
 	}, nil)
 	table.insert(
 		connections,
 		UserInputService.WindowFocusReleased:Connect(function()
 			pendingRecover = false
+			pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
+			powerKeyDown = false
+			cancelPending = true
 		end)
 	)
 
@@ -247,7 +409,21 @@ function DuelClient.run(script: LuaSourceContainer)
 		if own == nil or mySlot == nil then
 			return "duel      " .. status
 		end
-		local serverSelf = poses:latest(mySlot :: number)
+		local serverSelf = ownLatest()
+		local itemParts = {}
+		for _, item in mirror.items do
+			table.insert(itemParts, item.id .. " " .. string.lower(item.status))
+		end
+		local def = if hand.held ~= 0 then Pickups.defs()[hand.held] else nil
+		local handLine = string.format(
+			"hand %s %s %.0f%%  (server held %d)  items %s  %s",
+			if def then def.id else "empty",
+			hand.mode,
+			(if def then DuelItems.charge(hand, def) else 0) * 100,
+			if serverSelf then serverSelf.hand.held else 0,
+			table.concat(itemParts, ", "),
+			handNotice
+		)
 		local behind = own.seq - own.serverSeq
 		local opponents = {}
 		for slot in poses.slots do
@@ -264,7 +440,8 @@ function DuelClient.run(script: LuaSourceContainer)
 		return string.format(
 			"duel      you %s  seq %d  server at %d (%d behind, %.0f ms)%s  sent %d\n"
 				.. "          corrections %d (gen %d, %d rebased, last %.3f studs, %d replayed)  snapshots %d (late %d)  delay %.0f ms\n"
-				.. "          opponents %s  (%s)",
+				.. "          opponents %s  (%s)\n"
+				.. "          %s",
 			slotName(mySlot :: number),
 			own.seq,
 			own.serverSeq,
@@ -281,7 +458,8 @@ function DuelClient.run(script: LuaSourceContainer)
 			poses.late,
 			Duel.InterpDelay * 1000,
 			if #opponents > 0 then table.concat(opponents, ", ") else "none",
-			notice
+			notice,
+			handLine
 		)
 	end
 
@@ -299,23 +477,50 @@ function DuelClient.run(script: LuaSourceContainer)
 		local own = prediction
 		if own ~= nil then
 			fixed:advance(frameTime, function(dt: number)
-				local tick = DuelNet.quantize(move, sprint, forward, pitch, pendingRecover)
+				-- This record's edges (each goes into exactly one record). A pending power cancel is two records: up while it
+				-- is charging, then down once it is set. A power key that is up while the hand still charges (the up edge was
+				-- dropped by a rebase) sends the up again.
+				local down: boolean, up: boolean, throw: boolean, pickup: number = pendingDown, pendingUp, false, pendingPickup
+				if cancelPending then
+					if hand.mode == "Charging" then
+						up = true
+					elseif hand.mode == "Set" then
+						down = true
+						cancelPending = false
+					else
+						cancelPending = false
+					end
+				end
+				if not powerKeyDown and hand.mode == "Charging" then
+					up = true
+				end
+				-- A click throws only from a pending power (Charging or Set) with the item in hand: a plain click sends nothing.
+				if pendingThrow and hand.held ~= 0 and hand.mode ~= "Idle" then
+					throw = true
+				end
+				pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
+				local actions: DuelNet.Actions? = nil
+				if down or up or throw or pickup ~= 0 then
+					local edges: DuelNet.Actions = {}
+					edges.powerDown, edges.powerUp, edges.throw, edges.pickup = down, up, throw, pickup
+					actions = edges
+				end
+				local tick = DuelNet.quantize(move, sprint, forward, pitch, pendingRecover, actions)
 				pendingRecover = false
 				own:step(tick, dt)
+				lastTick = tick
+				local record: HandRecord = { tick = tick, dt = dt, onFeet = onFeetMode(own.controller:getState().mode) }
+				ring[own.seq] = record
+				ring[own.seq - Duel.ReplayTicks] = nil
+				stepHandWith(hand, record)
 			end)
 			if mySlot then
-				local serverSelf = poses:latest(mySlot :: number)
+				local serverSelf = ownLatest()
 				if serverSelf then
 					own:acknowledge(serverSelf.lastSeq)
-				end
-			end
-			sinceSend += frameTime
-			if sinceSend >= 1 / Duel.SendRate then
-				sinceSend = 0
-				local packet = own:packet()
-				if packet then
-					inputRemote:FireServer(DuelNet.encodeInput(packet))
-					sent += 1
+					if serverSelf ~= reconciledFrom or handDirty then
+						reconcileHand(serverSelf, own)
+					end
 				end
 			end
 		end
@@ -367,8 +572,83 @@ function DuelClient.run(script: LuaSourceContainer)
 			cameraRig:update(frameTime, spawn, Tuning.Arena.SpawnFacing, false, 0, nil)
 		end
 
-		-- HUD: the crosshair, and who is who.
-		throwView:update(nil, nil, nil, "Idle")
+		-- Items, from the server's snapshots at the same render time as the poses. An item the own fighter holds (or just
+		-- threw) is taken from the newest snapshot, so a confirmed pickup or throw shows without the interpolation delay.
+		-- A held item is drawn at its holder's grip (own robot or the opponent's view); one live instance of each asset.
+		local ownFighter = if mySlot then ownLatest() else nil
+		local sampledItems = poses:sampleItems(renderTime)
+		local newestItems = poses:latestItems()
+		table.clear(heldPoses)
+		for _, item in mirror.items do
+			local shownItem = sampledItems[item.order]
+			local newestItem = if newestItems then newestItems[item.order] else nil
+			if
+				newestItem ~= nil
+				and mySlot ~= nil
+				and (newestItem.holder == mySlot or (shownItem ~= nil and shownItem.holder == mySlot))
+			then
+				shownItem = newestItem
+			end
+			if shownItem ~= nil then
+				item.status = shownItem.status
+				if shownItem.status == "Held" then
+					local holderView: RobotView.RobotView? = views[shownItem.holder]
+					if holderView ~= nil then
+						heldPoses[item.id] = PickupAssets.heldCFrame(item.def, holderView:getGrip("Right"))
+					end
+				else
+					item.position, item.right, item.up = shownItem.position, shownItem.right, shownItem.up
+				end
+			end
+		end
+
+		-- The pickup cue: the camera centre ray picks a grounded item, only while the server-confirmed hand is empty and the
+		-- fighter is on its feet (predicted and confirmed).
+		if state ~= nil and standing and ownFighter ~= nil and ownFighter.hand.held == 0 and onFeetMode(ownFighter.mode) then
+			local camera = workspace.CurrentCamera.CFrame
+			pickupTarget = mirror:findTarget({ origin = camera.Position, direction = camera.LookVector, body = state.position })
+		else
+			pickupTarget = nil
+		end
+		local ownView: RobotView.RobotView? = if mySlot then views[mySlot :: number] else nil
+		pickupView:update(mirror, if ownView then ownView:getGrip("Right") else CFrame.new(), pickupTarget, false, nil, heldPoses)
+
+		-- HUD: the crosshair, the meter and the throw preview from the predicted hand (the server's hand plus this client's
+		-- later records), and who is who. The preview is the launch the server will compute at a throw: the held item's pose,
+		-- the quantized look of the newest record, the predicted velocity and the local charge. It clears the moment the
+		-- hand goes Idle or empty (a confirmed throw, a cancel, a fall or a correction that drops the pending power).
+		local heldItem = if hand.held ~= 0 then itemByOrder[hand.held] else nil
+		local lookTick = lastTick
+		if standing and state ~= nil and heldItem ~= nil and hand.mode ~= "Idle" and lookTick ~= nil and ownView ~= nil then
+			local charge = DuelItems.charge(hand, heldItem.def)
+			local _, power = ItemFlight.power(heldItem.def, charge)
+			local report = DuelNet.quantizeHand(handReport(state, heldItem, ownView))
+			local launch = DuelItems.throwLaunch(world, heldItem.def, state, report, lookTick, charge)
+			ItemFlight.predict(world, heldItem.def, launch, fixed.step, Tuning.Pickups.Preview.MaxTime, previewPath)
+			throwView:update(power, previewPath, heldItem.id, hand.mode)
+		else
+			throwView:update(nil, nil, if heldItem then heldItem.id else nil, "Idle")
+		end
+
+		-- Send the input (after the views, so the hand report is built from this frame's grip and camera).
+		if own ~= nil then
+			sinceSend += frameTime
+			if sinceSend >= 1 / Duel.SendRate then
+				sinceSend = 0
+				local packet = own:packet()
+				if packet then
+					-- While the server-confirmed hand holds an item: its pivot pose and the camera origin in the body frame of
+					-- the predicted state, which is what the server launches or drops from.
+					local confirmed = if ownFighter then ownFighter.hand.held else 0
+					local held = if confirmed ~= 0 then itemByOrder[confirmed] else nil
+					if held ~= nil and state ~= nil and ownView ~= nil then
+						packet.hand = handReport(state, held, ownView)
+					end
+					inputRemote:FireServer(DuelNet.encodeInput(packet))
+					sent += 1
+				end
+			end
+		end
 		local opponentCount = 0
 		for slot in poses.slots do
 			if slot ~= mySlot then
@@ -402,6 +682,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		end
 		input:destroy()
 		throwView:destroy()
+		pickupView:destroy()
 		debugView:destroy()
 		for _, view in views do
 			view:destroy()

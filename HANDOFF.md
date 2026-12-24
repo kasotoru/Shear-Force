@@ -4,7 +4,83 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. Pass 4 Phase 2, shared pickups, starts from this baseline.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock) is built on it and checked offline, with a one-client Studio smoke test; the two-client Founder check is pending.** Phases 3-4 have not started.
+
+### Phase 2: shared sword and rock (built on `a810e5f`)
+
+- **Actions ride the input records.** `DuelNet.Tick` flags:
+  - `1` sprint and `2` Space, as before;
+  - `4` power down and `8` power up (right mouse edges);
+  - `16` throw (left mouse, sent only while a power is pending);
+  - bits `32|64` the pickup item index (1 sword, 2 rock): E toward the cue target.
+  - The record stays 6 bytes.
+  - Each press belongs to one seq. The server steps it once, ignores duplicates, and drops it with old-generation records after a rebase, as with the Space press.
+  - Charge time counts in fighter steps (1/120 s), so the client and server agree exactly.
+- **Server-owned items (`src/shared/DuelItems.luau`, pure).** One pool wraps a `Pickups` instance for the items; its own single hand is unused. Each slot gets a hand: `held`, `mode` (Idle, Charging or Set), `throwHeld` and `setCharge`.
+  - `stepHand` holds the Pass 2 throw rules and is shared with the client's prediction.
+  - **Pickup** requires a Grounded item, an empty hand, the fighter on its feet, and `Pickups.reachable` (reach plus obstruction). The client's crosshair aim is not re-checked.
+  - **Contested pickups:** records are stepped in order, and the starting slot alternates every `DuelSession.step`. Two presses for one item give one holder, and the second is refused. In the spec, each slot won 4 of 8 same-tick phases.
+  - **Throws** go through `DuelItems.throwLaunch`, which wraps `ItemFlight.launch`, with:
+    - the last valid hand report, in the body frame;
+    - the record's quantized look (`DuelNet.lookOf`);
+    - the server's velocity and charge.
+  - Flights step once per server fixed step. An item that leaves the arena returns to its spawn, Grounded.
+  - **A fall** (not on its feet) or **a leave** cancels the charge and drops the item once, with `ItemFlight.dropLaunch`, from the last valid hold pose and the server's velocity. It settles and either fighter can pick it up.
+  - The server never clones or moves the Workspace assets. `DuelServer` lists the available items with `PickupAssets.find`.
+- **Hand report (input packet):** an optional 18-byte trailer, attached while the server-confirmed hand holds an item.
+  - It carries the held item's pivot, its right and up axes, and the camera origin, in the body frame of the predicted state.
+  - The server accepts it within `Tuning.Duel.Items.MaxHoldOffset` (6) and `MaxViewOffset` (24), and keeps the last valid report.
+  - The fallbacks are `DefaultHold` and `DefaultView`. A report is cleared on pickup, so a throw before the first report would use `DefaultHold`. The client attaches reports once the snapshot shows the item held, before it can charge.
+- **Assignments:**
+  - A new fighter starts at `generationFloor`, a generation above any earlier occupant's. A previous occupant's in-flight packets are therefore old-generation and cannot act; they cause at most one extra fresh state.
+  - The "assign" message carries `assignment`. The client ignores own-slot snapshots of any other assignment (`ownLatest` in `Duel.luau`), so a late snapshot of the previous occupant never fills the new hand.
+  - A new fighter starts empty-handed.
+- **Snapshot:**
+  - Per fighter, the server hand at `lastSeq`: u8 held, u8 mode, f32 throwHeld, f32 setCharge, after the assignment. `FIGHTER_BASE` is 156.
+  - After the fighters, the items: 41 bytes each (index, status, holder slot, u16 throws, position, right, up).
+  - Sizes: 249 bytes for one fighter with both items, 405 for both upright, and 629 for the worst case (both getting up, both items in flight). All fit the 900-byte unreliable budget.
+- **Client (`Duel.luau`, `PoseBuffer`, `PickupView`):**
+  - Input's existing E and mouse handlers set pending edges, and each fixed step puts them into exactly one record.
+  - **Local hand:** a ring of own records. Each own snapshot copies its hand at `lastSeq` and replays the later records through `stepHand`.
+    - After a rebase the ring is cleared, and after a replay the entries past the corrected seq are dropped.
+    - A throw press lost to a rebase leaves the hand holding.
+    - A `powerUp` lost to a rebase while the key is up is sent again.
+  - **Items:** drawn from snapshots on the poses' render time, through a display mirror (`Pickups`).
+    - A change of status, `throws` or holder snaps.
+    - Items the player holds or has just thrown use the newest snapshot, so a confirmed pickup or throw shows without the 100 ms interpolation delay.
+    - A held item is drawn at its holder's `getGrip("Right")`, on either robot. `PickupView.update` gained an optional `heldPoses` argument; the solo calls are unchanged.
+  - **Pickup cue:** the solo `findTarget`, shown only when the server-confirmed hand is empty and the fighter is on its feet.
+  - **Preview and meter:** `throwLaunch` with the wire-quantized hand report, the newest record's look, the predicted velocity and the local charge. They clear as soon as the predicted hand is Idle or empty, or the fighter is not standing.
+  - The F3 `duel` line gains the hand, the server-held item and the item states.
+- **Specs:** `tests/spec/duelitems.spec.luau` (16), SCRIPT-RUNTIME:
+  - the codec, bad hand reports and the packet sizes;
+  - the hand state machine;
+  - simultaneous pickup, same-tick and a few ms apart, and the slot-order check;
+  - two hands holding different items with independent charges, the server hand equal to the client replay;
+  - sword and rock throws and retrieval by the other fighter, the launch equal to the client's within 1e-3;
+  - a fall mid-charge;
+  - a disconnect while charging, then a rejoin with empty hands and a normal pickup;
+  - a duplicated THROW packet;
+  - a rebase with an old-generation THROW and PICKUP, including the client reconcile;
+  - a continue correction replaying a throw;
+  - a leave and rejoin with packets in flight;
+  - out of bounds;
+  - refusals (out of reach, behind the crate, fallen).
+  - `duel.spec` was updated only for the new flag mask, the pose size and `items` in hand-built poses.
+- **Checks:**
+  - `python tools/run_tests.py --only duel,duelitems,pickups,throws,charge,interrupts,injury,posture`: 98 passed, 0 failed, including the hitch and reconnect regressions.
+  - `python tools/check.py`: 7 passed, 1 failed. Rojo build, sourcemap and wiring, stylua, selene and luau-lsp strict pass, and the offline tests pass 219/219. The one failure is the file scan of the untracked `assets/` only.
+  - `git diff --check`: clean.
+- **Studio smoke test (orchestrator, one client, Play):**
+  - Rojo had synced the new modules.
+  - Starting the game raised no script errors. The fighter was assigned P1, and the Workspace held exactly one sword and one rock at their spawns.
+  - E presses, walking and F3 ran without errors. The F3 line showed 0 corrections, an empty server-confirmed hand, and both items grounded.
+  - Not exercised: the pickup itself. The camera ignored the synthetic mouse, so the crosshair could not be put on an item.
+  - Also not exercised: throws, two clients, drops and rejoins.
+- **Pending (Founder, two clients):** one sword and one holder under a race; different powers on both; throw and retrieval by the other fighter; a fall and a disconnect mid-charge; a rejoin with empty hands.
+  - The visual placement of held items in each robot's hand, especially the sword's hold axes on the opponent.
+  - The cue and highlight feel, and the meter and preview under real latency.
+- **Known limits:** `LightThrowCap` (legless throws) does not apply in the duel, because duel injuries come later. Hits from thrown items do no damage yet.
 
 ### Phase 1: two fighters and responsive replicated movement
 
@@ -77,9 +153,9 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
   - **Studio only:** the visible rig on a reconnect (fresh spawn, own aim, no leftover ragdoll) and the camera behaviour.
     - Not reset on a reconnect: the view's short smoothing values (`leanView`, `pushOff`, `armPose`), which relax within a fraction of a second.
     - If an arm visibly pops on a reconnect, start there.
-- **Opponent (`src/shared/PoseBuffer.luau`):** the server broadcasts every fighter's pose at 30 Hz (`DuelNet.encodePose`, 302-526 bytes for two). Clients draw others `InterpDelay` (0.1 s) behind the quickest-arrival estimate, blending positions, feet, lean and the fall; a mode change snaps to the newer snapshot. The pose feeds the same `RobotView` through a view-only source; a fall shows as the client-side ragdoll on both screens.
+- **Opponent (`src/shared/PoseBuffer.luau`):** the server broadcasts every fighter's pose at 30 Hz (`DuelNet.encodePose`; since Phase 2, 405 bytes for two upright fighters with both items and 629 for the worst case). Clients draw others `InterpDelay` (0.1 s) behind the quickest-arrival estimate, blending positions, feet, lean and the fall; a mode change snaps to the newer snapshot. The pose feeds the same `RobotView` through a view-only source; a fall shows as the client-side ragdoll on both screens.
 - **View (`RobotView`):** `RobotView.new(key)` makes one working copy per slot (`ShearForceRobotR15_Duel1`, `_Duel2`), cloned from the saved rig. Also new: `setVisible`, `setVisorColor`, and `viewOnly`, a `Source` that draws the ragdoll without feeding it back. An opponent carries a name board ("P2 · name").
-- **Controls in the duel:** WASD, Shift, Space (get up, sent with the record), Q, M, F3 (adds a `duel` line: seq, server ack and lag, corrections, snapshots, opponent mode). R does nothing ("no reset in a duel"). E, mouse buttons and the 1-6/Z/X/C debug keys do nothing yet. The items stay parked at their spawns.
+- **Controls in the duel:** WASD, Shift, Space (get up, sent with the record), Q, M, F3 (adds a `duel` line: seq, server ack and lag, corrections, snapshots, opponent mode). R does nothing ("no reset in a duel"). Since Phase 2, E, right mouse and left mouse pick up and throw (see Phase 2). The 1-6/Z/X/C debug keys do nothing.
 - **Remotes:** `ReplicatedStorage.ShearForceDuel` with `Input` and `Pose` (UnreliableRemoteEvent) and `Control` (RemoteEvent: assign, correction, waiting; the client sends "hello" on start, so a restarted client resyncs).
 - **Checks:** `tests/spec/duel.spec.luau` (29 specs; Fix Phase 2 added the aim round-trip, the pose size when fallen or getting up, a stationary fighter looking up and down, a stale or held fighter keeping its aim, aim changing only with stepped records, slot reuse starting from the fighter's own spawn aim, the yaw-wrap and pitch interpolation, and a replacement never inheriting the old aim) runs the session with two or three simulated clients over a simulated network:
   - codecs: bounds, malformed and NaN packets, the pose size;
