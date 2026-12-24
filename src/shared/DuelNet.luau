@@ -218,6 +218,7 @@ export type PoseGetUp = { from: Vector3, to: Vector3, direction: Vector3, fromAn
 
 export type PoseFighter = {
 	slot: number,
+	assignment: number, -- server-issued identity of the slot assignment (u32); a new one means a new fighter
 	userId: number,
 	lastSeq: number, -- the newest input seq the server has consumed for this fighter
 	stale: boolean, -- the server is stepping neutral input for it (its input is late)
@@ -245,6 +246,7 @@ export type Pose = { time: number, fighters: { PoseFighter } }
 -- `yaw` and `pitch` are the quantized Tick units of the last accepted record (u16 and i8).
 export type PoseSource = {
 	slot: number,
+	assignment: number,
 	userId: number,
 	lastSeq: number,
 	stale: boolean,
@@ -253,8 +255,8 @@ export type PoseSource = {
 	state: Controller.State,
 }
 
--- slot, userId, lastSeq, mode, flags, u16 aim yaw, i8 aim pitch, 9 vectors, 4 numbers
-local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 9 * 12 + 4 * 4
+-- slot, userId, lastSeq, mode, flags, u16 aim yaw, i8 aim pitch, u32 assignment, 9 vectors, 4 numbers
+local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 4 + 9 * 12 + 4 * 4
 local FALL_BYTES = 5 * 12 + 2 * 4
 local GETUP_BYTES = 3 * 12 + 2 * 4
 
@@ -314,7 +316,8 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }): buffer
 		buffer.writeu8(b, at + 14, flags)
 		buffer.writeu16(b, at + 15, source.yaw % 65536)
 		buffer.writei8(b, at + 17, math.clamp(source.pitch, -127, 127))
-		at += 18
+		buffer.writeu32(b, at + 18, source.assignment % 4294967296)
+		at += 22
 		for _, v in { state.position, state.velocity, state.facing, state.lean, state.accel } do
 			at = writeVector(b, at, v)
 		end
@@ -372,7 +375,8 @@ function DuelNet.decodePose(data: any): Pose?
 		end
 		local aimYaw = DuelNet.yawRadians(buffer.readu16(b, at + 15))
 		local aimPitch = DuelNet.pitchRadians(math.clamp(buffer.readi8(b, at + 17), -127, 127))
-		at += 18
+		local assignment = buffer.readu32(b, at + 18)
+		at += 22
 		local v = {}
 		for index = 1, 9 do
 			v[index], at = readVector(b, at)
@@ -384,6 +388,7 @@ function DuelNet.decodePose(data: any): Pose?
 		end
 		local fighter: PoseFighter = {
 			slot = slot,
+			assignment = assignment,
 			userId = userId,
 			lastSeq = lastSeq,
 			stale = bit32.band(flags, STALE_BIT) ~= 0,

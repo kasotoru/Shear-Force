@@ -346,8 +346,8 @@ T.test("duel: pose snapshots round-trip, a fall and a get-up included, inside on
 	end
 	T.check(b:getState().mode == "Fallen", "b is down")
 	local sources = {
-		{ slot = 1, userId = 9000000001, lastSeq = 1234, stale = false, yaw = 0, pitch = 0, state = a:getState() },
-		{ slot = 2, userId = -2, lastSeq = 77, stale = true, yaw = 0, pitch = 0, state = b:getState() },
+		{ slot = 1, assignment = 4294967295, userId = 9000000001, lastSeq = 1234, stale = false, yaw = 0, pitch = 0, state = a:getState() },
+		{ slot = 2, assignment = 7, userId = -2, lastSeq = 77, stale = true, yaw = 0, pitch = 0, state = b:getState() },
 	}
 	local data = DuelNet.encodePose(1234.5, sources)
 	local pose = DuelNet.decodePose(data) :: DuelNet.Pose
@@ -355,6 +355,14 @@ T.test("duel: pose snapshots round-trip, a fall and a get-up included, inside on
 	T.near(pose.time, 1234.5, 1e-9, "server time")
 	local fa, fb = pose.fighters[1], pose.fighters[2]
 	T.check(fa.userId == 9000000001 and fa.lastSeq == 1234 and not fa.stale and fa.mode == "Upright", "fighter 1")
+	T.check(fa.assignment == 4294967295 and fb.assignment == 7, "assignments round-trip, near 2^32 - 1 included")
+	local wrapped = DuelNet.decodePose(
+		DuelNet.encodePose(
+			1,
+			{ { slot = 1, assignment = 4294967296 + 5, userId = 1, lastSeq = 1, stale = false, yaw = 0, pitch = 0, state = a:getState() } }
+		)
+	) :: DuelNet.Pose
+	T.check(wrapped.fighters[1].assignment == 5, "an assignment past 2^32 wraps")
 	T.check(fb.userId == -2 and fb.stale and fb.mode == "Fallen" and fb.fall ~= nil, "fighter 2 is down")
 	T.check((fa.position - a:getState().position).Magnitude < 1e-4, "position")
 	local fall = fb.fall :: DuelNet.PoseFall
@@ -383,14 +391,40 @@ local function yawOfDirection(direction: Vector3): number
 	return math.atan2(-direction.X, -direction.Z) % TWO_PI
 end
 
-local function poseSource(slot: number, userId: number, yaw: number, pitch: number, state: Controller.State): DuelNet.PoseSource
-	return { slot = slot, userId = userId, lastSeq = 1, stale = false, yaw = yaw, pitch = pitch, state = state }
+local function poseSource(
+	slot: number,
+	userId: number,
+	yaw: number,
+	pitch: number,
+	state: Controller.State,
+	assignment: number?
+): DuelNet.PoseSource
+	return {
+		slot = slot,
+		assignment = assignment or userId,
+		userId = userId,
+		lastSeq = 1,
+		stale = false,
+		yaw = yaw,
+		pitch = pitch,
+		state = state,
+	}
 end
 
 -- A one-fighter snapshot aimed at yaw/pitch (radians), by way of the same quantizer a record uses.
-local function aimedSnapshot(time: number, slot: number, userId: number, yaw: number, pitch: number, state: Controller.State): DuelNet.Pose
+local function aimedSnapshot(
+	time: number,
+	slot: number,
+	userId: number,
+	yaw: number,
+	pitch: number,
+	state: Controller.State,
+	assignment: number?
+): DuelNet.Pose
 	local tick = DuelNet.quantize(NONE, false, Vector3.new(-math.sin(yaw), 0, -math.cos(yaw)), pitch, false)
-	return DuelNet.decodePose(DuelNet.encodePose(time, { poseSource(slot, userId, tick.yaw, tick.pitch, state) })) :: DuelNet.Pose
+	return DuelNet.decodePose(
+			DuelNet.encodePose(time, { poseSource(slot, userId, tick.yaw, tick.pitch, state, assignment) })
+		) :: DuelNet.Pose
 end
 
 T.test("duel: pose snapshots carry the last accepted aim, quantized like a record", function()
@@ -449,8 +483,8 @@ T.test("duel: the pose packet size with both fighters upright, fallen and gettin
 		c.state.getUp = { from = fall.pivot, to = fall.pivot, fromAngle = 1, direction = fall.direction, elapsed = 0.2 }
 	end
 	local gettingUp = DuelNet.encodePose(1, sources())
-	-- 10 header + per fighter 18 (slot, userId, seq, mode, flags, aim) + 108 vectors + 16 numbers = 141 (+68 fall, +44 get-up).
-	local base, fall, getUp = 1 + 8 + 4 + 1 + 1 + 3 + 9 * 12 + 4 * 4, 5 * 12 + 2 * 4, 3 * 12 + 2 * 4
+	-- 10 header + per fighter 22 (slot, userId, seq, mode, flags, aim, assignment) + 108 vectors + 16 numbers = 145 (+68 fall, +44 get-up).
+	local base, fall, getUp = 1 + 8 + 4 + 1 + 1 + 3 + 4 + 9 * 12 + 4 * 4, 5 * 12 + 2 * 4, 3 * 12 + 2 * 4
 	T.check(buffer.len(upright) == 10 + 2 * base, "two upright: computed size")
 	T.check(buffer.len(fallen) == 10 + 2 * (base + fall), "two fallen: computed size")
 	T.check(buffer.len(gettingUp) == 10 + 2 * (base + fall + getUp), "two getting up: computed size")
@@ -462,6 +496,7 @@ T.test("duel: the pose packet size with both fighters upright, fallen and gettin
 			buffer.len(gettingUp)
 		)
 	)
+	T.check(buffer.len(upright) < 900 and buffer.len(fallen) < 900, "upright and fallen fit one unreliable packet")
 	T.check(buffer.len(gettingUp) < 900, "the largest case fits one unreliable packet")
 	local decoded = DuelNet.decodePose(gettingUp) :: DuelNet.Pose
 	T.check(#decoded.fighters == 2 and decoded.fighters[1].getUp ~= nil and decoded.fighters[2].fall ~= nil, "decodes whole")
@@ -1031,7 +1066,10 @@ T.test("duel: the opponent is interpolated between snapshots and a fall starts o
 	local function snapshot(time: number)
 		poses:push(
 			DuelNet.decodePose(
-				DuelNet.encodePose(time, { { slot = 2, userId = 5, lastSeq = 1, stale = false, yaw = 0, pitch = 0, state = c:getState() } })
+				DuelNet.encodePose(
+					time,
+					{ { slot = 2, assignment = 1, userId = 5, lastSeq = 1, stale = false, yaw = 0, pitch = 0, state = c:getState() } }
+				)
 			) :: DuelNet.Pose
 		)
 	end
@@ -1129,6 +1167,217 @@ T.test("duel: a replacement fighter never inherits the previous occupant's aim",
 			"the returning fighter's aim only, at " .. time
 		)
 	end
+end)
+
+-- -----------------------------------------------------------------------------------------------------------
+-- Review repro: a slot reassigned without the observer ever seeing it empty
+
+T.test("duel: a slot assignment is a server-issued identity that only a new fighter changes", function()
+	local session = DuelSession.new(world, spawns())
+	T.check(session:join(1, "a") == 1 and session:join(2, "b") == 2, "joined")
+	local function assignmentOf(id: number): number
+		return (session:fighterOf(id) :: DuelSession.Fighter).assignment
+	end
+	local function poseAssignment(slot: number): number?
+		for _, source in session:poseSources() do
+			if source.slot == slot then
+				return source.assignment
+			end
+		end
+		return nil
+	end
+	local a, b = assignmentOf(1), assignmentOf(2)
+	T.check(a >= 1 and b > a, "a session-wide counter starting at 1: " .. a .. ", " .. b)
+	T.check(poseAssignment(1) == a and poseAssignment(2) == b, "poseSources carries it")
+	-- Corrections, holds and resyncs of the same fighter leave it alone.
+	session:receive(2, aimRecords(1, 20, 1.0, 0.5, 0))
+	session:receive(2, {
+		first = 21,
+		ticks = aimRecords(21, 10, 1.0, 0.5, 0).ticks,
+		ack = 0,
+		check = { seq = 22, position = Vector3.new(50, 0, 50), mode = 1 },
+	})
+	for _ = 1, 30 do
+		session:step(1 / 60)
+	end
+	local f = session:fighterOf(2) :: DuelSession.Fighter
+	T.check(f.generation >= 1 and not f.rebased, "a continue correction was sent")
+	T.check(assignmentOf(2) == b and poseAssignment(2) == b, "kept through a continue correction")
+	session:resync(2)
+	T.check(f.holding and f.rebased, "a rebase hold")
+	T.check(assignmentOf(2) == b and poseAssignment(2) == b, "kept through a resync / hitch rebase")
+	for _ = 1, Duel.RecoverTimeout * 60 + 30 do
+		session:step(1 / 60) -- RecoverTimeout passes with no answer
+	end
+	T.check(assignmentOf(2) == b, "kept through RecoverTimeout")
+	T.check(assignmentOf(1) == a, "the other fighter is undisturbed")
+	-- The same user leaves and rejoins: a new assignment.
+	session:leave(2)
+	session:join(2, "b")
+	local b2 = assignmentOf(2)
+	T.check(b2 > b and (session:fighterOf(2) :: DuelSession.Fighter).slot == 2, "a rejoin gets a fresh identity in the same slot")
+	-- A different user takes the slot.
+	session:leave(2)
+	session:join(3, "c")
+	local c = assignmentOf(3)
+	T.check(c > b2, "a different user gets a fresh identity")
+	-- A waiting player promoted into a freed slot.
+	T.check(session:join(4, "d") == nil, "a fourth waits")
+	session:leave(1)
+	local d = assignmentOf(4)
+	T.check((session:fighterOf(4) :: DuelSession.Fighter).slot == 1 and d > c, "a promoted player gets a fresh identity")
+	T.check(assignmentOf(3) == c, "the other fighter is undisturbed")
+end)
+
+type Watch = { session: DuelSession.Session, poses: PoseBuffer.PoseBuffer, t: number, frames: number }
+
+local function newWatch(): Watch
+	local session = DuelSession.new(world, spawns())
+	session:join(1, "a")
+	session:join(2, "b")
+	return { session = session, poses = PoseBuffer.new(), t = 0, frames = 0 }
+end
+
+-- One 60 fps frame; every other frame a snapshot reaches the observer (arrival time = server time). `deliver` false:
+-- the snapshot is lost (the unreliable remote dropped it).
+local function watchFrame(w: Watch, deliver: boolean)
+	w.t += FRAME
+	w.frames += 1
+	w.session:step(FRAME)
+	if w.frames % 2 == 0 and deliver then
+		w.poses:push(DuelNet.decodePose(DuelNet.encodePose(w.t, w.session:poseSources())) :: DuelNet.Pose, w.t)
+	end
+end
+
+-- Fighter `id` runs forward looking up (yaw 1.0, pitch 0.6) for `frames` frames; records go in 6-record batches.
+local function feedMover(w: Watch, id: number, frames: number)
+	for n = 1, frames do
+		local f = w.session:fighterOf(id) :: DuelSession.Fighter
+		if n % 6 == 1 then
+			local ticks = {}
+			for _ = 1, 6 do
+				table.insert(
+					ticks,
+					DuelNet.quantize(Vector3.new(1, 0, 0), false, Vector3.new(-math.sin(1.0), 0, -math.cos(1.0)), 0.6, false)
+				)
+			end
+			w.session:receive(id, { first = f.maxReceived + 1, ticks = ticks, ack = f.generation })
+		end
+		watchFrame(w, true)
+	end
+end
+
+type Bleed = { position: number, yaw: number, pitch: number, samples: number }
+
+-- Deliver snapshots for `frames` frames and sample slot 2 at the normal delayed render time after each: how far the
+-- drawn fighter is from `spawn` (studs) and from the spawn's aim (radians).
+local function bleedFrom(w: Watch, frames: number, spawn: Spawn): Bleed
+	local spawnYaw = yawOfDirection(spawn.facing)
+	local out = { position = 0, yaw = 0, pitch = 0, samples = 0 }
+	for _ = 1, frames do
+		watchFrame(w, true)
+		if w.frames % 2 == 0 and w.poses:latest(2) ~= nil then
+			local state, _, aim = w.poses:sample(2, w.poses:renderTime(w.t))
+			local view = aim :: { direction: Vector3, pitch: number }
+			out.position = math.max(out.position, ((state :: Controller.State).position - spawn.position).Magnitude)
+			out.yaw = math.max(out.yaw, angleGap(yawOfDirection(view.direction), spawnYaw))
+			out.pitch = math.max(out.pitch, math.abs(view.pitch))
+			out.samples += 1
+		end
+	end
+	return out
+end
+
+type Variant = { rejoinAs: number, vacancy: boolean }
+
+local function reconnectRun(variant: Variant): (Bleed, number, number)
+	local w = newWatch()
+	feedMover(w, 2, 60)
+	local spawn = spawns()[2]
+	local before = w.poses:latest(2) :: DuelNet.PoseFighter
+	T.check((before.position - spawn.position).Magnitude > 0.5, "the opponent moved away from its spawn")
+	T.check(math.abs(before.aimPitch - 0.6) < 0.02, "and looks up")
+	w.session:leave(2)
+	if variant.vacancy then
+		for _ = 1, 4 do
+			watchFrame(w, true) -- the empty-slot snapshot reaches the observer
+		end
+		T.check(w.poses:latest(2) == nil, "the observer saw the slot empty")
+	end
+	w.session:join(variant.rejoinAs, "returning")
+	local fresh = (w.session:fighterOf(variant.rejoinAs) :: DuelSession.Fighter).assignment
+	return bleedFrom(w, 24, spawn), before.assignment, fresh
+end
+
+local function checkClean(bleed: Bleed, what: string)
+	T.check(bleed.samples >= 8, what .. ": sampled " .. bleed.samples .. " times")
+	T.check(bleed.position < 1e-3, what .. ": drawn at the fresh spawn (off by " .. bleed.position .. " studs)")
+	T.check(bleed.yaw < 0.001, what .. ": aims along the spawn's facing (off by " .. bleed.yaw .. " rad)")
+	T.check(bleed.pitch < 1e-9, what .. ": level (pitch " .. bleed.pitch .. ")")
+end
+
+T.test("duel: the same user reconnecting to its slot shows the fresh spawn, even if the empty slot was never seen", function()
+	local bleed, old, fresh = reconnectRun({ rejoinAs = 2, vacancy = false })
+	T.note(
+		string.format(
+			"duel: reconnect, vacancy missed: bleed %.3f studs, %.2f deg yaw, %.2f deg pitch over %d samples",
+			bleed.position,
+			math.deg(bleed.yaw),
+			math.deg(bleed.pitch),
+			bleed.samples
+		)
+	)
+	T.check(fresh > old, "a fresh assignment identity")
+	checkClean(bleed, "missed vacancy")
+end)
+
+T.test("duel: the same user reconnecting after the observer saw the empty slot also shows the fresh spawn", function()
+	local bleed, old, fresh = reconnectRun({ rejoinAs = 2, vacancy = true })
+	T.check(fresh > old, "a fresh assignment identity")
+	checkClean(bleed, "vacancy seen")
+end)
+
+T.test("duel: a different user taking the slot, vacancy missed, shows only its own spawn pose", function()
+	local bleed, old, fresh = reconnectRun({ rejoinAs = 3, vacancy = false })
+	T.check(fresh > old, "a fresh assignment identity")
+	checkClean(bleed, "different user")
+end)
+
+T.test("duel: corrections and rebases of the same fighter keep the observer's buffered snapshots", function()
+	local w = newWatch()
+	feedMover(w, 2, 60)
+	local f = w.session:fighterOf(2) :: DuelSession.Fighter
+	local assignment = f.assignment
+	local function buffered(): number
+		return #((w.poses :: any).slots[2] :: { any })
+	end
+	local before = buffered()
+	T.check(before >= 6, "history buffered: " .. before)
+	-- A continue correction: the client sends a check the server disagrees with, with records past it.
+	local ticks = {}
+	for _ = 1, 12 do
+		table.insert(ticks, DuelNet.quantize(Vector3.new(1, 0, 0), false, Vector3.new(-math.sin(1.0), 0, -math.cos(1.0)), 0.6, false))
+	end
+	w.session:receive(2, {
+		first = f.maxReceived + 1,
+		ticks = ticks,
+		ack = f.generation,
+		check = { seq = f.maxReceived + 3, position = Vector3.new(80, 0, 80), mode = 1 },
+	})
+	local generation = f.generation
+	feedMover(w, 2, 24)
+	T.check(f.generation > generation and not f.rebased, "a continue correction happened")
+	T.check(buffered() >= before, "kept through a continue correction")
+	-- A rebase (a resync after a hitch) and its hold.
+	w.session:resync(2)
+	feedMover(w, 2, 12)
+	T.check(f.rebased and f.assignment == assignment, "the same fighter after the rebase")
+	T.check(buffered() >= before, "kept through a rebase")
+	local state, latest, aim = w.poses:sample(2, w.poses:renderTime(w.t))
+	local view = aim :: { direction: Vector3, pitch: number }
+	T.check(state ~= nil and latest ~= nil and (latest :: DuelNet.PoseFighter).assignment == assignment, "same identity on the wire")
+	T.check(math.abs(view.pitch - 0.6) < 0.02, "its own aim continues, nothing pulled to the spawn's level")
+	T.check(((state :: Controller.State).position - spawns()[2].position).Magnitude > 0.5, "and it is still where it ran to")
 end)
 
 -- -----------------------------------------------------------------------------------------------------------

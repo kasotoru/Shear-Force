@@ -55,8 +55,11 @@ function PoseBuffer.push(self: PoseBuffer, pose: DuelNet.Pose, arrival: number?)
 	for _, fighter in pose.fighters do
 		present[fighter.slot] = true
 		local entries = self.slots[fighter.slot]
-		if entries == nil or (#entries > 0 and entries[#entries].fighter.userId ~= fighter.userId) then
-			entries = {} -- a new player in the slot: never blend from the one before
+		local last = if entries ~= nil and #entries > 0 then entries[#entries].fighter else nil
+		if entries == nil or (last ~= nil and (last.assignment ~= fighter.assignment or last.userId ~= fighter.userId)) then
+			-- A new slot assignment (another player, or the same one reconnecting, even if the empty slot was never seen):
+			-- never blend from the fighter before. The same assignment keeps its entries through corrections and rebases.
+			entries = {}
 			self.slots[fighter.slot] = entries
 		end
 		table.insert(entries, { time = pose.time, fighter = fighter })

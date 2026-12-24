@@ -116,8 +116,9 @@ function DuelClient.run(script: LuaSourceContainer)
 	-- Per opponent slot: the state drawn this frame, and the view-only source reading it (made once).
 	local shown: { [number]: Controller.State } = {}
 	local sources: { [number]: RobotView.Source } = {}
-	-- Per opponent slot: the userId its view last drew, so a replacement fighter starts from a neutral posture.
-	local drawnUser: { [number]: number } = {}
+	-- Per opponent slot: the server's assignment id its view last drew, so a replacement (or reconnected) fighter starts
+	-- from a neutral posture with no ragdoll or get-up left over.
+	local drawnAssignment: { [number]: number } = {}
 
 	local mySlot: number? = nil
 	local controller: Controller.Controller? = nil
@@ -335,15 +336,19 @@ function DuelClient.run(script: LuaSourceContainer)
 						end)
 						sources[slot] = source
 					end
-					if drawnUser[slot] ~= latest.userId then
-						-- A new occupant (or the slot came back): never inherit the last fighter's head and torso aim.
+					if drawnAssignment[slot] ~= latest.assignment then
+						-- A new slot assignment (another player, or the same one reconnecting, even when this client never
+						-- saw the slot empty): never inherit the last fighter's head and torso aim, ragdoll or get-up.
+						-- endRagdoll(false), not true: freezing would keep the old body's pose for a get-up blend.
+						view:endRagdoll(false)
+						view.getUpFrom = nil
 						Posture.reset(view.posture)
-						drawnUser[slot] = latest.userId
+						drawnAssignment[slot] = latest.assignment
 					end
 					view:update(source :: RobotView.Source, frameTime, aim, nil)
 					setTag(view, slotName(slot) .. " · " .. displayName(latest.userId), slotColor(slot))
 				elseif views[slot] then
-					drawnUser[slot] = nil
+					drawnAssignment[slot] = nil
 					views[slot]:setVisible(false)
 				end
 			end

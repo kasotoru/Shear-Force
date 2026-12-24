@@ -49,6 +49,7 @@ export type Fighter = {
 	id: number,
 	name: string,
 	slot: number,
+	assignment: number, -- server-issued identity of this slot assignment (session-wide counter); never changes for the same fighter
 	controller: Controller.Controller,
 	started: boolean, -- a first packet arrived: from then on the fighter is paced by server time
 	nextSeq: number, -- the next record to step
@@ -100,6 +101,7 @@ export type Session = typeof(setmetatable(
 		world: World.World,
 		spawns: { Spawn },
 		slots: { [number]: Fighter },
+		assignments: number, -- last assignment identity issued
 		waiting: { { id: number, name: string } },
 		outbox: { Message },
 		time: number,
@@ -123,6 +125,7 @@ function DuelSession.new(world: World.World, spawns: { Spawn }): Session
 		world = world,
 		spawns = spawns,
 		slots = {},
+		assignments = 0,
 		waiting = {},
 		outbox = {},
 		time = 0,
@@ -207,10 +210,12 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		return nil
 	end
 	local spawn = self.spawns[slot]
+	self.assignments += 1
 	local fighter: Fighter = {
 		id = id,
 		name = name or tostring(id),
 		slot = slot,
+		assignment = self.assignments,
 		controller = Controller.new(self.world, spawn.position, spawn.facing),
 		started = false,
 		nextSeq = 1,
@@ -466,6 +471,7 @@ function DuelSession.poseSources(self: Session): { DuelNet.PoseSource }
 			local aim = fighter.last or DuelNet.aimed(self.spawns[slot].facing)
 			table.insert(out, {
 				slot = slot,
+				assignment = fighter.assignment,
 				userId = fighter.id,
 				lastSeq = fighter.nextSeq - 1,
 				stale = fighter.stale,

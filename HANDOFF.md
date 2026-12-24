@@ -4,7 +4,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status: Phase 1 built and checked offline (`fabdcb4`). Fix Phase 1 (hitch recovery, `3c47b91`), Fix Phase 2 (opponent aim, `d43a664`) and Fix Phase 3 (regression checks) are done offline. All three Founder checks are pending.** Phases 2-4 (shared pickups onward) have not started; they wait for final Founder approval.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. Pass 4 Phase 2, shared pickups, starts from this baseline.
 
 ### Phase 1: two fighters and responsive replicated movement
 
@@ -30,7 +30,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
     - A new fighter starts from `DuelNet.aimed(spawn.facing)`, which is its own spawn's facing with pitch 0. This covers a new join, a reused slot, a rejoin with the same userId, and a waiting player promoted into a free slot. Slot 2 therefore never starts at yaw 0, and never with the previous occupant's aim.
   - **Wire (`DuelNet`):** `PoseSource` gains `yaw` and `pitch`, the raw Tick units.
     - `PoseFighter` gains `aimYaw` (radians, [0, 2π), the CameraRig convention) and `aimPitch` (radians). `facing` stays the body facing.
-    - The aim adds 3 bytes per fighter: u16 yaw at +15 and i8 pitch at +17. `FIGHTER_BASE` goes from 138 to 141 bytes, and the decoder clamps pitch to ±127. `VERSION` is unchanged, because client and server ship together.
+    - The aim adds 3 bytes per fighter: u16 yaw at +15 and i8 pitch at +17. `FIGHTER_BASE` goes from 139 to 142 bytes (an earlier note said 138 to 141, which was a miscount), and the decoder clamps pitch to ±127. `VERSION` is unchanged, because client and server ship together.
   - **Client:** `PoseBuffer.sample` returns a third value, `Aim` = `{ direction, pitch }`.
     - It interpolates with the same snapshot pair and blend as the pose. Yaw takes the short way across the 0/2π wrap, pitch blends linearly, and a mode change snaps to the newer snapshot.
     - `Duel.luau` passes the aim into the existing `RobotView` posture path, so `Posture.step` applies the current neck and waist limits and smoothing.
@@ -50,7 +50,34 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
     - Disconnect and slot reuse: "a disconnect frees the slot …" and "a new fighter in a reused slot starts from its own spawn's aim".
     - Solo practice: Fix Phases 1-2 touched only the duel files (`DuelSession`, `DuelNet`, `Prediction`, `PoseBuffer`, `Duel.luau`, `duel.spec`, plus `Tuning.Duel.RecoverTimeout`, which only the duel reads), and every practice spec still passes (pickups, ragdoll, injury, swing, strike, throws, gait and the rest).
   - **Repro conditions, recovery results and aim changes** are recorded under Fix Phases 1 and 2 above. The focused hitch regressions re-ran unchanged: 1 correction in each of the 8 cases, fresh input resumed 367-483 ms after the hitch, 0 corrections in the no-hitch controls, and 0.000000 studs between client and server at the same seq.
-- **Opponent (`src/shared/PoseBuffer.luau`):** the server broadcasts every fighter's pose at 30 Hz (`DuelNet.encodePose`, 294-518 bytes for two). Clients draw others `InterpDelay` (0.1 s) behind the quickest-arrival estimate, blending positions, feet, lean and the fall; a mode change snaps to the newer snapshot. The pose feeds the same `RobotView` through a view-only source; a fall shows as the client-side ragdoll on both screens.
+- **Fix Phase 2 follow-up (review: a reconnecting opponent blended with its old pose).** Offline checks passed and the Founder approved the reconnect fix in Studio.
+  - **Cause:** `PoseBuffer` dropped a slot's snapshots only when the userId changed or a snapshot left the slot out. When the same user reconnected to the same slot and the observer never received the empty-slot snapshot (the pose remote is unreliable), the fresh spawn blended with the old buffered pose. The review measured 5.7° of old pitch and 0.51 studs of old position.
+  - **Repro (SCRIPT-RUNTIME, `duel.spec`):** an opponent moves for 1 s with a pitch of 0.6 rad while an observer receives its 30 Hz snapshots. The opponent then leaves without the empty-slot snapshot being delivered, the same user rejoins slot 2, the fresh pose is delivered, and the observer samples at `renderTime` for 24 frames.
+    - With the old `PoseBuffer`, the worst sample was 4.284 studs, 122.7° of yaw and 34.7° of pitch off the fresh spawn.
+    - After the fix: 0.000 studs, 0.00° and 0.00°.
+  - **Fix: a server-issued assignment identity.**
+    - `DuelSession` keeps a session-wide counter, `session.assignments`. Every `join` that creates a fighter increments it and stores it as `fighter.assignment`. That covers a new player, the same user rejoining, and a waiting player promoted into a free slot.
+    - Corrections (continue and rebase), holds, `RecoverTimeout` and `resync` never change it.
+    - `DuelNet` adds it as a u32 at fighter offset +18; the vectors start at +22. `FIGHTER_BASE` is now 146.
+  - **Client:**
+    - `PoseBuffer.push` drops a slot's entries when the assignment or the userId differs from the newest buffered entry. Within one assignment nothing changes: short-path yaw, linear pitch and mode-change snaps.
+    - On a new assignment, `Duel.luau` calls `view:endRagdoll(false)`, which drops a leftover ragdoll without freezing its pose for a get-up blend. It also clears `view.getUpFrom` and runs `Posture.reset(view.posture)` before the first update.
+    - The player's own camera and practice mode are unchanged.
+  - **Specs:**
+    - the assignment identity is stable for the same fighter and new for a new one;
+    - a same-user reconnect with and without the empty-slot snapshot, checking rendered position and aim;
+    - a different user taking the slot with the empty-slot snapshot missed;
+    - corrections and rebases keep the observer's buffered snapshots;
+    - the codec round-trip, with the u32 wrapping.
+  - **Pose sizes for two fighters (SCRIPT-RUNTIME):** 302 bytes upright, 438 bytes fallen and 526 bytes getting up, each under the 900-byte unreliable budget.
+  - **Checks:**
+    - `python tools/run_tests.py --only duel,posture`: 42 passed, 0 failed.
+    - `python tools/check.py`: 7 passed, 1 failed. Everything passes except the file scan, which flags only the untracked `assets/`. The offline tests pass 203/203.
+    - `git diff --check`: clean.
+  - **Studio only:** the visible rig on a reconnect (fresh spawn, own aim, no leftover ragdoll) and the camera behaviour.
+    - Not reset on a reconnect: the view's short smoothing values (`leanView`, `pushOff`, `armPose`), which relax within a fraction of a second.
+    - If an arm visibly pops on a reconnect, start there.
+- **Opponent (`src/shared/PoseBuffer.luau`):** the server broadcasts every fighter's pose at 30 Hz (`DuelNet.encodePose`, 302-526 bytes for two). Clients draw others `InterpDelay` (0.1 s) behind the quickest-arrival estimate, blending positions, feet, lean and the fall; a mode change snaps to the newer snapshot. The pose feeds the same `RobotView` through a view-only source; a fall shows as the client-side ragdoll on both screens.
 - **View (`RobotView`):** `RobotView.new(key)` makes one working copy per slot (`ShearForceRobotR15_Duel1`, `_Duel2`), cloned from the saved rig. Also new: `setVisible`, `setVisorColor`, and `viewOnly`, a `Source` that draws the ragdoll without feeding it back. An opponent carries a name board ("P2 · name").
 - **Controls in the duel:** WASD, Shift, Space (get up, sent with the record), Q, M, F3 (adds a `duel` line: seq, server ack and lag, corrections, snapshots, opponent mode). R does nothing ("no reset in a duel"). E, mouse buttons and the 1-6/Z/X/C debug keys do nothing yet. The items stay parked at their spawns.
 - **Remotes:** `ReplicatedStorage.ShearForceDuel` with `Input` and `Pose` (UnreliableRemoteEvent) and `Control` (RemoteEvent: assign, correction, waiting; the client sends "hello" on start, so a restarted client resyncs).
