@@ -4,9 +4,9 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-03/PROMPT.
 
 ## Pass 3 — sword hits and limb damage (branch `claude/pass-03-sword-limb-damage`, from `6e79338`)
 
-**Phase 1 (sword swings and mouse input): approved by the Founder.** **Phase 2 (visible blade path and six hit regions): awaiting Founder Studio verification.** Phases 3 and 4 not started.
+**Status. The Founder approved the Pass 3 build in Studio.** The tested implementation is recorded in `4e8d9fe`. Use this approved baseline for Pass 4, the two-player duel.
 
-### Phase 4: fight through player injuries (awaiting the Founder's Studio check)
+### Phase 4: fight through player injuries
 
 - **Rules:** `src/shared/PlayerInjury.luau` gives the player its own `Damage` state (the Phase 3 rules, unchanged) and turns breaks into consequences:
   - **Holding arm lost:** `Swing.cancel` plus `Pickups.dropOnFall`, the Pass 2 drop path, so the item drops once and the charge clears. The grip moves to the other hand.
@@ -42,7 +42,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-03/PROMPT.
   - The player's broken parts are hidden, not shed as debris.
   - Ragdoll exclusion and the one-legged look have not been checked in a playtest.
 
-### Phase 3: component damage and break rules (awaiting the Founder's Studio check)
+### Phase 3: component damage and break rules
 
 - **Rules (`src/shared/Damage.luau`, `Tuning.Damage`):**
   - Rig-independent: they know only the six region IDs, so Phase 4 can reuse them for the player.
