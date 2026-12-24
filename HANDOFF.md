@@ -4,7 +4,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status: Phase 1 built and checked offline (`fabdcb4`). Fix Phase 1 (hitch recovery, `3c47b91`) and Fix Phase 2 (opponent aim) are done offline, and both Founder checks are pending.** Fix Phase 3 and Phases 2-4 have not started.
+**Status: Phase 1 built and checked offline (`fabdcb4`). Fix Phase 1 (hitch recovery, `3c47b91`), Fix Phase 2 (opponent aim, `d43a664`) and Fix Phase 3 (regression checks) are done offline. All three Founder checks are pending.** Phases 2-4 (shared pickups onward) have not started; they wait for final Founder approval.
 
 ### Phase 1: two fighters and responsive replicated movement
 
@@ -38,6 +38,18 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
     - The player's own view, camera and solo path are unchanged.
   - **Pose sizes for two fighters (SCRIPT-RUNTIME):** 294 bytes upright, 430 bytes fallen, and 518 bytes getting up (the largest case).
   - **Known effect:** pitch alone never turns the body. A yaw change still turns the body toward the aim, as before (the Controller's facing target).
+- **Fix Phase 3 (regression checks on `d43a664`).** Done offline; **Founder two-client and practice check pending.**
+  - **`python tools/check.py`:** 7 passed, 1 failed.
+    - Passed: tool versions, rojo build, rojo sourcemap and wiring, stylua, selene and `luau-lsp analyze src` (strict), all STATIC. The offline tests also passed (SCRIPT-RUNTIME, 198/198).
+    - The one failure is the file scan's line-ending, whitespace and final-newline check. It flags only the Founder's untracked art in `assets/rock-pickup/` (14 files: `.blend`, `.glb`, `.png`, `.json` and `.py`), not gameplay code. Nothing outside `assets/` is flagged.
+  - **`git diff --check`:** clean.
+  - **Preserved behaviour (SCRIPT-RUNTIME, by spec):**
+    - Independent movement: "each fighter's server movement is its own prediction, and neither affects the other".
+    - Crate interaction: "both sprint into the crate from opposite sides …", plus the solo `crate` and `recovery` specs.
+    - Fall and Space get-up: "a fall decided on the server reaches the client, Space gets it up, and both agree".
+    - Disconnect and slot reuse: "a disconnect frees the slot …" and "a new fighter in a reused slot starts from its own spawn's aim".
+    - Solo practice: Fix Phases 1-2 touched only the duel files (`DuelSession`, `DuelNet`, `Prediction`, `PoseBuffer`, `Duel.luau`, `duel.spec`, plus `Tuning.Duel.RecoverTimeout`, which only the duel reads), and every practice spec still passes (pickups, ragdoll, injury, swing, strike, throws, gait and the rest).
+  - **Repro conditions, recovery results and aim changes** are recorded under Fix Phases 1 and 2 above. The focused hitch regressions re-ran unchanged: 1 correction in each of the 8 cases, fresh input resumed 367-483 ms after the hitch, 0 corrections in the no-hitch controls, and 0.000000 studs between client and server at the same seq.
 - **Opponent (`src/shared/PoseBuffer.luau`):** the server broadcasts every fighter's pose at 30 Hz (`DuelNet.encodePose`, 294-518 bytes for two). Clients draw others `InterpDelay` (0.1 s) behind the quickest-arrival estimate, blending positions, feet, lean and the fall; a mode change snaps to the newer snapshot. The pose feeds the same `RobotView` through a view-only source; a fall shows as the client-side ragdoll on both screens.
 - **View (`RobotView`):** `RobotView.new(key)` makes one working copy per slot (`ShearForceRobotR15_Duel1`, `_Duel2`), cloned from the saved rig. Also new: `setVisible`, `setVisorColor`, and `viewOnly`, a `Source` that draws the ragdoll without feeding it back. An opponent carries a name board ("P2 · name").
 - **Controls in the duel:** WASD, Shift, Space (get up, sent with the record), Q, M, F3 (adds a `duel` line: seq, server ack and lag, corrections, snapshots, opponent mode). R does nothing ("no reset in a duel"). E, mouse buttons and the 1-6/Z/X/C debug keys do nothing yet. The items stay parked at their spawns.
