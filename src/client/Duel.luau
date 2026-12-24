@@ -24,6 +24,7 @@ local FixedStep = require(Shared:WaitForChild("FixedStep"))
 local DuelNet = require(Shared:WaitForChild("DuelNet"))
 local Prediction = require(Shared:WaitForChild("Prediction"))
 local PoseBuffer = require(Shared:WaitForChild("PoseBuffer"))
+local Posture = require(Shared:WaitForChild("Posture"))
 
 local Input = require(script.Parent:WaitForChild("Input"))
 local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
@@ -115,6 +116,8 @@ function DuelClient.run(script: LuaSourceContainer)
 	-- Per opponent slot: the state drawn this frame, and the view-only source reading it (made once).
 	local shown: { [number]: Controller.State } = {}
 	local sources: { [number]: RobotView.Source } = {}
+	-- Per opponent slot: the userId its view last drew, so a replacement fighter starts from a neutral posture.
+	local drawnUser: { [number]: number } = {}
 
 	local mySlot: number? = nil
 	local controller: Controller.Controller? = nil
@@ -320,7 +323,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		local renderTime = poses:renderTime(os.clock())
 		for slot = 1, #Duel.SlotNames do
 			if slot ~= mySlot then
-				local state, latest = poses:sample(slot, renderTime)
+				local state, latest, aim = poses:sample(slot, renderTime)
 				if state ~= nil and latest ~= nil then
 					local view = viewFor(slot)
 					view:setVisible(true)
@@ -332,9 +335,15 @@ function DuelClient.run(script: LuaSourceContainer)
 						end)
 						sources[slot] = source
 					end
-					view:update(source :: RobotView.Source, frameTime, nil, nil)
+					if drawnUser[slot] ~= latest.userId then
+						-- A new occupant (or the slot came back): never inherit the last fighter's head and torso aim.
+						Posture.reset(view.posture)
+						drawnUser[slot] = latest.userId
+					end
+					view:update(source :: RobotView.Source, frameTime, aim, nil)
 					setTag(view, slotName(slot) .. " · " .. displayName(latest.userId), slotColor(slot))
 				elseif views[slot] then
+					drawnUser[slot] = nil
 					views[slot]:setVisible(false)
 				end
 			end

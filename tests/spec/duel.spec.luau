@@ -52,6 +52,7 @@ type Client = {
 	catchUp: boolean, -- false: a hitch loses its time outright (no long frame after it)
 	waiting: boolean,
 	sent: number,
+	pitch: (t: number) -> number, -- the aim pitch each record carries (radians)
 }
 
 type Net = { latency: number, jitter: number, loss: number, random: () -> number }
@@ -100,6 +101,9 @@ local function newClient(h: Harness, id: number, plan: Plan, silent: ((number) -
 		catchUp = true,
 		waiting = false,
 		sent = 0,
+		pitch = function(_t: number)
+			return 0
+		end,
 	}
 	table.insert(h.clients, client)
 	h.session:join(id, "player" .. id)
@@ -159,7 +163,7 @@ local function frame(h: Harness)
 			client.fixed:advance(frameTime, function(dt)
 				local state = controller:getState()
 				local move, sprint, aim, recover = client.plan(h.t, state)
-				local tick = DuelNet.quantize(move, sprint, aim or state.facing, 0, recover == true)
+				local tick = DuelNet.quantize(move, sprint, aim or state.facing, client.pitch(h.t), recover == true)
 				local seq = prediction:step(tick, dt)
 				client.positions[seq] = controller:getState().position
 			end)
@@ -342,8 +346,8 @@ T.test("duel: pose snapshots round-trip, a fall and a get-up included, inside on
 	end
 	T.check(b:getState().mode == "Fallen", "b is down")
 	local sources = {
-		{ slot = 1, userId = 9000000001, lastSeq = 1234, stale = false, state = a:getState() },
-		{ slot = 2, userId = -2, lastSeq = 77, stale = true, state = b:getState() },
+		{ slot = 1, userId = 9000000001, lastSeq = 1234, stale = false, yaw = 0, pitch = 0, state = a:getState() },
+		{ slot = 2, userId = -2, lastSeq = 77, stale = true, yaw = 0, pitch = 0, state = b:getState() },
 	}
 	local data = DuelNet.encodePose(1234.5, sources)
 	local pose = DuelNet.decodePose(data) :: DuelNet.Pose
@@ -367,6 +371,285 @@ T.test("duel: pose snapshots round-trip, a fall and a get-up included, inside on
 	local broken = buffer.create(buffer.len(data) - 3)
 	buffer.copy(broken, 0, data, 0, buffer.len(broken))
 	T.check(DuelNet.decodePose(broken) == nil, "a truncated snapshot is dropped")
+end)
+
+local TWO_PI = 2 * math.pi
+
+local function angleGap(a: number, b: number): number
+	return math.abs((a - b + math.pi) % TWO_PI - math.pi)
+end
+
+local function yawOfDirection(direction: Vector3): number
+	return math.atan2(-direction.X, -direction.Z) % TWO_PI
+end
+
+local function poseSource(slot: number, userId: number, yaw: number, pitch: number, state: Controller.State): DuelNet.PoseSource
+	return { slot = slot, userId = userId, lastSeq = 1, stale = false, yaw = yaw, pitch = pitch, state = state }
+end
+
+-- A one-fighter snapshot aimed at yaw/pitch (radians), by way of the same quantizer a record uses.
+local function aimedSnapshot(time: number, slot: number, userId: number, yaw: number, pitch: number, state: Controller.State): DuelNet.Pose
+	local tick = DuelNet.quantize(NONE, false, Vector3.new(-math.sin(yaw), 0, -math.cos(yaw)), pitch, false)
+	return DuelNet.decodePose(DuelNet.encodePose(time, { poseSource(slot, userId, tick.yaw, tick.pitch, state) })) :: DuelNet.Pose
+end
+
+T.test("duel: pose snapshots carry the last accepted aim, quantized like a record", function()
+	local c = Controller.new(world, spawns()[1].position, spawns()[1].facing)
+	local cases = { { 0, 0 }, { 65535, 127 }, { 32768, -127 }, { 1, 1 }, { 40000, -64 }, { 12345, 100 } }
+	for _, case in cases do
+		local tick: DuelNet.Tick = { mx = 0, mz = 0, yaw = case[1], pitch = case[2], flags = 0 }
+		local data = DuelNet.encodePose(5, { poseSource(1, 7, case[1], case[2], c:getState()) })
+		local f = (DuelNet.decodePose(data) :: DuelNet.Pose).fighters[1]
+		T.check(f.aimYaw >= 0 and f.aimYaw < TWO_PI, "yaw in [0, 2pi)")
+		T.near(f.aimYaw, DuelNet.yawRadians(case[1]), 1e-9, "yaw " .. case[1])
+		T.near(f.aimPitch, DuelNet.pitchOf(tick), 1e-9, "pitch " .. case[2])
+		local direction = Vector3.new(-math.sin(f.aimYaw), 0, -math.cos(f.aimYaw))
+		T.check((direction - DuelNet.aimOf(tick)).Magnitude < 1e-9, "same direction as the record's aim")
+	end
+	-- From a real quantized record: within the quantization step of the intent.
+	for _, yaw in { 0.3, 2.9, 5.5, 6.28 } do
+		for _, pitch in { -1.2, 0, 0.7, 1.5 } do
+			local snapshot = aimedSnapshot(1, 1, 1, yaw, pitch, c:getState())
+			local f = snapshot.fighters[1]
+			T.check(angleGap(f.aimYaw, yaw) < 2 * TWO_PI / 65536 + 1e-9, "yaw within 0.006 degrees")
+			T.near(f.aimPitch, pitch, math.pi / 2 / 127, "pitch within one step")
+		end
+	end
+	-- The body facing is its own field and is left alone.
+	local data = DuelNet.encodePose(5, { poseSource(1, 7, 20000, 50, c:getState()) })
+	T.check(((DuelNet.decodePose(data) :: DuelNet.Pose).fighters[1].facing - c:getState().facing).Magnitude < 1e-5, "facing unchanged")
+	-- A forged pitch byte (-128) is clamped like the record decoder does; a short packet is still refused.
+	buffer.writei8(data, 10 + 17, -128)
+	T.near((DuelNet.decodePose(data) :: DuelNet.Pose).fighters[1].aimPitch, -math.pi / 2, 1e-9, "-128 clamps to -127")
+	local short = buffer.create(buffer.len(data) - 1)
+	buffer.copy(short, 0, data, 0, buffer.len(short))
+	T.check(DuelNet.decodePose(short) == nil and DuelNet.decodePose(buffer.create(5)) == nil, "short packets are dropped")
+end)
+
+T.test("duel: the pose packet size with both fighters upright, fallen and getting up", function()
+	local function fighterAt(slot: number): Controller.Controller
+		return Controller.new(world, spawns()[slot].position, spawns()[slot].facing)
+	end
+	local a, b = fighterAt(1), fighterAt(2)
+	local function sources(): { DuelNet.PoseSource }
+		return { poseSource(1, 9000000001, 100, 5, a:getState()), poseSource(2, 9000000002, 60000, -90, b:getState()) }
+	end
+	local upright = DuelNet.encodePose(1, sources())
+	Drive.knockOver(a, Vector3.new(1, 0, 0))
+	Drive.knockOver(b, Vector3.new(0, 0, 1))
+	for _ = 1, 120 do
+		a:step({ move = NONE, sprint = false }, STEP)
+		b:step({ move = NONE, sprint = false }, STEP)
+	end
+	T.check(a:getState().mode == "Fallen" and b:getState().mode == "Fallen", "both are down")
+	local fallen = DuelNet.encodePose(1, sources())
+	for _, c in { a, b } do
+		local fall = c:getState().fall :: Controller.FallState
+		c.state.mode = "GettingUp"
+		c.state.getUp = { from = fall.pivot, to = fall.pivot, fromAngle = 1, direction = fall.direction, elapsed = 0.2 }
+	end
+	local gettingUp = DuelNet.encodePose(1, sources())
+	-- 10 header + per fighter 18 (slot, userId, seq, mode, flags, aim) + 108 vectors + 16 numbers = 141 (+68 fall, +44 get-up).
+	local base, fall, getUp = 1 + 8 + 4 + 1 + 1 + 3 + 9 * 12 + 4 * 4, 5 * 12 + 2 * 4, 3 * 12 + 2 * 4
+	T.check(buffer.len(upright) == 10 + 2 * base, "two upright: computed size")
+	T.check(buffer.len(fallen) == 10 + 2 * (base + fall), "two fallen: computed size")
+	T.check(buffer.len(gettingUp) == 10 + 2 * (base + fall + getUp), "two getting up: computed size")
+	T.note(
+		string.format(
+			"duel: pose packet bytes, aim included: %d upright, %d fallen, %d getting up",
+			buffer.len(upright),
+			buffer.len(fallen),
+			buffer.len(gettingUp)
+		)
+	)
+	T.check(buffer.len(gettingUp) < 900, "the largest case fits one unreliable packet")
+	local decoded = DuelNet.decodePose(gettingUp) :: DuelNet.Pose
+	T.check(#decoded.fighters == 2 and decoded.fighters[1].getUp ~= nil and decoded.fighters[2].fall ~= nil, "decodes whole")
+	T.near(decoded.fighters[2].aimYaw, DuelNet.yawRadians(60000), 1e-9, "the aim survives the longest packet")
+end)
+
+-- A stationary fighter looks up and down (and across) through the simulated network; its opponent sees it.
+T.test("duel: a stationary fighter's aim reaches the opponent without moving or turning the body", function()
+	local h = newHarness()
+	local a = newClient(h, 1, function(t)
+		if t > 2.0 then
+			return NONE, false, Vector3.new(-math.sin(1.0), 0, -math.cos(1.0)), false
+		end
+		return NONE, false, nil, false
+	end)
+	local b = newClient(h, 2, still())
+	a.pitch = function(t)
+		if t < 0.5 then
+			return 0
+		elseif t < 1.0 then
+			return 0.9
+		end
+		return -0.7
+	end
+	run(h, 0.45)
+	local spawn = spawns()[1]
+	local start = b.poses:latest(1) :: DuelNet.PoseFighter
+	T.near(start.aimPitch, 0, 1e-9, "level at the start")
+	T.check(angleGap(start.aimYaw, yawOfDirection(spawn.facing)) < 0.01, "looking along the spawn's facing")
+	run(h, 0.45) -- t = 0.9: looking up
+	local up = b.poses:latest(1) :: DuelNet.PoseFighter
+	T.near(up.aimPitch, 0.9, 0.02, "looking up")
+	run(h, 0.55) -- t = 1.45: looking down
+	local down = b.poses:latest(1) :: DuelNet.PoseFighter
+	T.near(down.aimPitch, -0.7, 0.02, "looking down")
+	T.check(
+		(up.position - start.position).Magnitude < 1e-4 and (down.position - start.position).Magnitude < 1e-4,
+		"the fighter never moved"
+	)
+	T.check(
+		(up.facing - start.facing).Magnitude < 1e-4 and (down.facing - start.facing).Magnitude < 1e-4,
+		"pitch alone does not turn the body"
+	)
+	T.check(angleGap(down.aimYaw, start.aimYaw) < 0.01, "the yaw held while only the pitch moved")
+	run(h, 1.2) -- t = 2.65: a new yaw
+	local across = b.poses:latest(1) :: DuelNet.PoseFighter
+	T.check(angleGap(across.aimYaw, 1.0) < 0.01, "the yaw follows")
+	T.check((across.position - start.position).Magnitude < 1e-4, "still in place")
+	-- The sampled view carries the same aim, interpolated.
+	local _, _, aim = b.poses:sample(1, b.poses.newest)
+	T.check(aim ~= nil and angleGap(yawOfDirection((aim :: any).direction), 1.0) < 0.01, "sample returns the aim")
+	T.check(a.slot == 1 and b.slot == 2, "slots as joined")
+end)
+
+T.test("duel: a stale or held fighter keeps its last accepted aim, never a reset", function()
+	local h = newHarness()
+	local a = newClient(h, 1, function()
+		return NONE, false, Vector3.new(-math.sin(2.0), 0, -math.cos(2.0)), false
+	end, function(t)
+		return t > 0.6
+	end)
+	a.pitch = function()
+		return 0.6
+	end
+	local b = newClient(h, 2, still())
+	run(h, 0.5)
+	local live = b.poses:latest(1) :: DuelNet.PoseFighter
+	T.check(angleGap(live.aimYaw, 2.0) < 0.01 and math.abs(live.aimPitch - 0.6) < 0.02, "aim arrives while live")
+	run(h, 1.0) -- a's packets stop: the server steps neutral records
+	local f = fighter(h, a)
+	T.check(f.stale and f.staleSteps > 10, "stepped neutral")
+	local stale = b.poses:latest(1) :: DuelNet.PoseFighter
+	T.check(stale.stale, "marked stale")
+	T.check(angleGap(stale.aimYaw, 2.0) < 0.01 and math.abs(stale.aimPitch - 0.6) < 0.02, "the last accepted aim is kept")
+end)
+
+local function poseAim(session: DuelSession.Session, slot: number): (number?, number?)
+	local pose = DuelNet.decodePose(DuelNet.encodePose(session.time, session:poseSources())) :: DuelNet.Pose
+	for _, f in pose.fighters do
+		if f.slot == slot then
+			return f.aimYaw, f.aimPitch
+		end
+	end
+	return nil, nil
+end
+
+local function aimRecord(yaw: number, pitch: number): DuelNet.Tick
+	return DuelNet.quantize(NONE, false, Vector3.new(-math.sin(yaw), 0, -math.cos(yaw)), pitch, false)
+end
+
+local function aimRecords(first: number, count: number, yaw: number, pitch: number, ack: number): DuelNet.InputPacket
+	local ticks = {}
+	for _ = 1, count do
+		table.insert(ticks, aimRecord(yaw, pitch))
+	end
+	return { first = first, ticks = ticks, ack = ack }
+end
+
+T.test("duel: a fighter's aim only changes with a record the server steps (hold, resync, old generations)", function()
+	local session = DuelSession.new(world, spawns())
+	session:join(1, "a")
+	session:join(2, "b")
+	-- Before any input: the spawn's facing, level. Slot 2 faces the other way, so it is not yaw 0 by default.
+	for slot = 1, 2 do
+		local yaw, pitch = poseAim(session, slot)
+		T.check(
+			yaw ~= nil and angleGap(yaw, yawOfDirection(spawns()[slot].facing)) < 0.001 and pitch == 0,
+			"slot " .. slot .. " starts on its spawn's facing"
+		)
+	end
+	session:receive(1, aimRecords(1, 10, 1.5, 0.4, 0))
+	for _ = 1, 10 do
+		session:step(1 / 60)
+	end
+	local yaw, pitch = poseAim(session, 1)
+	T.check(yaw ~= nil and angleGap(yaw, 1.5) < 0.01 and math.abs((pitch :: number) - 0.4) < 0.02, "the stepped record's aim")
+	local yaw2 = poseAim(session, 2)
+	T.check(yaw2 ~= nil and angleGap(yaw2, yawOfDirection(spawns()[2].facing)) < 0.001, "the other fighter's aim is its own")
+	-- A resync (a rebase hold): the current aim stays.
+	session:resync(1)
+	local f = session:fighterOf(1) :: DuelSession.Fighter
+	T.check(f.holding, "held")
+	for _ = 1, 10 do
+		session:step(1 / 60)
+	end
+	local held = poseAim(session, 1)
+	T.check(held ~= nil and angleGap(held, 1.5) < 0.01, "a hold keeps the aim")
+	-- Old-generation records in flight (different aim) are ignored entirely.
+	session:receive(1, aimRecords(11, 5, 4.0, -0.9, 0))
+	for _ = 1, 10 do
+		session:step(1 / 60)
+	end
+	local ignored, ignoredPitch = poseAim(session, 1)
+	T.check(
+		ignored ~= nil and angleGap(ignored, 1.5) < 0.01 and math.abs((ignoredPitch :: number) - 0.4) < 0.02,
+		"a stale generation does not move the aim"
+	)
+	-- The first packet of the new generation is stepped, and its aim takes over.
+	session:receive(1, aimRecords(f.correctionSeq + 1, 6, 4.0, -0.9, 1))
+	for _ = 1, 10 do
+		session:step(1 / 60)
+	end
+	local fresh, freshPitch = poseAim(session, 1)
+	T.check(fresh ~= nil and angleGap(fresh, 4.0) < 0.01 and math.abs((freshPitch :: number) + 0.9) < 0.02, "the new generation's aim")
+end)
+
+T.test("duel: a new fighter in a reused slot starts from its own spawn's aim, not the last occupant's", function()
+	local session = DuelSession.new(world, spawns())
+	session:join(1, "a")
+	session:join(2, "b")
+	local function lookAround(id: number, yaw: number, pitch: number)
+		session:receive(id, aimRecords(1, 10, yaw, pitch, 0))
+		for _ = 1, 10 do
+			session:step(1 / 60)
+		end
+	end
+	local function expectSpawnAim(slot: number, what: string)
+		local yaw, pitch = poseAim(session, slot)
+		T.check(yaw ~= nil and angleGap(yaw, yawOfDirection(spawns()[slot].facing)) < 0.001 and pitch == 0, what)
+	end
+	lookAround(2, 5.0, 1.0)
+	local yaw = poseAim(session, 2)
+	T.check(yaw ~= nil and angleGap(yaw, 5.0) < 0.01, "P2 is looking somewhere distinctive")
+	-- P2 leaves; a new player takes slot 2.
+	T.check(session:leave(2) == 2, "slot 2 freed")
+	T.check(poseAim(session, 2) == nil, "the slot is empty in the pose")
+	T.check(session:join(3, "c") == 2, "the newcomer is in slot 2")
+	expectSpawnAim(2, "the newcomer faces slot 2's spawn, level")
+	for _ = 1, 20 do
+		session:step(1 / 60) -- no input yet: nothing is stepped, nothing changes
+	end
+	expectSpawnAim(2, "and stays there until its first record")
+	-- The same player leaves and rejoins.
+	session:receive(3, aimRecords(1, 10, 0.7, -0.5, 0))
+	for _ = 1, 10 do
+		session:step(1 / 60)
+	end
+	session:leave(3)
+	T.check(session:join(3, "c") == 2, "the same player rejoins slot 2")
+	expectSpawnAim(2, "a rejoin starts fresh too")
+	-- A waiting player is promoted into the freed slot 1.
+	T.check(session:join(4, "d") == nil, "a third waits")
+	lookAround(1, 2.2, -1.0)
+	T.check(session:leave(1) == 1, "slot 1 freed")
+	T.check((session:fighterOf(4) :: DuelSession.Fighter).slot == 1, "the waiting player took slot 1")
+	expectSpawnAim(1, "the promoted player faces slot 1's spawn, level")
+	local other = poseAim(session, 2)
+	T.check(other ~= nil and angleGap(other, yawOfDirection(spawns()[2].facing)) < 0.001, "the other fighter is undisturbed")
 end)
 
 T.test("duel: a captured state restores into a controller that then moves exactly like the original", function()
@@ -747,7 +1030,9 @@ T.test("duel: the opponent is interpolated between snapshots and a fall starts o
 	local c = Controller.new(world, Tuning.Arena.SpawnPosition, Tuning.Arena.SpawnFacing)
 	local function snapshot(time: number)
 		poses:push(
-			DuelNet.decodePose(DuelNet.encodePose(time, { { slot = 2, userId = 5, lastSeq = 1, stale = false, state = c:getState() } })) :: DuelNet.Pose
+			DuelNet.decodePose(
+				DuelNet.encodePose(time, { { slot = 2, userId = 5, lastSeq = 1, stale = false, yaw = 0, pitch = 0, state = c:getState() } })
+			) :: DuelNet.Pose
 		)
 	end
 	snapshot(10)
@@ -770,6 +1055,80 @@ T.test("duel: the opponent is interpolated between snapshots and a fall starts o
 	-- The slot empties when the fighter leaves.
 	poses:push({ time = 10.3, fighters = {} })
 	T.check(poses:sample(2, 10.3) == nil, "gone")
+end)
+
+T.test("duel: the opponent's aim interpolates by the short way round the yaw wrap, and pitch linearly", function()
+	local c = Controller.new(world, Tuning.Arena.SpawnPosition, Tuning.Arena.SpawnFacing)
+	local function halfway(yawA: number, yawB: number, pitchA: number, pitchB: number): (number, number)
+		local poses = PoseBuffer.new()
+		poses:push(aimedSnapshot(10, 2, 5, yawA, pitchA, c:getState()))
+		poses:push(aimedSnapshot(10.1, 2, 5, yawB, pitchB, c:getState()))
+		local _, _, aim = poses:sample(2, 10.05)
+		local view = aim :: { direction: Vector3, pitch: number }
+		T.check(
+			view ~= nil and math.abs(view.direction.Magnitude - 1) < 1e-6 and math.abs(view.direction.Y) < 1e-9,
+			"a unit planar direction"
+		)
+		return yawOfDirection(view.direction), view.pitch
+	end
+	local yaw, pitch = halfway(TWO_PI - 0.1, 0.1, 0.2, 0.8)
+	T.check(angleGap(yaw, 0) < 0.01, "2pi - 0.1 to 0.1 passes through 0, not pi")
+	T.near(pitch, 0.5, 0.015, "pitch halfway")
+	yaw = halfway(0.1, TWO_PI - 0.1, 0, 0)
+	T.check(angleGap(yaw, 0) < 0.01, "0.1 to 2pi - 0.1 the other way too")
+	yaw = halfway(1.0, 2.0, 0, 0)
+	T.check(angleGap(yaw, 1.5) < 0.01, "an ordinary pair")
+	-- Ends of the interval give the ends.
+	local poses = PoseBuffer.new()
+	poses:push(aimedSnapshot(10, 2, 5, 1.0, -0.4, c:getState()))
+	poses:push(aimedSnapshot(10.1, 2, 5, 2.0, 0.4, c:getState()))
+	local _, _, atA = poses:sample(2, 10)
+	local _, _, atB = poses:sample(2, 99)
+	T.check(
+		angleGap(yawOfDirection((atA :: any).direction), 1.0) < 0.01 and math.abs((atA :: any).pitch + 0.4) < 0.015,
+		"at the first snapshot"
+	)
+	T.check(
+		angleGap(yawOfDirection((atB :: any).direction), 2.0) < 0.01 and math.abs((atB :: any).pitch - 0.4) < 0.015,
+		"past the newest: held"
+	)
+end)
+
+T.test("duel: a replacement fighter never inherits the previous occupant's aim", function()
+	local c = Controller.new(world, Tuning.Arena.SpawnPosition, Tuning.Arena.SpawnFacing)
+	local poses = PoseBuffer.new()
+	poses:push(aimedSnapshot(10, 2, 1, 1.0, 0.5, c:getState()))
+	poses:push(aimedSnapshot(10.1, 2, 1, 1.0, 0.5, c:getState()))
+	poses:push(aimedSnapshot(10.2, 2, 2, 3.0, -0.5, c:getState())) -- another player, same slot, no gap
+	poses:push(aimedSnapshot(10.3, 2, 2, 3.0, -0.5, c:getState()))
+	for _, time in { 10.0, 10.1, 10.15, 10.2, 10.25, 10.3, 99 } do
+		local state, latest, aim = poses:sample(2, time)
+		T.check(
+			state ~= nil and latest ~= nil and (latest :: DuelNet.PoseFighter).userId == 2,
+			"only the new occupant is drawn at " .. time
+		)
+		local view = aim :: { direction: Vector3, pitch: number }
+		T.check(
+			view ~= nil and angleGap(yawOfDirection(view.direction), 3.0) < 0.01 and math.abs(view.pitch + 0.5) < 0.015,
+			"its own aim at " .. time
+		)
+	end
+	-- The slot empties, then the same player is back: still no blend with its old entries.
+	local again = PoseBuffer.new()
+	again:push(aimedSnapshot(10, 2, 1, 1.0, 0.5, c:getState()))
+	again:push(aimedSnapshot(10.1, 2, 1, 1.0, 0.5, c:getState()))
+	again:push({ time = 10.2, fighters = {} })
+	again:push(aimedSnapshot(10.3, 2, 1, 4.0, -0.3, c:getState()))
+	again:push(aimedSnapshot(10.4, 2, 1, 4.0, -0.3, c:getState()))
+	for _, time in { 10.05, 10.25, 10.3, 10.35, 99 } do
+		local state, _, aim = again:sample(2, time)
+		T.check(state ~= nil, "present again at " .. time)
+		local view = aim :: { direction: Vector3, pitch: number }
+		T.check(
+			view ~= nil and angleGap(yawOfDirection(view.direction), 4.0) < 0.01 and math.abs(view.pitch + 0.3) < 0.015,
+			"the returning fighter's aim only, at " .. time
+		)
+	end
 end)
 
 -- -----------------------------------------------------------------------------------------------------------

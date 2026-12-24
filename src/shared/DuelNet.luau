@@ -73,13 +73,28 @@ function DuelNet.neutral(last: Tick?): Tick
 	return { mx = 0, mz = 0, yaw = if last then last.yaw else 0, pitch = if last then last.pitch else 0, flags = 0 }
 end
 
+-- A neutral record aimed along `facing` (planar), pitch level: where a new fighter's aim starts.
+function DuelNet.aimed(facing: Vector3): Tick
+	return DuelNet.quantize(Vector3.new(0, 0, 0), false, facing, 0, false)
+end
+
+-- Aim yaw in radians [0, 2pi) from the quantized u16 (the CameraRig convention: forward = (-sin, 0, -cos)).
+function DuelNet.yawRadians(yaw: number): number
+	return yaw / 65536 * TWO_PI
+end
+
+-- Aim pitch in radians (+-PITCH_RANGE) from the quantized i8.
+function DuelNet.pitchRadians(pitch: number): number
+	return pitch / 127 * PITCH_RANGE
+end
+
 function DuelNet.aimOf(tick: Tick): Vector3
-	local yaw = tick.yaw / 65536 * TWO_PI
+	local yaw = DuelNet.yawRadians(tick.yaw)
 	return Vector3.new(-math.sin(yaw), 0, -math.cos(yaw))
 end
 
 function DuelNet.pitchOf(tick: Tick): number
-	return tick.pitch / 127 * PITCH_RANGE
+	return DuelNet.pitchRadians(tick.pitch)
 end
 
 function DuelNet.recovers(tick: Tick): boolean
@@ -209,7 +224,9 @@ export type PoseFighter = {
 	mode: Controller.Mode,
 	position: Vector3,
 	velocity: Vector3,
-	facing: Vector3,
+	facing: Vector3, -- body facing (not the aim)
+	aimYaw: number, -- the last accepted aim, radians in [0, 2pi) (forward = (-sin, 0, -cos)); see DuelNet.aimOf
+	aimPitch: number, -- radians, +-90 degrees (DuelNet.pitchOf)
 	lean: Vector3,
 	accel: Vector3,
 	feet: { { position: Vector3, facing: Vector3 } },
@@ -225,9 +242,19 @@ export type PoseFighter = {
 
 export type Pose = { time: number, fighters: { PoseFighter } }
 
-export type PoseSource = { slot: number, userId: number, lastSeq: number, stale: boolean, state: Controller.State }
+-- `yaw` and `pitch` are the quantized Tick units of the last accepted record (u16 and i8).
+export type PoseSource = {
+	slot: number,
+	userId: number,
+	lastSeq: number,
+	stale: boolean,
+	yaw: number,
+	pitch: number,
+	state: Controller.State,
+}
 
-local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 9 * 12 + 4 * 4 -- slot, userId, lastSeq, mode, flags, 9 vectors, 4 numbers
+-- slot, userId, lastSeq, mode, flags, u16 aim yaw, i8 aim pitch, 9 vectors, 4 numbers
+local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 9 * 12 + 4 * 4
 local FALL_BYTES = 5 * 12 + 2 * 4
 local GETUP_BYTES = 3 * 12 + 2 * 4
 
@@ -285,7 +312,9 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }): buffer
 		buffer.writeu32(b, at + 9, source.lastSeq)
 		buffer.writeu8(b, at + 13, DuelNet.modeCode(state.mode))
 		buffer.writeu8(b, at + 14, flags)
-		at += 15
+		buffer.writeu16(b, at + 15, source.yaw % 65536)
+		buffer.writei8(b, at + 17, math.clamp(source.pitch, -127, 127))
+		at += 18
 		for _, v in { state.position, state.velocity, state.facing, state.lean, state.accel } do
 			at = writeVector(b, at, v)
 		end
@@ -341,7 +370,9 @@ function DuelNet.decodePose(data: any): Pose?
 		if mode == nil then
 			return nil
 		end
-		at += 15
+		local aimYaw = DuelNet.yawRadians(buffer.readu16(b, at + 15))
+		local aimPitch = DuelNet.pitchRadians(math.clamp(buffer.readi8(b, at + 17), -127, 127))
+		at += 18
 		local v = {}
 		for index = 1, 9 do
 			v[index], at = readVector(b, at)
@@ -360,6 +391,8 @@ function DuelNet.decodePose(data: any): Pose?
 			position = v[1],
 			velocity = v[2],
 			facing = v[3],
+			aimYaw = aimYaw,
+			aimPitch = aimPitch,
 			lean = v[4],
 			accel = v[5],
 			feet = { { position = v[6], facing = v[7] }, { position = v[8], facing = v[9] } },

@@ -4,7 +4,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status: Phase 1 built and checked offline (`fabdcb4`); Fix Phase 1 (hitch recovery) done offline, Founder check pending.** Fix Phases 2-3 and Phases 2-4 not started.
+**Status: Phase 1 built and checked offline (`fabdcb4`). Fix Phase 1 (hitch recovery, `3c47b91`) and Fix Phase 2 (opponent aim) are done offline, and both Founder checks are pending.** Fix Phase 3 and Phases 2-4 have not started.
 
 ### Phase 1: two fighters and responsive replicated movement
 
@@ -24,11 +24,25 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
     - Not stale at the end; 0.000000 studs between client and server at the same seq.
     - The other fighter steps 120/s throughout with no corrections; no-hitch controls have 0 corrections.
   - **Known effect:** during a rebase hold (about one round trip) the interrupted fighter stands still on every screen.
-- **Opponent (`src/shared/PoseBuffer.luau`):** the server broadcasts every fighter's pose at 30 Hz (`DuelNet.encodePose`, about 360-400 bytes for two). Clients draw others `InterpDelay` (0.1 s) behind the quickest-arrival estimate, blending positions, feet, lean and the fall; a mode change snaps to the newer snapshot. The pose feeds the same `RobotView` through a view-only source; a fall shows as the client-side ragdoll on both screens.
+- **Fix Phase 2 (review: opponents could not see each other's vertical aim).** Done offline; **Founder two-client check pending.**
+  - **Server (`DuelSession`):** the pose carries the fighter's last accepted aim: the yaw and pitch of the last record the server stepped (`fighter.last`).
+    - A neutral step (stale input, a rebase hold, a resync) keeps that aim. A packet of an old generation never changes it.
+    - A new fighter starts from `DuelNet.aimed(spawn.facing)`, which is its own spawn's facing with pitch 0. This covers a new join, a reused slot, a rejoin with the same userId, and a waiting player promoted into a free slot. Slot 2 therefore never starts at yaw 0, and never with the previous occupant's aim.
+  - **Wire (`DuelNet`):** `PoseSource` gains `yaw` and `pitch`, the raw Tick units.
+    - `PoseFighter` gains `aimYaw` (radians, [0, 2π), the CameraRig convention) and `aimPitch` (radians). `facing` stays the body facing.
+    - The aim adds 3 bytes per fighter: u16 yaw at +15 and i8 pitch at +17. `FIGHTER_BASE` goes from 138 to 141 bytes, and the decoder clamps pitch to ±127. `VERSION` is unchanged, because client and server ship together.
+  - **Client:** `PoseBuffer.sample` returns a third value, `Aim` = `{ direction, pitch }`.
+    - It interpolates with the same snapshot pair and blend as the pose. Yaw takes the short way across the 0/2π wrap, pitch blends linearly, and a mode change snaps to the newer snapshot.
+    - `Duel.luau` passes the aim into the existing `RobotView` posture path, so `Posture.step` applies the current neck and waist limits and smoothing.
+    - When a slot's userId changes, or the slot disappears and comes back, the view's posture is reset with `Posture.reset`.
+    - The player's own view, camera and solo path are unchanged.
+  - **Pose sizes for two fighters (SCRIPT-RUNTIME):** 294 bytes upright, 430 bytes fallen, and 518 bytes getting up (the largest case).
+  - **Known effect:** pitch alone never turns the body. A yaw change still turns the body toward the aim, as before (the Controller's facing target).
+- **Opponent (`src/shared/PoseBuffer.luau`):** the server broadcasts every fighter's pose at 30 Hz (`DuelNet.encodePose`, 294-518 bytes for two). Clients draw others `InterpDelay` (0.1 s) behind the quickest-arrival estimate, blending positions, feet, lean and the fall; a mode change snaps to the newer snapshot. The pose feeds the same `RobotView` through a view-only source; a fall shows as the client-side ragdoll on both screens.
 - **View (`RobotView`):** `RobotView.new(key)` makes one working copy per slot (`ShearForceRobotR15_Duel1`, `_Duel2`), cloned from the saved rig. Also new: `setVisible`, `setVisorColor`, and `viewOnly`, a `Source` that draws the ragdoll without feeding it back. An opponent carries a name board ("P2 · name").
 - **Controls in the duel:** WASD, Shift, Space (get up, sent with the record), Q, M, F3 (adds a `duel` line: seq, server ack and lag, corrections, snapshots, opponent mode). R does nothing ("no reset in a duel"). E, mouse buttons and the 1-6/Z/X/C debug keys do nothing yet. The items stay parked at their spawns.
 - **Remotes:** `ReplicatedStorage.ShearForceDuel` with `Input` and `Pose` (UnreliableRemoteEvent) and `Control` (RemoteEvent: assign, correction, waiting; the client sends "hello" on start, so a restarted client resyncs).
-- **Checks:** `tests/spec/duel.spec.luau` (15 specs) runs the session with two or three simulated clients over a simulated network:
+- **Checks:** `tests/spec/duel.spec.luau` (29 specs; Fix Phase 2 added the aim round-trip, the pose size when fallen or getting up, a stationary fighter looking up and down, a stale or held fighter keeping its aim, aim changing only with stepped records, slot reuse starting from the fighter's own spawn aim, the yaw-wrap and pitch interpolation, and a replacement never inheriting the old aim) runs the session with two or three simulated clients over a simulated network:
   - codecs: bounds, malformed and NaN packets, the pose size;
   - capture and restore are exact;
   - slots and opposing spawns, and the third player waits;

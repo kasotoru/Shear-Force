@@ -55,7 +55,7 @@ export type Fighter = {
 	queue: { [number]: DuelNet.Tick },
 	queued: number,
 	maxReceived: number, -- highest record seq taken from the current generation (or kept across a continue)
-	last: DuelNet.Tick?, -- the last record stepped (a neutral step keeps its aim)
+	last: DuelNet.Tick?, -- the last record stepped (a neutral step keeps its aim); before the first step, a neutral record aimed along the spawn's facing
 	budget: number, -- steps banked
 	lastReal: number, -- session time a real record was last stepped (or the client last resumed)
 	tokens: number, -- packets this fighter may still send (Duel.MaxPacketsPerSecond)
@@ -217,7 +217,7 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		queue = {},
 		queued = 0,
 		maxReceived = 0,
-		last = nil,
+		last = DuelNet.aimed(spawn.facing),
 		budget = 0,
 		lastReal = 0,
 		tokens = Duel.MaxPacketsPerSecond,
@@ -456,17 +456,21 @@ function DuelSession.drain(self: Session): { Message }
 	return out
 end
 
--- Every fighter's pose, for DuelNet.encodePose.
+-- Every fighter's pose (with its last accepted aim), for DuelNet.encodePose.
 function DuelSession.poseSources(self: Session): { DuelNet.PoseSource }
 	local out = {}
 	for slot = 1, #self.spawns do
 		local fighter = self.slots[slot]
 		if fighter then
+			-- The last accepted aim: only a stepped record (real, or neutral holding the aim) changes it.
+			local aim = fighter.last or DuelNet.aimed(self.spawns[slot].facing)
 			table.insert(out, {
 				slot = slot,
 				userId = fighter.id,
 				lastSeq = fighter.nextSeq - 1,
 				stale = fighter.stale,
+				yaw = aim.yaw,
+				pitch = aim.pitch,
 				state = fighter.controller:getState(),
 			})
 		end

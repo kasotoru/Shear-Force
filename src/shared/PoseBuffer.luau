@@ -4,7 +4,7 @@
 -- Pose snapshots (DuelNet.Pose, Duel.PoseRate a second) are kept per slot by server time. A client draws a fighter
 -- Duel.InterpDelay behind the newest server time it can expect to have (`renderTime`: the local clock plus the
 -- offset of the quickest recent arrival, so network latency does not use up the delay), blending the two snapshots either side of that moment: positions,
--- feet, lean and the fall's pivot and angle are interpolated, facings blended and renormalized. When the mode changes
+-- feet, lean and the fall's pivot and angle are interpolated, facings blended and renormalized, and the aim (yaw the short way round 0/2pi, pitch linear). When the mode changes
 -- between two snapshots the newer one is used outright (a fall or a get-up starts on the snapshot that has it). Past
 -- the newest snapshot the newest is held (no guessing ahead). `sample` returns a table shaped like Controller.State
 -- with the fields RobotView reads, so the opponent is drawn by the same view code as the player's own robot.
@@ -91,6 +91,23 @@ local function number(a: number, b: number, u: number): number
 	return a + (b - a) * u
 end
 
+-- The aim as RobotView.Aim reads it (a unit planar direction and a pitch), defined here so shared code need not
+-- require the client view.
+export type Aim = { direction: Vector3, pitch: number }
+
+local TAU = 2 * math.pi
+
+-- The aim between two snapshots of the same fighter (same u and pair as viewState). Yaw takes the short way round
+-- the 0/2pi wrap; pitch is linear. Like the pose, a mode change between the snapshots uses the newer one outright.
+local function aimOf(a: DuelNet.PoseFighter, b: DuelNet.PoseFighter, u: number): Aim
+	if a.mode ~= b.mode then
+		a, u = b, 1
+	end
+	local delta = (b.aimYaw - a.aimYaw + math.pi) % TAU - math.pi
+	local yaw = a.aimYaw + delta * u
+	return { direction = Vector3.new(-math.sin(yaw), 0, -math.cos(yaw)), pitch = number(a.aimPitch, b.aimPitch, u) }
+end
+
 -- The view state for one pose (or the blend of two), shaped like Controller.State.
 local function viewState(a: DuelNet.PoseFighter, b: DuelNet.PoseFighter, u: number): Controller.State
 	if a.mode ~= b.mode then
@@ -162,30 +179,31 @@ local function viewState(a: DuelNet.PoseFighter, b: DuelNet.PoseFighter, u: numb
 	return state :: Controller.State
 end
 
--- The fighter in `slot` as drawn at server time `time` (normally the newest server time minus Duel.InterpDelay), and
--- the snapshot it came from last. nil while nothing has arrived for the slot.
-function PoseBuffer.sample(self: PoseBuffer, slot: number, time: number): (Controller.State?, DuelNet.PoseFighter?)
+-- The fighter in `slot` as drawn at server time `time` (normally the newest server time minus Duel.InterpDelay), the
+-- snapshot it came from last, and its aim (interpolated with the same snapshot pair and u as the pose). nil while
+-- nothing has arrived for the slot.
+function PoseBuffer.sample(self: PoseBuffer, slot: number, time: number): (Controller.State?, DuelNet.PoseFighter?, Aim?)
 	local entries = self.slots[slot]
 	if entries == nil or #entries == 0 then
-		return nil, nil
+		return nil, nil, nil
 	end
 	local newest = entries[#entries]
 	if time >= newest.time then
-		return viewState(newest.fighter, newest.fighter, 1), newest.fighter
+		return viewState(newest.fighter, newest.fighter, 1), newest.fighter, aimOf(newest.fighter, newest.fighter, 1)
 	end
 	local first = entries[1]
 	if time <= first.time then
-		return viewState(first.fighter, first.fighter, 1), first.fighter
+		return viewState(first.fighter, first.fighter, 1), first.fighter, aimOf(first.fighter, first.fighter, 1)
 	end
 	for index = #entries - 1, 1, -1 do
 		local a = entries[index]
 		if a.time <= time then
 			local b = entries[index + 1]
 			local u = (time - a.time) / math.max(b.time - a.time, 1e-6)
-			return viewState(a.fighter, b.fighter, u), b.fighter
+			return viewState(a.fighter, b.fighter, u), b.fighter, aimOf(a.fighter, b.fighter, u)
 		end
 	end
-	return viewState(newest.fighter, newest.fighter, 1), newest.fighter
+	return viewState(newest.fighter, newest.fighter, 1), newest.fighter, aimOf(newest.fighter, newest.fighter, 1)
 end
 
 return PoseBuffer
