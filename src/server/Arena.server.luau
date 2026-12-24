@@ -2,13 +2,15 @@
 -- Uses the arena that lives in the place: the Workspace model "ShearForceArena" is the arena, always (see
 -- Shared/Arena.luau). It is never rebuilt or replaced here; if it has been deleted, a fresh copy is built from
 -- Tuning.Arena as a fallback and a warning says so. The client reads its collision boxes from the same parts.
--- Also keeps the default character from spawning: the robot is a client-side, single-player prototype, and holds the
--- authored pickup assets (Pass 2) at their spawns for the client to take over.
+-- Also keeps the default character from spawning (the robot is not a Roblox character), and holds the authored pickup
+-- assets (Pass 2) at their spawns. In practice mode the robot is client-side and single-player; in duel mode
+-- (Pass 4, Tuning.Duel.Mode) this script also starts DuelServer, which owns both fighters' movement.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Shared = ReplicatedStorage:WaitForChild("ShearForce")
+local Tuning = require(Shared:WaitForChild("Tuning"))
 local Arena = require(Shared:WaitForChild("Arena"))
 local World = require(Shared:WaitForChild("World"))
 local Pickups = require(Shared:WaitForChild("Pickups"))
@@ -131,4 +133,10 @@ end
 Players.PlayerAdded:Connect(focusOnArena)
 for _, player in Players:GetPlayers() do
 	focusOnArena(player)
+end
+
+-- Pass 4: the two-player duel runs in this same arena, from the same collision layout the clients read.
+if Tuning.Duel.Mode == "Duel" then
+	local startDuel = require(script.Parent:WaitForChild("DuelServer")) :: any
+	startDuel(layout, (arena and Arena.spawnFrom(arena)) or Tuning.Arena.SpawnPosition)
 end

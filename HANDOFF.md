@@ -1,6 +1,35 @@
 # Shear-Force — Claude handoff
 
-Read this file and the [active milestone prompt](docs/milestones/PASS-03/PROMPT.md) at session start. Inspect the current checkout before editing.
+Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.md) at session start. Inspect the current checkout before editing.
+
+## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
+
+**Status: Phase 1 built and checked offline; the two-client Studio check is pending the Founder.** Phases 2-4 not started.
+
+### Phase 1: two fighters and responsive replicated movement
+
+- **Mode:** `Tuning.Duel.Mode` = `"Duel"` (default now) or `"Practice"` (the approved Pass 3 solo build, unchanged: practice robot, F3 damage keys, R reset). In duel mode `Main.client` hands over to `src/client/Duel.luau` and `Arena.server` starts `src/server/DuelServer.luau`. Same arena; no practice robot or debug damage keys in the duel.
+- **Slots and spawns (`DuelSession.spawnsFor`):** slot 1 (P1, cyan visor) on the SpawnPad facing the crate; slot 2 (P2, pink visor) mirrored through the crate centre, facing back. Join order assigns; a third player waits and takes the first slot freed.
+- **Server owns movement (`src/shared/DuelSession.luau`, pure):** one Controller per fighter, the movement rules unchanged, the kinematic fall (no client ragdoll feeds the server). A client sends one quantized record per 120 Hz step (`DuelNet.Tick`: move, sprint, aim yaw and pitch, the Space press). The server steps each fighter once per record, paced by server time (`MaxLead` 0.3 s banked at most). With no record for `StaleTime` (0.2 s) it steps neutral records (input cleared: the fighter stops) and flags it stale. Duplicates are ignored, records more than `MaxQueue` ahead dropped, and packets limited to 90/s per player. A disconnect drops the slot, queue and checks.
+- **Prediction (`src/shared/Prediction.luau`):** the client steps its own Controller with the same record it sends, so movement and camera answer at once. Each packet carries every record the server has not acknowledged (at most 24) plus a check: the predicted position and mode after the newest. When the check disagrees with the server (`CheckTolerance` 0.02 studs, or the mode), the server sends its full state (`DuelNet.capture`, reliable), at most every 0.1 s. The client takes it and replays its later records. After a correction the server holds neutral steps for `StaleTime`, so a client that fell behind (a long hitch) catches up once instead of looping.
+- **Opponent (`src/shared/PoseBuffer.luau`):** the server broadcasts every fighter's pose at 30 Hz (`DuelNet.encodePose`, about 360-400 bytes for two). Clients draw others `InterpDelay` (0.1 s) behind the quickest-arrival estimate, blending positions, feet, lean and the fall; a mode change snaps to the newer snapshot. The pose feeds the same `RobotView` through a view-only source; a fall shows as the client-side ragdoll on both screens.
+- **View (`RobotView`):** `RobotView.new(key)` makes one working copy per slot (`ShearForceRobotR15_Duel1`, `_Duel2`), cloned from the saved rig. Also new: `setVisible`, `setVisorColor`, and `viewOnly`, a `Source` that draws the ragdoll without feeding it back. An opponent carries a name board ("P2 · name").
+- **Controls in the duel:** WASD, Shift, Space (get up, sent with the record), Q, M, F3 (adds a `duel` line: seq, server ack and lag, corrections, snapshots, opponent mode). R does nothing ("no reset in a duel"). E, mouse buttons and the 1-6/Z/X/C debug keys do nothing yet. The items stay parked at their spawns.
+- **Remotes:** `ReplicatedStorage.ShearForceDuel` with `Input` and `Pose` (UnreliableRemoteEvent) and `Control` (RemoteEvent: assign, correction, waiting; the client sends "hello" on start, so a restarted client resyncs).
+- **Checks:** `tests/spec/duel.spec.luau` (15 specs) runs the session with two or three simulated clients over a simulated network:
+  - codecs: bounds, malformed and NaN packets, the pose size;
+  - capture and restore are exact;
+  - slots and opposing spawns, and the third player waits;
+  - prediction equals the server step for step (latency plus 30 ms jitter, and 20% loss with resends), with no corrections;
+  - each fighter's movement is independent of the other;
+  - both clip the crate from opposite sides and pass through each other;
+  - a stall stops the sprinter on the server, and the client is corrected and back in step;
+  - a 1 s hitch is caught up with one correction;
+  - a server-side knockdown reaches the client, Space gets it up, and both agree;
+  - duplicates, the far future, a 2x-speed client and a packet flood;
+  - a disconnect, with the waiting player getting a fresh fighter;
+  - a resync, and the opponent's interpolation.
+- **Not run anywhere:** the remotes, the client runtime, two robot views, camera and HUD; real-network timing; the server's kinematic fall against the local ragdoll (the ragdoll may come to rest a little away from where the server says the body lies; get-up blends from the ragdoll to the server's stand spot).
 
 ## Pass 3 — sword hits and limb damage (branch `claude/pass-03-sword-limb-damage`, from `6e79338`)
 

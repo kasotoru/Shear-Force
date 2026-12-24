@@ -206,17 +206,80 @@ end
 -- nothing: every part is anchored and posed from the simulation, the AnimationConstraints are disabled, and the state
 -- machine is off. Leftovers of an earlier ragdoll are cleared and every part is put back to anchored and
 -- non-colliding, so a restarted script always begins from a clean robot.
-function RobotView.new(): RobotView
-	-- The server's copy replicates to the client a moment after the scripts start: wait for it and its parts.
-	local found = workspace:WaitForChild(R15_NAME, REPLICATION_WAIT)
-	if found ~= nil then
-		for _, name in R15_PART do
-			found:WaitForChild(name, REPLICATION_WAIT)
+-- Pass 4: the saved rig, taken out of this client's Workspace by the first keyed view (the duel draws two robots, each
+-- a clone of it).
+local cachedTemplate: Instance? = nil
+
+local function isComplete(model: Instance): boolean
+	return collectParts(model) ~= nil and model:FindFirstChild("HumanoidRootPart") ~= nil
+end
+
+-- The working copy for `key` (named "<rig>_<key>", attribute LOCAL_ATTRIBUTE = key): the one a restarted script left,
+-- or a fresh clone of the saved rig. nil when there is nothing to clone from.
+local function keyedModel(key: string): Model?
+	local name = R15_NAME .. "_" .. key
+	local existing = workspace:FindFirstChild(name)
+	if existing ~= nil then
+		if existing:IsA("Model") and existing:GetAttribute(LOCAL_ATTRIBUTE) == key and isComplete(existing) then
+			return existing
 		end
-		found:WaitForChild("HumanoidRootPart", REPLICATION_WAIT)
+		existing:Destroy()
 	end
+	local template = cachedTemplate
+	if template == nil then
+		local found = workspace:WaitForChild(R15_NAME, REPLICATION_WAIT)
+		if found ~= nil and found:GetAttribute(LOCAL_ATTRIBUTE) == nil then
+			for _, partName in R15_PART do
+				found:WaitForChild(partName, REPLICATION_WAIT)
+			end
+			found:WaitForChild("HumanoidRootPart", REPLICATION_WAIT)
+			if isComplete(found) then
+				template = found
+				cachedTemplate = found
+				found.Parent = nil -- local to this client: only the keyed copies are drawn here
+			end
+		end
+	end
+	if template == nil then
+		-- A restarted script: the saved rig already left this client's Workspace. Copy another fighter's working copy.
+		for _, child in workspace:GetChildren() do
+			if child:IsA("Model") and typeof(child:GetAttribute(LOCAL_ATTRIBUTE)) == "string" and isComplete(child) then
+				template = child
+				break
+			end
+		end
+	end
+	if template == nil then
+		return nil
+	end
+	local copy = template:Clone() :: Model
+	copy.Name = name
+	copy:SetAttribute(LOCAL_ATTRIBUTE, key)
+	copy.Parent = workspace
+	return copy
+end
+
+-- `key` (Pass 4) gives this view its own working copy, so one client can draw several robots; without it the client's
+-- single robot is used as before.
+function RobotView.new(key: string?): RobotView
 	local model: Model? = nil
 	local parts: { [string]: BasePart }? = nil
+	local found: any = nil
+	if key ~= nil then
+		model = keyedModel(key)
+		if model ~= nil then
+			parts = (collectParts(model))
+		end
+	else
+		-- The server's copy replicates to the client a moment after the scripts start: wait for it and its parts.
+		found = workspace:WaitForChild(R15_NAME, REPLICATION_WAIT)
+		if found ~= nil then
+			for _, name in R15_PART do
+				found:WaitForChild(name, REPLICATION_WAIT)
+			end
+			found:WaitForChild("HumanoidRootPart", REPLICATION_WAIT)
+		end
+	end
 	if found ~= nil then
 		local missing: string
 		parts, missing = collectParts(found)
@@ -240,6 +303,10 @@ function RobotView.new(): RobotView
 	-- The code-built primitive robot of earlier versions is not used: hide it here, and borrow its look if the R15 rig
 	-- has to be built.
 	local oldRobot = workspace:FindFirstChild(MODEL_NAME)
+	if model ~= nil and parts == nil then
+		model:Destroy()
+		model = nil
+	end
 	if model == nil or parts == nil then
 		local lookFrom: Model? = if oldRobot and oldRobot:IsA("Model") then oldRobot else nil
 		local temporary: Model? = nil
@@ -251,7 +318,12 @@ function RobotView.new(): RobotView
 		if temporary then
 			temporary:Destroy()
 		end
-		built:SetAttribute(LOCAL_ATTRIBUTE, true)
+		if key ~= nil then
+			built.Name = R15_NAME .. "_" .. key
+			built:SetAttribute(LOCAL_ATTRIBUTE, key)
+		else
+			built:SetAttribute(LOCAL_ATTRIBUTE, true)
+		end
 		model = built
 		parts = (collectParts(built))
 	end
@@ -570,9 +642,53 @@ local function standingPose(self: RobotView, state: Controller.State): { [string
 	)
 end
 
+-- What a view draws from: a Controller, or anything with the same three calls (Pass 4: the opponent's replicated pose,
+-- or the duel's own predicted robot, whose ragdoll is drawn but not fed back).
+export type Source = {
+	getState: (any) -> Controller.State,
+	attachRagdoll: (any) -> boolean,
+	feedRagdoll: (any, Vector3, number) -> (),
+}
+
+-- A Source that only shows `getState()`: the ragdoll is drawn, but the state it is drawn from never hears about it.
+function RobotView.viewOnly(getState: () -> Controller.State): Source
+	return {
+		getState = function(_self: any): Controller.State
+			return getState()
+		end,
+		attachRagdoll = function(_self: any): boolean
+			return true
+		end,
+		feedRagdoll = function(_self: any, _position: Vector3, _speed: number) end,
+	}
+end
+
+-- Pass 4: show or hide the whole robot on this client (an empty duel slot). A hidden view is not posed.
+function RobotView.setVisible(self: RobotView, visible: boolean)
+	local parent = if visible then workspace else nil
+	if self.model.Parent ~= parent then
+		if not visible then
+			self:endRagdoll(false)
+		end
+		self.model.Parent = parent
+	end
+end
+
+function RobotView.isVisible(self: RobotView): boolean
+	return self.model.Parent ~= nil
+end
+
+-- Pass 4: the visor's colour (each duel slot has its own, so the two fighters differ at a glance).
+function RobotView.setVisorColor(self: RobotView, color: Color3)
+	local visor: BasePart? = self.parts.Visor
+	if visor ~= nil and visor.Color ~= color then
+		visor.Color = color
+	end
+end
+
 -- Turn the robot into a ragdoll, launched from the pose it was just in. Returns false (and leaves the robot as an
 -- anchored presentation) if anything fails, so the kinematic fall still works.
-function RobotView.beginRagdoll(self: RobotView, controller: Controller.Controller, state: Controller.State): boolean
+function RobotView.beginRagdoll(self: RobotView, controller: Source, state: Controller.State): boolean
 	local fall = state.fall :: Controller.FallState
 	local ok, created = pcall(function()
 		local pose = kinematicFallPose(self, state)
@@ -668,8 +784,11 @@ end
 -- `aim` is the camera look direction: its planar yaw and vertical pitch drive the neck and waist.
 export type Aim = { direction: Vector3, pitch: number }
 
--- `swing` (Pass 3) is the sword's attack pose this frame, or nil when no swing is under way.
-function RobotView.update(self: RobotView, controller: Controller.Controller, dt: number, aim: Aim?, swing: Swing.Pose?)
+-- `swing` (Pass 3) is the sword's attack pose this frame, or nil when no swing is under way. `controller` is the
+-- Controller, or (Pass 4) any Source: the duel draws the opponent from replicated poses, and its own predicted robot
+-- without feeding the ragdoll back (the server's fall decides where the body lies).
+function RobotView.update(self: RobotView, source: Source | Controller.Controller, dt: number, aim: Aim?, swing: Swing.Pose?)
+	local controller = source :: Source
 	self.swordGrip = nil
 	self.armReachShort = 0
 	local state = controller:getState()

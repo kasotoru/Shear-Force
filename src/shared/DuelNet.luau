@@ -1,0 +1,454 @@
+--!strict
+-- Pass 4: what the duel sends over the network, and how. Pure (buffers, Vector3 and numbers), so the client, the
+-- server and the offline specs share one definition.
+--
+--   Tick       one fixed step of a fighter's intent, quantized: planar move, sprint, aim yaw and pitch, the Space
+--              press. The client quantizes before it predicts, so its own robot and the server's run the same input.
+--   Input      client -> server, unreliable: the records not yet consumed (newest last, at most Duel.MaxBatch), the
+--              last correction the client applied, and a check (the predicted position and mode after the newest).
+--   Pose       server -> every client, unreliable: each fighter's pose fields for drawing it, at Duel.PoseRate.
+--   capture    a deep copy of a Controller state (no event log or counters) for a correction, sent reliably;
+--              `restore` puts one into a Controller.
+
+local Tuning = require(script.Parent.Tuning)
+local Controller = require(script.Parent.Controller)
+
+local Duel = Tuning.Duel
+
+local DuelNet = {}
+
+DuelNet.VERSION = 1
+DuelNet.MODES = { "Upright", "Stumble", "Fallen", "GettingUp" } :: { Controller.Mode }
+local MODE_CODE: { [string]: number } = {}
+for code, mode in DuelNet.MODES do
+	MODE_CODE[mode] = code
+end
+
+local TWO_PI = 2 * math.pi
+local PITCH_RANGE = math.pi / 2
+local SPRINT_BIT = 1
+local RECOVER_BIT = 2
+local FLAG_MASK = 3
+
+export type Tick = {
+	mx: number, -- planar move X, -127..127 (world space, camera-relative input already resolved)
+	mz: number, -- planar move Z
+	yaw: number, -- aim yaw, 0..65535 over a full turn (the CameraRig convention: forward = (-sin, 0, -cos))
+	pitch: number, -- aim pitch, -127..127 over +-90 degrees (unused by movement; later phases aim with it)
+	flags: number, -- SPRINT_BIT, RECOVER_BIT
+}
+
+export type Check = { seq: number, position: Vector3, mode: number }
+
+export type InputPacket = {
+	first: number, -- seq of ticks[1]
+	ticks: { Tick },
+	ack: number, -- seq of the last correction the client applied (0 before any)
+	check: Check?, -- the client's predicted state after the newest tick
+}
+
+function DuelNet.modeCode(mode: string): number
+	return MODE_CODE[mode] or 0
+end
+
+local function round(x: number): number
+	return math.floor(x + 0.5)
+end
+
+-- Quantize one fixed step of intent. `move` is planar and at most 1 long; `aim` is a planar direction.
+function DuelNet.quantize(move: Vector3, sprint: boolean, aim: Vector3, pitch: number, recover: boolean): Tick
+	local yaw = math.atan2(-aim.X, -aim.Z) % TWO_PI
+	return {
+		mx = math.clamp(round(move.X * 127), -127, 127),
+		mz = math.clamp(round(move.Z * 127), -127, 127),
+		yaw = round(yaw / TWO_PI * 65536) % 65536,
+		pitch = math.clamp(round(pitch / PITCH_RANGE * 127), -127, 127),
+		flags = (if sprint then SPRINT_BIT else 0) + (if recover then RECOVER_BIT else 0),
+	}
+end
+
+-- No move, no sprint, no press; the last aim held. What the server steps when a fighter's input is stale.
+function DuelNet.neutral(last: Tick?): Tick
+	return { mx = 0, mz = 0, yaw = if last then last.yaw else 0, pitch = if last then last.pitch else 0, flags = 0 }
+end
+
+function DuelNet.aimOf(tick: Tick): Vector3
+	local yaw = tick.yaw / 65536 * TWO_PI
+	return Vector3.new(-math.sin(yaw), 0, -math.cos(yaw))
+end
+
+function DuelNet.pitchOf(tick: Tick): number
+	return tick.pitch / 127 * PITCH_RANGE
+end
+
+function DuelNet.recovers(tick: Tick): boolean
+	return bit32.band(tick.flags, RECOVER_BIT) ~= 0
+end
+
+-- The Controller input one tick stands for (bounded again here: the server never trusts the record's range).
+function DuelNet.toInput(tick: Tick): Controller.Input
+	local move = Vector3.new(math.clamp(tick.mx, -127, 127) / 127, 0, math.clamp(tick.mz, -127, 127) / 127)
+	if move.Magnitude > 1 then
+		move = move.Unit
+	end
+	return { move = move, sprint = bit32.band(tick.flags, SPRINT_BIT) ~= 0, aim = DuelNet.aimOf(tick) }
+end
+
+-- Step a controller by one tick: the Space press is a request the same step consumes.
+function DuelNet.apply(controller: Controller.Controller, tick: Tick, dt: number)
+	if DuelNet.recovers(tick) then
+		controller:requestRecover()
+	end
+	controller:step(DuelNet.toInput(tick), dt)
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Input packets
+
+local INPUT_HEADER = 27 -- u8 version, u32 first, u8 count, u32 ack, u32 check seq, 3 x f32 check position, u8 mode
+local TICK_BYTES = 6 -- i8 mx, i8 mz, u16 yaw, i8 pitch, u8 flags
+
+function DuelNet.encodeInput(packet: InputPacket): buffer
+	local count = #packet.ticks
+	local b = buffer.create(INPUT_HEADER + TICK_BYTES * count)
+	buffer.writeu8(b, 0, DuelNet.VERSION)
+	buffer.writeu32(b, 1, packet.first)
+	buffer.writeu8(b, 5, count)
+	buffer.writeu32(b, 6, packet.ack)
+	local check = packet.check
+	buffer.writeu32(b, 10, if check then check.seq else 0)
+	local position = if check then check.position else Vector3.new(0, 0, 0)
+	buffer.writef32(b, 14, position.X)
+	buffer.writef32(b, 18, position.Y)
+	buffer.writef32(b, 22, position.Z)
+	buffer.writeu8(b, 26, if check then check.mode else 0)
+	for index, tick in packet.ticks do
+		local at = INPUT_HEADER + (index - 1) * TICK_BYTES
+		buffer.writei8(b, at, tick.mx)
+		buffer.writei8(b, at + 1, tick.mz)
+		buffer.writeu16(b, at + 2, tick.yaw)
+		buffer.writei8(b, at + 4, tick.pitch)
+		buffer.writeu8(b, at + 5, tick.flags)
+	end
+	return b
+end
+
+local function finite(x: number): boolean
+	return x == x and math.abs(x) < 1e6
+end
+
+-- Decode and bound a packet from a client. Returns nil and the reason for anything malformed.
+function DuelNet.decodeInput(data: any): (InputPacket?, string)
+	if typeof(data) ~= "buffer" then
+		return nil, "not a buffer"
+	end
+	local b = data :: buffer
+	local length = buffer.len(b)
+	if length < INPUT_HEADER then
+		return nil, "short"
+	end
+	if buffer.readu8(b, 0) ~= DuelNet.VERSION then
+		return nil, "version"
+	end
+	local count = buffer.readu8(b, 5)
+	if count < 1 or count > Duel.MaxBatch then
+		return nil, "batch size"
+	end
+	if length ~= INPUT_HEADER + TICK_BYTES * count then
+		return nil, "length"
+	end
+	local first = buffer.readu32(b, 1)
+	if first < 1 then
+		return nil, "seq"
+	end
+	local ticks = table.create(count)
+	for index = 1, count do
+		local at = INPUT_HEADER + (index - 1) * TICK_BYTES
+		ticks[index] = {
+			mx = math.clamp(buffer.readi8(b, at), -127, 127),
+			mz = math.clamp(buffer.readi8(b, at + 1), -127, 127),
+			yaw = buffer.readu16(b, at + 2),
+			pitch = math.clamp(buffer.readi8(b, at + 4), -127, 127),
+			flags = bit32.band(buffer.readu8(b, at + 5), FLAG_MASK),
+		}
+	end
+	local check: Check? = nil
+	local checkSeq = buffer.readu32(b, 10)
+	if checkSeq > 0 then
+		local x, y, z = buffer.readf32(b, 14), buffer.readf32(b, 18), buffer.readf32(b, 22)
+		local mode = buffer.readu8(b, 26)
+		if not (finite(x) and finite(y) and finite(z)) or mode < 1 or mode > #DuelNet.MODES then
+			return nil, "check"
+		end
+		check = { seq = checkSeq, position = Vector3.new(x, y, z), mode = mode }
+	end
+	return { first = first, ticks = ticks, ack = buffer.readu32(b, 6), check = check }, ""
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Pose snapshots (everything RobotView reads to draw a fighter)
+
+export type PoseFall = {
+	pivot: Vector3,
+	direction: Vector3,
+	angle: number,
+	entryTilt: number,
+	entryStumble: boolean,
+	footOffsets: { Vector3 },
+	angularVelocity: Vector3,
+}
+
+export type PoseGetUp = { from: Vector3, to: Vector3, direction: Vector3, fromAngle: number, elapsed: number }
+
+export type PoseFighter = {
+	slot: number,
+	userId: number,
+	lastSeq: number, -- the newest input seq the server has consumed for this fighter
+	stale: boolean, -- the server is stepping neutral input for it (its input is late)
+	mode: Controller.Mode,
+	position: Vector3,
+	velocity: Vector3,
+	facing: Vector3,
+	lean: Vector3,
+	accel: Vector3,
+	feet: { { position: Vector3, facing: Vector3 } },
+	stumbleBlend: number,
+	turnRate: number,
+	bank: number,
+	crouch: number,
+	legMissing: { boolean },
+	destroyed: boolean,
+	fall: PoseFall?,
+	getUp: PoseGetUp?,
+}
+
+export type Pose = { time: number, fighters: { PoseFighter } }
+
+export type PoseSource = { slot: number, userId: number, lastSeq: number, stale: boolean, state: Controller.State }
+
+local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 9 * 12 + 4 * 4 -- slot, userId, lastSeq, mode, flags, 9 vectors, 4 numbers
+local FALL_BYTES = 5 * 12 + 2 * 4
+local GETUP_BYTES = 3 * 12 + 2 * 4
+
+local STALE_BIT, LEFT_BIT, RIGHT_BIT, FALL_BIT, GETUP_BIT, STUMBLE_BIT, DESTROYED_BIT = 1, 2, 4, 8, 16, 32, 64
+
+local function writeVector(b: buffer, at: number, v: Vector3): number
+	buffer.writef32(b, at, v.X)
+	buffer.writef32(b, at + 4, v.Y)
+	buffer.writef32(b, at + 8, v.Z)
+	return at + 12
+end
+
+local function readVector(b: buffer, at: number): (Vector3, number)
+	return Vector3.new(buffer.readf32(b, at), buffer.readf32(b, at + 4), buffer.readf32(b, at + 8)), at + 12
+end
+
+local function writeNumber(b: buffer, at: number, x: number): number
+	buffer.writef32(b, at, x)
+	return at + 4
+end
+
+local function hasFall(state: Controller.State): boolean
+	return state.fall ~= nil and (state.mode == "Fallen" or state.mode == "GettingUp")
+end
+
+function DuelNet.encodePose(time: number, sources: { PoseSource }): buffer
+	local size = 1 + 8 + 1
+	for _, source in sources do
+		size += FIGHTER_BASE
+		if hasFall(source.state) then
+			size += FALL_BYTES
+		end
+		if source.state.mode == "GettingUp" and source.state.getUp ~= nil then
+			size += GETUP_BYTES
+		end
+	end
+	local b = buffer.create(size)
+	buffer.writeu8(b, 0, DuelNet.VERSION)
+	buffer.writef64(b, 1, time)
+	buffer.writeu8(b, 9, #sources)
+	local at = 10
+	for _, source in sources do
+		local state = source.state
+		local fall = if hasFall(state) then state.fall else nil
+		local getUp = if state.mode == "GettingUp" then state.getUp else nil
+		local flags = (if source.stale then STALE_BIT else 0)
+			+ (if state.legMissing[1] then LEFT_BIT else 0)
+			+ (if state.legMissing[2] then RIGHT_BIT else 0)
+			+ (if fall then FALL_BIT else 0)
+			+ (if getUp then GETUP_BIT else 0)
+			+ (if fall and fall.entryStumble then STUMBLE_BIT else 0)
+			+ (if state.destroyed then DESTROYED_BIT else 0)
+		buffer.writeu8(b, at, source.slot)
+		buffer.writef64(b, at + 1, source.userId)
+		buffer.writeu32(b, at + 9, source.lastSeq)
+		buffer.writeu8(b, at + 13, DuelNet.modeCode(state.mode))
+		buffer.writeu8(b, at + 14, flags)
+		at += 15
+		for _, v in { state.position, state.velocity, state.facing, state.lean, state.accel } do
+			at = writeVector(b, at, v)
+		end
+		for index = 1, 2 do
+			local foot = state.feet[index]
+			at = writeVector(b, at, foot.position)
+			at = writeVector(b, at, foot.facing)
+		end
+		for _, x in { state.stumbleBlend, state.turnRate, state.bank, state.crouch } do
+			at = writeNumber(b, at, x)
+		end
+		if fall then
+			for _, v in { fall.pivot, fall.direction, fall.footOffsets[1], fall.footOffsets[2], fall.angularVelocity } do
+				at = writeVector(b, at, v)
+			end
+			at = writeNumber(b, at, fall.angle)
+			at = writeNumber(b, at, fall.entryTilt)
+		end
+		if getUp then
+			for _, v in { getUp.from, getUp.to, getUp.direction } do
+				at = writeVector(b, at, v)
+			end
+			at = writeNumber(b, at, getUp.fromAngle)
+			at = writeNumber(b, at, getUp.elapsed)
+		end
+	end
+	return b
+end
+
+-- Decode a pose snapshot from the server. Returns nil for anything malformed (an unreliable packet is just dropped).
+function DuelNet.decodePose(data: any): Pose?
+	if typeof(data) ~= "buffer" then
+		return nil
+	end
+	local b = data :: buffer
+	local length = buffer.len(b)
+	if length < 10 or buffer.readu8(b, 0) ~= DuelNet.VERSION then
+		return nil
+	end
+	local time = buffer.readf64(b, 1)
+	local count = buffer.readu8(b, 9)
+	local fighters = {}
+	local at = 10
+	for _ = 1, count do
+		if at + FIGHTER_BASE > length then
+			return nil
+		end
+		local slot = buffer.readu8(b, at)
+		local userId = buffer.readf64(b, at + 1)
+		local lastSeq = buffer.readu32(b, at + 9)
+		local mode: Controller.Mode? = DuelNet.MODES[buffer.readu8(b, at + 13)]
+		local flags = buffer.readu8(b, at + 14)
+		if mode == nil then
+			return nil
+		end
+		at += 15
+		local v = {}
+		for index = 1, 9 do
+			v[index], at = readVector(b, at)
+		end
+		local n = {}
+		for index = 1, 4 do
+			n[index] = buffer.readf32(b, at)
+			at += 4
+		end
+		local fighter: PoseFighter = {
+			slot = slot,
+			userId = userId,
+			lastSeq = lastSeq,
+			stale = bit32.band(flags, STALE_BIT) ~= 0,
+			mode = mode :: Controller.Mode,
+			position = v[1],
+			velocity = v[2],
+			facing = v[3],
+			lean = v[4],
+			accel = v[5],
+			feet = { { position = v[6], facing = v[7] }, { position = v[8], facing = v[9] } },
+			stumbleBlend = n[1],
+			turnRate = n[2],
+			bank = n[3],
+			crouch = n[4],
+			legMissing = { bit32.band(flags, LEFT_BIT) ~= 0, bit32.band(flags, RIGHT_BIT) ~= 0 },
+			destroyed = bit32.band(flags, DESTROYED_BIT) ~= 0,
+			fall = nil,
+			getUp = nil,
+		}
+		if bit32.band(flags, FALL_BIT) ~= 0 then
+			if at + FALL_BYTES > length then
+				return nil
+			end
+			local f = {}
+			for index = 1, 5 do
+				f[index], at = readVector(b, at)
+			end
+			local angle = buffer.readf32(b, at)
+			local entryTilt = buffer.readf32(b, at + 4)
+			at += 8
+			fighter.fall = {
+				pivot = f[1],
+				direction = f[2],
+				footOffsets = { f[3], f[4] },
+				angularVelocity = f[5],
+				angle = angle,
+				entryTilt = entryTilt,
+				entryStumble = bit32.band(flags, STUMBLE_BIT) ~= 0,
+			}
+		end
+		if bit32.band(flags, GETUP_BIT) ~= 0 then
+			if at + GETUP_BYTES > length then
+				return nil
+			end
+			local g = {}
+			for index = 1, 3 do
+				g[index], at = readVector(b, at)
+			end
+			local fromAngle = buffer.readf32(b, at)
+			local elapsed = buffer.readf32(b, at + 4)
+			at += 8
+			fighter.getUp = { from = g[1], to = g[2], direction = g[3], fromAngle = fromAngle, elapsed = elapsed }
+		end
+		table.insert(fighters, fighter)
+	end
+	if at ~= length then
+		return nil
+	end
+	return { time = time, fighters = fighters }
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Full state, for corrections
+
+local function copy(value: any): any
+	-- Vector3 (and the offline shim's vectors, tables with a metatable) are immutable values: share them.
+	if type(value) ~= "table" or getmetatable(value) ~= nil then
+		return value
+	end
+	local out = {}
+	for key, inner in value do
+		out[key] = copy(inner)
+	end
+	return out
+end
+
+-- A deep copy of everything that decides how the controller moves next. The event log and the counters are left out:
+-- they only explain, and each side keeps its own.
+function DuelNet.capture(state: Controller.State): { [string]: any }
+	local out = {}
+	for key, value in state :: any do
+		if key ~= "events" and key ~= "counters" then
+			out[key] = copy(value)
+		end
+	end
+	return out
+end
+
+-- Put a captured state into `controller` (its own event log and counters stay). No pending Space press or ragdoll.
+function DuelNet.restore(controller: Controller.Controller, snapshot: { [string]: any })
+	local previous = controller.state
+	local state = copy(snapshot)
+	state.events = if previous then previous.events else {}
+	state.counters = if previous then previous.counters else controller.state.counters
+	controller.state = state :: Controller.State
+	controller.recoverRequested = false
+	controller.ragdollSample = nil
+end
+
+return DuelNet

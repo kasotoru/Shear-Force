@@ -6,7 +6,10 @@ Shear-Force is a standalone Roblox arena game prototype about clumsy robot fight
 
 Pass 2 adds two physical objects to the Pass 1 movement baseline: a sword and a rock the robot can pick up, carry, and throw (set the power with the right mouse button, throw with the left, along a previewed arc through the crosshair). Pass 1 built one controllable robot in a graybox arena with a low crate, to learn whether momentum, procedural foot placement, and recoverable trips feel deliberate. Swinging, hits, and limb damage come later.
 
+Pass 4 (in progress) adds a two-player duel in the same arena: two server-assigned fighters, server-owned movement with client prediction. `Tuning.Duel.Mode` selects `"Duel"` (default) or `"Practice"` (the Pass 3 solo build with the practice robot, F3 damage keys and R reset). For the duel, start a local server with two clients in Studio (Test > Clients and Servers). In the duel, R does nothing, and items, swings and damage are not wired yet.
+
 - [Project handoff](HANDOFF.md)
+- [Pass 4 implementation prompt](docs/milestones/PASS-04/PROMPT.md)
 - [Pass 3 implementation prompt](docs/milestones/PASS-03/PROMPT.md)
 - [Pass 2 implementation prompt](docs/milestones/PASS-02/PROMPT.md)
 - [Pass 1 implementation prompt](docs/milestones/PASS-01/PROMPT.md)

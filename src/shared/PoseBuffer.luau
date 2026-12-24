@@ -1,0 +1,191 @@
+--!strict
+-- Pass 4: the opponent as every client draws it. Pure, so the offline specs check the smoothing.
+--
+-- Pose snapshots (DuelNet.Pose, Duel.PoseRate a second) are kept per slot by server time. A client draws a fighter
+-- Duel.InterpDelay behind the newest server time it can expect to have (`renderTime`: the local clock plus the
+-- offset of the quickest recent arrival, so network latency does not use up the delay), blending the two snapshots either side of that moment: positions,
+-- feet, lean and the fall's pivot and angle are interpolated, facings blended and renormalized. When the mode changes
+-- between two snapshots the newer one is used outright (a fall or a get-up starts on the snapshot that has it). Past
+-- the newest snapshot the newest is held (no guessing ahead). `sample` returns a table shaped like Controller.State
+-- with the fields RobotView reads, so the opponent is drawn by the same view code as the player's own robot.
+
+local Tuning = require(script.Parent.Tuning)
+local Controller = require(script.Parent.Controller)
+local DuelNet = require(script.Parent.DuelNet)
+
+local Duel = Tuning.Duel
+local ZERO = Vector3.new(0, 0, 0)
+
+local PoseBuffer = {}
+PoseBuffer.__index = PoseBuffer
+
+export type Entry = { time: number, fighter: DuelNet.PoseFighter }
+
+export type PoseBuffer = typeof(setmetatable(
+	{} :: {
+		slots: { [number]: { Entry } },
+		newest: number, -- newest snapshot time seen
+		offset: number?, -- server time minus local arrival time of the quickest recent snapshot
+		received: number,
+		late: number, -- snapshots older than the newest (dropped)
+	},
+	PoseBuffer
+))
+
+function PoseBuffer.new(): PoseBuffer
+	return setmetatable({ slots = {}, newest = -math.huge, offset = nil, received = 0, late = 0 }, PoseBuffer)
+end
+
+-- Add a snapshot that arrived at local time `arrival` (optional). A fighter missing from it has left: its slot is
+-- cleared.
+function PoseBuffer.push(self: PoseBuffer, pose: DuelNet.Pose, arrival: number?)
+	if arrival ~= nil then
+		-- The quickest arrival sets the offset at once; a slower network (or clock drift) pulls it back gradually.
+		local offset = pose.time - arrival
+		local current = self.offset
+		self.offset = if current == nil or offset > current then offset else current + (offset - current) * 0.02
+	end
+	if pose.time <= self.newest then
+		self.late += 1
+		return
+	end
+	self.newest = pose.time
+	self.received += 1
+	local present: { [number]: boolean } = {}
+	for _, fighter in pose.fighters do
+		present[fighter.slot] = true
+		local entries = self.slots[fighter.slot]
+		if entries == nil or (#entries > 0 and entries[#entries].fighter.userId ~= fighter.userId) then
+			entries = {} -- a new player in the slot: never blend from the one before
+			self.slots[fighter.slot] = entries
+		end
+		table.insert(entries, { time = pose.time, fighter = fighter })
+		while #entries > Duel.PoseBuffer do
+			table.remove(entries, 1)
+		end
+	end
+	for slot in self.slots do
+		if not present[slot] then
+			self.slots[slot] = nil
+		end
+	end
+end
+
+-- The server time to draw at, local time `now`: Duel.InterpDelay behind the newest snapshot expected by now.
+function PoseBuffer.renderTime(self: PoseBuffer, now: number): number
+	local offset = self.offset
+	return if offset ~= nil then now + offset - Duel.InterpDelay else self.newest - Duel.InterpDelay
+end
+
+function PoseBuffer.latest(self: PoseBuffer, slot: number): DuelNet.PoseFighter?
+	local entries = self.slots[slot]
+	return if entries and #entries > 0 then entries[#entries].fighter else nil
+end
+
+local function blendDirection(a: Vector3, b: Vector3, u: number): Vector3
+	local v = a:Lerp(b, u)
+	return if v.Magnitude > 1e-4 then v.Unit else b
+end
+
+local function number(a: number, b: number, u: number): number
+	return a + (b - a) * u
+end
+
+-- The view state for one pose (or the blend of two), shaped like Controller.State.
+local function viewState(a: DuelNet.PoseFighter, b: DuelNet.PoseFighter, u: number): Controller.State
+	if a.mode ~= b.mode then
+		a, u = b, 1
+	end
+	local feet = {}
+	for index = 1, 2 do
+		local fa, fb = a.feet[index], b.feet[index]
+		feet[index] = {
+			side = if index == 1 then "Left" else "Right",
+			sideSign = if index == 1 then -1 else 1,
+			state = "Planted",
+			position = fa.position:Lerp(fb.position, u),
+			facing = blendDirection(fa.facing, fb.facing, u),
+		}
+	end
+	local fall: any = nil
+	local pf = b.fall
+	if pf then
+		local fa = a.fall or pf
+		fall = {
+			pivot = fa.pivot:Lerp(pf.pivot, u),
+			direction = blendDirection(fa.direction, pf.direction, u),
+			angle = number(fa.angle, pf.angle, u),
+			restAngle = pf.angle,
+			entryTilt = pf.entryTilt,
+			entryStumble = pf.entryStumble,
+			footOffsets = pf.footOffsets,
+			external = false,
+			stillTime = 0,
+			externalTime = 0,
+			angularSpeed = 0,
+			linearVelocity = b.velocity,
+			angularVelocity = pf.angularVelocity,
+			slide = ZERO,
+			settled = false,
+			timeDown = 0,
+		}
+	end
+	local getUp: any = nil
+	local pg = b.getUp
+	if pg then
+		local ga = a.getUp or pg
+		getUp = {
+			from = pg.from,
+			to = pg.to,
+			fromAngle = pg.fromAngle,
+			direction = pg.direction,
+			elapsed = number(ga.elapsed, pg.elapsed, u),
+		}
+	end
+	local state: any = {
+		mode = b.mode,
+		position = a.position:Lerp(b.position, u),
+		velocity = a.velocity:Lerp(b.velocity, u),
+		facing = blendDirection(a.facing, b.facing, u),
+		lean = a.lean:Lerp(b.lean, u),
+		accel = a.accel:Lerp(b.accel, u),
+		stumbleBlend = number(a.stumbleBlend, b.stumbleBlend, u),
+		turnRate = number(a.turnRate, b.turnRate, u),
+		bank = number(a.bank, b.bank, u),
+		crouch = number(a.crouch, b.crouch, u),
+		feet = feet,
+		fall = fall,
+		getUp = getUp,
+		legMissing = b.legMissing,
+		destroyed = if b.destroyed then "destroyed" else nil,
+	}
+	return state :: Controller.State
+end
+
+-- The fighter in `slot` as drawn at server time `time` (normally the newest server time minus Duel.InterpDelay), and
+-- the snapshot it came from last. nil while nothing has arrived for the slot.
+function PoseBuffer.sample(self: PoseBuffer, slot: number, time: number): (Controller.State?, DuelNet.PoseFighter?)
+	local entries = self.slots[slot]
+	if entries == nil or #entries == 0 then
+		return nil, nil
+	end
+	local newest = entries[#entries]
+	if time >= newest.time then
+		return viewState(newest.fighter, newest.fighter, 1), newest.fighter
+	end
+	local first = entries[1]
+	if time <= first.time then
+		return viewState(first.fighter, first.fighter, 1), first.fighter
+	end
+	for index = #entries - 1, 1, -1 do
+		local a = entries[index]
+		if a.time <= time then
+			local b = entries[index + 1]
+			local u = (time - a.time) / math.max(b.time - a.time, 1e-6)
+			return viewState(a.fighter, b.fighter, u), b.fighter
+		end
+	end
+	return viewState(newest.fighter, newest.fighter, 1), newest.fighter
+end
+
+return PoseBuffer

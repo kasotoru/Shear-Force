@@ -41,6 +41,14 @@ local StrikeView = require(script.Parent:WaitForChild("StrikeView"))
 local RENDER_STEP_NAME = "ShearForcePass1"
 local player = Players.LocalPlayer
 
+-- Pass 4: in duel mode (Tuning.Duel.Mode) the server owns movement and the Duel client runs instead of the practice
+-- build below (one client-local robot, the practice target, F3 damage keys, R reset).
+if Tuning.Duel.Mode == "Duel" then
+	local DuelClient = require(script.Parent:WaitForChild("Duel")) :: any
+	DuelClient.run(script)
+	return
+end
+
 -- A previous copy of this script may have left a binding behind if it was removed without Destroying firing.
 pcall(function()
 	RunService:UnbindFromRenderStep(RENDER_STEP_NAME)

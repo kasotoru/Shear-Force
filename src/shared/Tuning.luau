@@ -613,6 +613,35 @@ Tuning.Practice = {
 	Facing = Vector3.new(0, 0, 1),
 }
 
+-- Pass 4: the two-player duel. `Mode` picks what the place runs: "Duel" (two server-assigned fighter slots, the
+-- server owns movement, each client predicts its own robot) or "Practice" (the Pass 3 solo build: one client-local
+-- robot, the practice target, the F3 damage keys and R reset). The duel runs in the same arena; the practice target and
+-- its debug keys do not exist there.
+Tuning.Duel = {
+	Mode = "Duel", -- "Duel" | "Practice"
+	-- Slot 1 starts on the arena's SpawnPad facing the crate; slot 2 starts mirrored through the crate's centre, facing
+	-- back toward it, so both have the same run to the crate.
+	SlotNames = { "P1", "P2" },
+	VisorColors = { { 40, 220, 255 }, { 255, 70, 110 } }, -- RGB per slot, so the fighters differ at a glance
+	-- Client to server: movement and aim intent, one record per fixed step, batched.
+	SendRate = 60, -- input packets per second at most
+	MaxBatch = 24, -- records per packet: everything not yet consumed, newest last, at most this many (0.2 s)
+	MaxPacketsPerSecond = 90, -- the server drops packets beyond this rate per player
+	-- Server stepping: each fighter advances one fixed step per input record, paced by server time.
+	MaxLead = 0.3, -- seconds of steps a fighter may bank (bounds catch-up bursts and speed-ups)
+	StaleTime = 0.2, -- with no input this far behind server time, the server steps a neutral (no move) input
+	MaxQueue = 60, -- records the server holds ahead of the next one it needs (0.5 s); later ones are dropped
+	History = 64, -- server-side positions kept per fighter, to judge late prediction checks
+	-- Reconciling the owner's prediction.
+	CheckTolerance = 0.02, -- studs between the client's predicted and the server's position before a correction
+	CorrectionInterval = 0.1, -- seconds between corrections to one fighter at most
+	ReplayTicks = 120, -- inputs a client keeps (1 s) to replay after a correction
+	-- Server to every client: each fighter's pose for drawing the opponent.
+	PoseRate = 30, -- snapshots per second
+	InterpDelay = 0.1, -- seconds the opponent is drawn behind the newest snapshot (smooths 30 Hz into the frame rate)
+	PoseBuffer = 12, -- snapshots kept per fighter
+}
+
 Tuning.Bindings = {
 	-- Keyboard and mouse only. Names are Enum.KeyCode members.
 	MoveUp = "W",

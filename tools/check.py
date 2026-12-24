@@ -50,7 +50,12 @@ EXPECTED_WIRING = {
     "ReplicatedStorage/ShearForce/PlayerInjury": "ModuleScript",
     "ReplicatedStorage/ShearForce/Strike": "ModuleScript",
     "ReplicatedStorage/ShearForce/PracticeTarget": "ModuleScript",
+    "ReplicatedStorage/ShearForce/DuelNet": "ModuleScript",
+    "ReplicatedStorage/ShearForce/DuelSession": "ModuleScript",
+    "ReplicatedStorage/ShearForce/Prediction": "ModuleScript",
+    "ReplicatedStorage/ShearForce/PoseBuffer": "ModuleScript",
     "ServerScriptService/ShearForce/Arena": "Script",
+    "ServerScriptService/ShearForce/DuelServer": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/Main": "LocalScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/Input": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/CameraRig": "ModuleScript",
@@ -61,6 +66,7 @@ EXPECTED_WIRING = {
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/ThrowView": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/TargetView": "ModuleScript",
     "StarterPlayer/StarterPlayerScripts/ShearForceClient/StrikeView": "ModuleScript",
+    "StarterPlayer/StarterPlayerScripts/ShearForceClient/Duel": "ModuleScript",
 }
 
 results = []
