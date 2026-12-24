@@ -8,17 +8,26 @@
 --
 -- Stepping. A client sends one quantized record (DuelNet.Tick) per fixed step, numbered from 1. The server steps a
 -- fighter once per record, in order, paced by server time: each fighter banks Simulation.StepRate steps per second
--- (at most Duel.MaxLead seconds' worth), and a step needs a record. When no record has arrived for Duel.StaleTime,
--- the server steps neutral records instead (no move, no sprint, the last aim), at the same pace, and marks the
--- fighter stale: its input is cleared, it does not run on. A record already stepped is a duplicate and ignored; one
--- more than Duel.MaxQueue ahead is dropped. Nothing is stepped before the fighter's first packet.
+-- (at most Duel.MaxLead seconds' worth), and a step needs a record. When no record has arrived for Duel.StaleTime
+-- (the client is unavailable), the server steps neutral records instead (no move, no sprint, no Space, the last aim),
+-- at the same pace, and marks the fighter stale: its input is cleared, it does not run on. A record already stepped is
+-- a duplicate and ignored; one more than Duel.MaxQueue ahead is dropped. Nothing is stepped before the first packet.
 --
--- Reconciling. Each packet carries the client's predicted position and mode after its newest record. When that differs
--- from the server's after the same record (by more than Duel.CheckTolerance, or in mode), the server queues a
--- correction: its full state after its newest stepped record (DuelNet.capture), at most every Duel.CorrectionInterval.
--- Checks from packets sent before the client applied the latest correction (`ack`) are ignored. After a correction
--- the server steps no neutral record for Duel.StaleTime (unless the client's records resume first), so a client that
--- fell behind (a long hitch) is not left behind again by neutral steps taken while the correction travels.
+-- Reconciling. Each packet carries the client's predicted position and mode after its newest record, and the
+-- generation of the last correction the client applied. When the check differs from the server's state after the same
+-- record (by more than Duel.CheckTolerance, or in mode), the server sends a correction: its full state after record S
+-- (its newest stepped), a new generation G, and how numbering goes on from there:
+--   continue  the client has already sent records past S (it is ahead, e.g. a hit only the server saw). Those records
+--             are real input: the server keeps them, the client replays them on the corrected state. No pause.
+--   rebase    the client is behind S (its records were stepped neutral during a hitch, or it restarted). The client
+--             drops its unconfirmed records and numbers on from S + 1. The server holds the fighter at S, stepping
+--             nothing, until the first packet of generation G arrives (at most Duel.RecoverTimeout; after that the
+--             client counts as unavailable again and neutral steps resume). Packets of an older generation are
+--             ignored entirely: their records were numbered before the rebase, and their Space presses never replay.
+-- Only packets of the current generation carry checks or end a hold, so input already in flight cannot restart the
+-- old numbering or trigger another correction. A packet claiming a generation the server never sent is refused.
+-- Corrections are sent at most every Duel.CorrectionInterval; packets of an old generation can ask for a fresh one
+-- only after Duel.RecoverTimeout, so a client that never answers is not sent full states over and over.
 
 local Tuning = require(script.Parent.Tuning)
 local World = require(script.Parent.World)
@@ -44,15 +53,19 @@ export type Fighter = {
 	started: boolean, -- a first packet arrived: from then on the fighter is paced by server time
 	nextSeq: number, -- the next record to step
 	queue: { [number]: DuelNet.Tick },
+	queued: number,
+	maxReceived: number, -- highest record seq taken from the current generation (or kept across a continue)
 	last: DuelNet.Tick?, -- the last record stepped (a neutral step keeps its aim)
 	budget: number, -- steps banked
-	lastReal: number, -- session time a real record was last stepped (or the first packet arrived)
-	holdUntil: number, -- no neutral steps before this session time (set by a correction)
+	lastReal: number, -- session time a real record was last stepped (or the client last resumed)
 	tokens: number, -- packets this fighter may still send (Duel.MaxPacketsPerSecond)
 	checks: { [number]: DuelNet.Check },
 	checkCount: number,
 	history: { HistoryEntry? }, -- ring by seq
-	correctionSeq: number, -- seq of the last correction (or the assignment, 0)
+	generation: number, -- of the last correction or assignment sent (0: the first assignment)
+	correctionSeq: number, -- the record seq that correction was taken after
+	rebased: boolean, -- the last correction renumbered the client from correctionSeq + 1
+	holding: boolean, -- after a rebase: nothing is stepped until the client's first packet of `generation`
 	needsCorrection: boolean,
 	lastCorrection: number,
 	stale: boolean,
@@ -60,10 +73,13 @@ export type Fighter = {
 	stepped: number,
 	staleSteps: number,
 	packets: number,
+	oldPackets: number, -- packets of an older generation (in flight across a correction)
 	duplicates: number,
 	dropped: number,
 	limited: number,
 	corrections: number,
+	resyncs: number,
+	holdTime: number, -- seconds spent holding after rebases, in all
 	lastError: number, -- studs between the last failed check and the server
 }
 
@@ -72,6 +88,8 @@ export type Message = {
 	kind: string, -- "assign" | "correction" | "waiting"
 	slot: number?,
 	seq: number?,
+	generation: number?,
+	rebase: boolean?,
 	spawn: Vector3?,
 	facing: Vector3?,
 	state: { [string]: any }?,
@@ -120,16 +138,49 @@ function DuelSession.fighterOf(self: Session, id: number): Fighter?
 	return nil
 end
 
-local function assignMessage(fighter: Fighter, spawn: Spawn): Message
+local function clearQueue(fighter: Fighter)
+	table.clear(fighter.queue)
+	fighter.queued = 0
+	table.clear(fighter.checks)
+	fighter.checkCount = 0
+end
+
+-- A new generation starting after the newest stepped record. `rebase` renumbers the client from there (and holds the
+-- fighter until it answers); otherwise the client keeps its numbering and replays its later records.
+local function newGeneration(self: Session, fighter: Fighter, rebase: boolean)
+	fighter.generation += 1
+	fighter.correctionSeq = fighter.nextSeq - 1
+	fighter.rebased = rebase
+	fighter.holding = rebase and fighter.started
+	fighter.needsCorrection = false
+	fighter.lastCorrection = self.time
+	table.clear(fighter.checks)
+	fighter.checkCount = 0
+	if rebase then
+		-- Anything queued was numbered before the rebase.
+		clearQueue(fighter)
+		fighter.maxReceived = fighter.correctionSeq
+	end
+end
+
+local function stateMessage(fighter: Fighter, kind: string): Message
 	return {
 		to = fighter.id,
-		kind = "assign",
+		kind = kind,
 		slot = fighter.slot,
-		seq = 0,
-		spawn = spawn.position,
-		facing = spawn.facing,
+		seq = fighter.correctionSeq,
+		generation = fighter.generation,
+		rebase = fighter.rebased,
 		state = DuelNet.capture(fighter.controller:getState()),
 	}
+end
+
+local function assignMessage(self: Session, fighter: Fighter): Message
+	local message = stateMessage(fighter, "assign")
+	local spawn = self.spawns[fighter.slot]
+	message.spawn = spawn.position
+	message.facing = spawn.facing
+	return message
 end
 
 -- A player arrives: the lowest free slot, or the waiting list. Returns the slot, or nil while waiting.
@@ -164,34 +215,41 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		started = false,
 		nextSeq = 1,
 		queue = {},
+		queued = 0,
+		maxReceived = 0,
 		last = nil,
 		budget = 0,
 		lastReal = 0,
-		holdUntil = -math.huge,
 		tokens = Duel.MaxPacketsPerSecond,
 		checks = {},
 		checkCount = 0,
 		history = table.create(Duel.History),
+		generation = 0,
 		correctionSeq = 0,
+		rebased = true,
+		holding = false,
 		needsCorrection = false,
 		lastCorrection = -math.huge,
 		stale = false,
 		stepped = 0,
 		staleSteps = 0,
 		packets = 0,
+		oldPackets = 0,
 		duplicates = 0,
 		dropped = 0,
 		limited = 0,
 		corrections = 0,
+		resyncs = 0,
+		holdTime = 0,
 		lastError = 0,
 	}
 	self.slots[slot] = fighter
-	table.insert(self.outbox, assignMessage(fighter, spawn))
+	table.insert(self.outbox, assignMessage(self, fighter))
 	return slot
 end
 
--- A (re)started client asks where it stands: its fighter's current state, as an assignment at the newest record
--- stepped. Its later checks count from there. Returns false when the player has no slot (it is told it waits).
+-- A (re)started client asks where it stands: its fighter's current state as a new generation, renumbered from the
+-- newest stepped record. Returns false when the player has no slot (it is told it waits).
 function DuelSession.resync(self: Session, id: number): boolean
 	local fighter = self:fighterOf(id)
 	if fighter == nil then
@@ -202,16 +260,9 @@ function DuelSession.resync(self: Session, id: number): boolean
 		end
 		return false
 	end
-	local message = assignMessage(fighter, self.spawns[fighter.slot])
-	message.seq = fighter.nextSeq - 1
-	fighter.correctionSeq = fighter.nextSeq - 1
-	fighter.needsCorrection = false
-	fighter.holdUntil = self.time + Duel.StaleTime
-	table.clear(fighter.checks)
-	fighter.checkCount = 0
-	-- Records the old client sent after this point are not this client's: forget them.
-	table.clear(fighter.queue)
-	table.insert(self.outbox, message)
+	newGeneration(self, fighter, true)
+	fighter.resyncs += 1
+	table.insert(self.outbox, assignMessage(self, fighter))
 	return true
 end
 
@@ -234,8 +285,7 @@ function DuelSession.leave(self: Session, id: number): number?
 	end
 	local slot = fighter.slot
 	self.slots[slot] = nil
-	table.clear(fighter.queue)
-	table.clear(fighter.checks)
+	clearQueue(fighter)
 	local nextUp = table.remove(self.waiting, 1)
 	if nextUp then
 		self:join(nextUp.id, nextUp.name)
@@ -259,6 +309,23 @@ local function judge(fighter: Fighter, check: DuelNet.Check, position: Vector3, 
 	end
 end
 
+local function takeRecords(fighter: Fighter, packet: DuelNet.InputPacket)
+	for index, tick in packet.ticks do
+		local seq = packet.first + index - 1
+		if seq < fighter.nextSeq or fighter.queue[seq] ~= nil then
+			fighter.duplicates += 1
+		elseif seq >= fighter.nextSeq + Duel.MaxQueue then
+			fighter.dropped += 1
+		else
+			fighter.queue[seq] = tick
+			fighter.queued += 1
+			if seq > fighter.maxReceived then
+				fighter.maxReceived = seq
+			end
+		end
+	end
+end
+
 -- One input packet from player `id` (already decoded and bounded by DuelNet.decodeInput). Returns whether it was
 -- taken, and why not.
 function DuelSession.receive(self: Session, id: number, packet: DuelNet.InputPacket): (boolean, string)
@@ -270,24 +337,37 @@ function DuelSession.receive(self: Session, id: number, packet: DuelNet.InputPac
 		fighter.limited += 1
 		return false, "rate"
 	end
+	if packet.ack > fighter.generation then
+		return false, "unknown generation"
+	end
 	fighter.tokens -= 1
 	fighter.packets += 1
 	if not fighter.started then
 		fighter.started = true
 		fighter.lastReal = self.time
 	end
-	for index, tick in packet.ticks do
-		local seq = packet.first + index - 1
-		if seq < fighter.nextSeq or fighter.queue[seq] ~= nil then
-			fighter.duplicates += 1
-		elseif seq >= fighter.nextSeq + Duel.MaxQueue then
-			fighter.dropped += 1
-		else
-			fighter.queue[seq] = tick
+	if packet.ack < fighter.generation then
+		-- In flight across a correction. After a rebase its records belong to the old numbering: ignore all of it.
+		-- After a continue its records are real input the client replays too: keep them. Never a check.
+		fighter.oldPackets += 1
+		if fighter.rebased then
+			if not fighter.holding and self.time - fighter.lastCorrection >= Duel.RecoverTimeout then
+				-- Still the old generation long after: the client did not get the correction. Send a fresh one.
+				fighter.needsCorrection = true
+			end
+			return false, "old generation"
 		end
+		takeRecords(fighter, packet)
+		return true, "old generation"
 	end
+	if fighter.holding then
+		-- The first packet built on the rebased state: step its records from correctionSeq + 1.
+		fighter.holding = false
+		fighter.lastReal = self.time
+	end
+	takeRecords(fighter, packet)
 	local check = packet.check
-	if check and packet.ack == fighter.correctionSeq and check.seq > fighter.correctionSeq then
+	if check and check.seq > fighter.correctionSeq then
 		if check.seq < fighter.nextSeq then
 			-- Already stepped (the record came late, or was stepped neutral): judge it against the history.
 			local entry = historyAt(fighter, check.seq)
@@ -309,16 +389,25 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 	if not fighter.started then
 		return
 	end
+	if fighter.holding then
+		if self.time - fighter.lastCorrection < Duel.RecoverTimeout then
+			-- Waiting for the client to answer the rebase: the fighter stands where the correction left it.
+			fighter.holdTime += dt
+			fighter.budget = 0
+			return
+		end
+		fighter.holding = false -- no answer: the client is unavailable again, neutral steps resume
+	end
 	fighter.budget = math.min(fighter.budget + dt * RATE, Duel.MaxLead * RATE)
 	while fighter.budget >= 1 - 1e-9 do
 		local seq = fighter.nextSeq
 		local tick = fighter.queue[seq]
 		if tick then
 			fighter.queue[seq] = nil
+			fighter.queued -= 1
 			fighter.stale = false
 			fighter.lastReal = self.time
-			fighter.holdUntil = -math.huge
-		elseif self.time - fighter.lastReal > Duel.StaleTime and self.time >= fighter.holdUntil then
+		elseif self.time - fighter.lastReal > Duel.StaleTime then
 			tick = DuelNet.neutral(fighter.last)
 			fighter.stale = true
 			fighter.staleSteps += 1
@@ -342,19 +431,10 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 		fighter.budget -= 1
 	end
 	if fighter.needsCorrection and self.time - fighter.lastCorrection >= Duel.CorrectionInterval - 1e-9 then
-		fighter.needsCorrection = false
-		fighter.lastCorrection = self.time
-		fighter.holdUntil = self.time + Duel.StaleTime
-		fighter.correctionSeq = fighter.nextSeq - 1
+		-- Continue when the client has sent records past the newest stepped one (it is ahead); otherwise rebase.
+		newGeneration(self, fighter, fighter.maxReceived < fighter.nextSeq - 1)
 		fighter.corrections += 1
-		table.clear(fighter.checks)
-		fighter.checkCount = 0
-		table.insert(self.outbox, {
-			to = fighter.id,
-			kind = "correction",
-			seq = fighter.correctionSeq,
-			state = DuelNet.capture(fighter.controller:getState()),
-		})
+		table.insert(self.outbox, stateMessage(fighter, "correction"))
 	end
 end
 

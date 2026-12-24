@@ -47,7 +47,9 @@ type Client = {
 	poses: PoseBuffer.PoseBuffer,
 	positions: { [number]: Vector3 }, -- predicted position after each seq (not rewritten by replays)
 	silent: (t: number) -> boolean, -- true while this client's packets are lost (it keeps predicting)
-	frozen: (t: number) -> boolean, -- true while this client does not run at all (a long hitch)
+	frozen: (t: number) -> boolean, -- true while this client does not run at all (a hitch: no frames)
+	hitchTime: number, -- frame time owed while frozen; the first frame after carries it (FixedStep caps it)
+	catchUp: boolean, -- false: a hitch loses its time outright (no long frame after it)
 	waiting: boolean,
 	sent: number,
 }
@@ -94,6 +96,8 @@ local function newClient(h: Harness, id: number, plan: Plan, silent: ((number) -
 		positions = {},
 		silent = silent or never,
 		frozen = frozen or never,
+		hitchTime = 0,
+		catchUp = true,
 		waiting = false,
 		sent = 0,
 	}
@@ -111,14 +115,19 @@ local function deliverControl(client: Client, message: DuelSession.Message)
 		local controller = Controller.new(world, message.spawn :: Vector3, message.facing :: Vector3)
 		DuelNet.restore(controller, message.state :: { [string]: any })
 		client.controller = controller
-		client.prediction = Prediction.new(controller, message.seq)
+		client.prediction = Prediction.new(controller, message.seq, message.generation)
 		client.slot = message.slot
 		client.waiting = false
 		client.fixed:reset()
 	elseif message.kind == "correction" then
 		local prediction = client.prediction
 		if prediction then
-			prediction:correct(message.seq :: number, message.state :: { [string]: any })
+			prediction:correct(
+				message.seq :: number,
+				message.state :: { [string]: any },
+				message.generation :: number,
+				message.rebase == true
+			)
 		end
 	elseif message.kind == "waiting" then
 		client.waiting = true
@@ -141,8 +150,13 @@ local function frame(h: Harness)
 	for _, client in h.clients do
 		local prediction = client.prediction
 		local controller = client.controller
-		if prediction and controller and not client.frozen(h.t) then
-			client.fixed:advance(FRAME, function(dt)
+		if prediction and controller and client.frozen(h.t) then
+			client.hitchTime += if client.catchUp then FRAME else 0
+		elseif prediction and controller then
+			-- A frame after a hitch is one long frame, as in Roblox: FixedStep catches up at most MaxFrameTime.
+			local frameTime = FRAME + client.hitchTime
+			client.hitchTime = 0
+			client.fixed:advance(frameTime, function(dt)
 				local state = controller:getState()
 				local move, sprint, aim, recover = client.plan(h.t, state)
 				local tick = DuelNet.quantize(move, sprint, aim or state.facing, 0, recover == true)
@@ -529,7 +543,7 @@ T.test("duel: input that goes stale is cleared on the server, and the client is 
 	local fresh = 0
 	local worst = 0
 	for _, entry in f.history do
-		if entry and entry.seq > prediction.ack then
+		if entry and entry.seq > prediction.correctionSeq then
 			local predicted = b.positions[entry.seq]
 			if predicted then
 				fresh += 1
@@ -562,7 +576,7 @@ T.test("duel: after a 1 s client hitch the client falls behind the server's numb
 	local prediction = b.prediction :: Prediction.Prediction
 	local fresh, worst = 0, 0
 	for _, entry in f.history do
-		if entry and entry.seq > prediction.ack then
+		if entry and entry.seq > prediction.correctionSeq then
 			local predicted = b.positions[entry.seq]
 			if predicted then
 				fresh += 1
@@ -756,4 +770,330 @@ T.test("duel: the opponent is interpolated between snapshots and a fall starts o
 	-- The slot empties when the fighter leaves.
 	poses:push({ time = 10.3, fighters = {} })
 	T.check(poses:sample(2, 10.3) == nil, "gone")
+end)
+
+-- -----------------------------------------------------------------------------------------------------------
+-- Review repro: recovery after a client hitch
+
+-- A fighter walking a square while the other walks too; one hitch on `a` from 2.0 s for `hitch` seconds. Returns the
+-- measurements the review asked for.
+local function hitchRun(latency: number, hitch: number, seed: number, catchUp: boolean)
+	local h = newHarness({ latency = latency, jitter = 0.01, loss = 0, random = rng(seed) })
+	local function square(t: number, state: Controller.State)
+		local dirs = { Vector3.new(0, 0, -1), Vector3.new(1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(-1, 0, 0) }
+		return dirs[math.floor(t / 0.9) % 4 + 1], math.floor(t / 1.8) % 2 == 0, state.facing, false
+	end
+	local hitchEnd = 2.0 + hitch
+	local a = newClient(h, 1, square, nil, function(t)
+		return hitch > 0 and t >= 2.0 and t < hitchEnd
+	end)
+	local b = newClient(h, 2, function(t, state)
+		return if math.floor(t / 1.2) % 2 == 0 then Vector3.new(1, 0, 0) else Vector3.new(-1, 0, 0), false, state.facing, false
+	end)
+	a.catchUp = catchUp
+	local fa = fighter(h, a)
+	local bStepsDuring, bStepsBefore = 0, 0
+	local resumedAt: number? = nil
+	local lastCorrectionAt = 0
+	local corrections = 0
+	for _ = 1, math.floor(7 / FRAME + 0.5) do
+		local before = fa.corrections
+		local bBefore = fighter(h, b).stepped
+		frame(h)
+		if fa.corrections > before then
+			lastCorrectionAt = h.t
+		end
+		if h.t > 2.0 and h.t < hitchEnd + 0.5 then
+			bStepsDuring += fighter(h, b).stepped - bBefore
+		elseif h.t <= 2.0 then
+			bStepsBefore += fighter(h, b).stepped - bBefore
+		end
+		-- Resumed: past the hitch, the newest correction applied, and a fresh record consumed since.
+		if resumedAt == nil and h.t > hitchEnd and not fa.stale and fa.lastReal >= hitchEnd then
+			resumedAt = h.t
+		end
+	end
+	corrections = fa.corrections
+	-- Positions at the same input sequence, for every seq since the last correction the client applied.
+	local prediction = a.prediction :: Prediction.Prediction
+	local compared, worst = 0, 0
+	for _, entry in fa.history do
+		if entry and entry.seq > prediction.correctionSeq then
+			local predicted = a.positions[entry.seq]
+			if predicted then
+				compared += 1
+				worst = math.max(worst, (predicted - entry.position).Magnitude)
+			end
+		end
+	end
+	return {
+		corrections = corrections,
+		stale = fa.stale,
+		staleSteps = fa.staleSteps,
+		resumedAt = resumedAt,
+		resumeAfter = if resumedAt then resumedAt - hitchEnd else math.huge,
+		lastCorrectionAt = lastCorrectionAt,
+		compared = compared,
+		worst = worst,
+		queued = (function()
+			local n = 0
+			for _ in fa.queue do
+				n += 1
+			end
+			return n
+		end)(),
+		bCorrections = fighter(h, b).corrections,
+		bStale = fighter(h, b).staleSteps,
+		bRateDuring = bStepsDuring / (hitch + 0.5),
+		hitchEnd = hitchEnd,
+		holdTime = fa.holdTime,
+		oldPackets = fa.oldPackets,
+	}
+end
+
+T.test("duel: review repro: 350 ms and 1 s hitches at 100 and 140 ms each way settle in one correction; no-hitch controls none", function()
+	local cases = {}
+	for _, latency in { 0.1, 0.14 } do
+		for _, hitch in { 0.35, 1.0 } do
+			table.insert(cases, { latency, hitch, true })
+			table.insert(cases, { latency, hitch, false })
+		end
+		table.insert(cases, { latency, 0, true })
+	end
+	for _, case in cases do
+		local latency, hitch, catchUp = case[1], case[2], case[3]
+		local r = hitchRun(latency, hitch, 21, catchUp)
+		T.note(
+			string.format(
+				"duel: %3.0f ms each way, hitch %4.0f ms (%s): %d corrections (last at %.2f s), %d old-generation packets, held %.0f ms, stale at end %s, %d neutral steps, resumed %s, %d seqs compared worst %.6f, queue %d; other fighter %d corrections, %d neutral, %.0f steps/s during",
+				latency * 1000,
+				hitch * 1000,
+				if hitch == 0 then "control" elseif catchUp then "long frame after" else "time lost",
+				r.corrections,
+				r.lastCorrectionAt,
+				r.oldPackets,
+				r.holdTime * 1000,
+				tostring(r.stale),
+				r.staleSteps,
+				if r.resumedAt then string.format("%.0f ms after the hitch", r.resumeAfter * 1000) else "never",
+				r.compared,
+				r.worst,
+				r.queued,
+				r.bCorrections,
+				r.bStale,
+				r.bRateDuring
+			)
+		)
+		local label = string.format("%.0f ms, hitch %.0f ms%s", latency * 1000, hitch * 1000, if catchUp then "" else " (time lost)")
+		if hitch == 0 then
+			T.check(r.corrections == 0 and r.staleSteps == 0, label .. ": no hitch, no corrections")
+		else
+			T.check(r.corrections >= 1 and r.corrections <= 2, label .. ": corrections settle (one catch-up)")
+			T.check(r.resumedAt ~= nil and r.resumeAfter < 2 * latency + 0.3, label .. ": fresh input consumed again soon")
+		end
+		T.check(not r.stale, label .. ": not stale at the end")
+		T.check(r.compared > 30 and r.worst <= Duel.CheckTolerance, label .. ": client and server agree at the same seq")
+		T.check(r.queued <= Duel.MaxQueue, label .. ": bounded queue")
+		T.check(r.bCorrections == 0 and r.bStale == 0, label .. ": the other fighter is undisturbed")
+		T.check(r.bRateDuring > 100, label .. ": the other fighter keeps stepping at full rate")
+	end
+end)
+
+-- -----------------------------------------------------------------------------------------------------------
+-- The correction handshake, record by record
+
+local GO = DuelNet.quantize(Vector3.new(0, 0, -1), false, Vector3.new(0, 0, -1), 0, false)
+local SPACE = DuelNet.quantize(NONE, false, Vector3.new(0, 0, -1), 0, true)
+
+local function records(first: number, count: number, tick: DuelNet.Tick, ack: number): DuelNet.InputPacket
+	local ticks = {}
+	for _ = 1, count do
+		table.insert(ticks, tick)
+	end
+	return { first = first, ticks = ticks, ack = ack }
+end
+
+-- A session whose fighter 1 stepped 20 records, then went quiet long enough to be stepped neutral and rebased.
+-- Also returns `tick`: one 60 Hz frame with fighter 2 still sending its records, as a live opponent would.
+local function rebasedSession(): (DuelSession.Session, DuelSession.Fighter, DuelSession.Message, () -> ())
+	local session = DuelSession.new(world, spawns())
+	session:join(1, "a")
+	session:join(2, "b")
+	session:drain()
+	session:receive(1, records(1, 20, GO, 0))
+	session:receive(2, records(1, 20, GO, 0))
+	for _ = 1, 10 do
+		session:step(1 / 60)
+	end
+	local f = session:fighterOf(1) :: DuelSession.Fighter
+	-- Fighter 1 goes quiet (fighter 2 keeps sending); 0.4 s later its old packet comes in: behind, so a rebase.
+	local seq2 = 21
+	local function tick()
+		session:receive(2, records(seq2, 2, GO, 0))
+		seq2 += 2
+		session:step(1 / 60)
+	end
+	for _ = 1, 24 do
+		tick()
+	end
+	T.check(f.stale and f.staleSteps > 0, "fighter 1 stepped neutral")
+	local late = records(15, 6, GO, 0)
+	late.check = { seq = 20, position = Vector3.new(99, 0, 99), mode = 1 }
+	session:receive(1, late)
+	tick()
+	local messages = session:drain()
+	T.check(#messages == 1 and messages[1].kind == "correction", "one correction")
+	return session, f, messages[1], tick
+end
+
+T.test("duel: after a rebase, in-flight input of the old generation (a Space press included) is ignored and ends nothing", function()
+	local session, f, correction, tick = rebasedSession()
+	T.check(correction.rebase == true and correction.generation == 1, "a rebase, generation 1")
+	local S = correction.seq :: number
+	T.check(f.holding and f.correctionSeq == S, "holding at the correction seq")
+	local position = f.controller:getState().position
+	-- Old packets arrive late: records past S numbered before the rebase, one with a Space press, and a check.
+	local old = records(S - 3, 10, SPACE, 0)
+	old.check = { seq = S + 6, position = Vector3.new(50, 0, 50), mode = 3 }
+	local ok, why = session:receive(1, old)
+	T.check(not ok and why == "old generation", "refused as the old generation")
+	T.check(f.queued == 0 and next(f.queue) == nil, "none of its records queued")
+	T.check(f.holding, "the hold is not ended by old input")
+	for _ = 1, 20 do
+		tick()
+	end
+	T.check(f.nextSeq == S + 1 and f.controller:getState().position == position, "held: nothing stepped, no Space replayed")
+	T.check(#session:drain() == 0 and not f.needsCorrection, "no second correction from old input")
+	-- A packet claiming a generation never sent is refused outright.
+	local forged = records(S + 1, 3, GO, 5)
+	T.check(select(2, session:receive(1, forged)) == "unknown generation", "unknown generation refused")
+	-- The first packet built on the correction ends the hold and is stepped from S + 1.
+	session:receive(1, records(S + 1, 4, GO, 1))
+	T.check(not f.holding, "hold ended by the new generation")
+	tick()
+	T.check(f.nextSeq == S + 3 and not f.stale, "fresh records stepped from S + 1")
+	T.check(f.controller:getState().mode == "Upright", "no stray get-up request")
+	-- The other fighter never paused.
+	local other = session:fighterOf(2) :: DuelSession.Fighter
+	T.check(other.corrections == 0 and other.staleSteps == 0 and not other.holding, "fighter 2 untouched")
+end)
+
+T.test("duel: duplicate or late corrections are ignored by the client; a rebase renumbers without replaying", function()
+	local session, f, correction = rebasedSession()
+	local controller = Controller.new(world, spawns()[1].position, spawns()[1].facing)
+	local prediction = Prediction.new(controller, 0, 0)
+	for _ = 1, 30 do
+		prediction:step(SPACE) -- local records the server never consumed (stepped neutral instead)
+	end
+	local S = correction.seq :: number
+	prediction:correct(S, correction.state :: { [string]: any }, correction.generation :: number, correction.rebase)
+	T.check(prediction.seq == S and prediction.correctionSeq == S and prediction.generation == 1, "renumbered at S")
+	T.check(prediction.lastReplay == 0 and next(prediction.ticks) == nil, "nothing replayed, nothing kept")
+	T.check(controller:getState().position == f.controller:getState().position, "on the server's state")
+	-- The same correction again (or an older one) changes nothing.
+	prediction:step(GO)
+	local after = controller:getState().position
+	prediction:correct(S, correction.state :: { [string]: any }, 1, true)
+	prediction:correct(0, correction.state :: { [string]: any }, 0, true)
+	T.check(prediction.ignored == 2 and prediction.seq == S + 1 and controller:getState().position == after, "ignored")
+	local packet = prediction:packet() :: DuelNet.InputPacket
+	T.check(packet.first == S + 1 and packet.ack == 1 and #packet.ticks == 1, "the next packet starts at S + 1, generation 1")
+	T.check(session:receive(1, packet), "and the server takes it")
+end)
+
+T.test("duel: a continue correction keeps the client's later records; the client replays them, the server steps them", function()
+	local session = DuelSession.new(world, spawns())
+	session:join(1, "a")
+	session:drain()
+	local controller = Controller.new(world, spawns()[1].position, spawns()[1].facing)
+	local prediction = Prediction.new(controller, 0, 0)
+	for _ = 1, 40 do
+		prediction:step(GO)
+	end
+	session:receive(1, records(1, 40, GO, 0))
+	for _ = 1, 10 do
+		session:step(1 / 60) -- 20 of the 40 stepped
+	end
+	-- Only the server sees a hit: a check disagrees.
+	local f = session:fighterOf(1) :: DuelSession.Fighter
+	Drive.knockOver(f.controller, Vector3.new(1, 0, 0))
+	local check = records(41, 1, GO, 0)
+	check.check = { seq = 25, position = Vector3.new(0, 0, 0), mode = 1 }
+	prediction:step(GO)
+	session:receive(1, check)
+	local message: DuelSession.Message? = nil
+	for _ = 1, 10 do
+		session:step(1 / 60)
+		message = session:drain()[1]
+		if message then
+			break
+		end
+	end
+	assert(message, "a correction")
+	T.check(message.rebase == false, "the client is ahead: continue")
+	T.check(not f.holding and f.queued > 0, "no hold, and its later records are kept")
+	prediction:correct(message.seq :: number, message.state :: { [string]: any }, message.generation :: number, false)
+	T.check(prediction.lastReplay == 41 - (message.seq :: number), "the client replayed its records past S")
+	while f.nextSeq < 42 do
+		session:step(1 / 60)
+	end
+	T.check(f.nextSeq == 42 and f.staleSteps == 0, "the server stepped the same records")
+	T.check(f.controller:getState().position == controller:getState().position, "and both land in the same place")
+end)
+
+T.test("duel: a client that never applies a correction gets a fresh full state at most once per RecoverTimeout", function()
+	local session, f = rebasedSession()
+	local sent = 0
+	local seq = 1
+	for _ = 1, 60 * 5 do
+		-- The client keeps sending generation 0 (as if it never got the correction).
+		session:receive(1, records(seq, 2, GO, 0))
+		seq += 2
+		session:step(1 / 60)
+		for _, message in session:drain() do
+			if message.kind == "correction" then
+				sent += 1
+			end
+		end
+	end
+	T.note(string.format("duel: an unanswered rebase: %d more full states in 5 s, %d neutral steps", sent, f.staleSteps))
+	T.check(sent <= 5 / Duel.RecoverTimeout + 1, "bounded full-state sends")
+	T.check(f.queued == 0, "nothing of the old generation queued")
+end)
+
+T.test("duel: a restart with old packets still in flight resyncs once and steps only the new client's records", function()
+	local h = newHarness({ latency = 0.1, jitter = 0.01, loss = 0, random = rng(17) })
+	local a = newClient(h, 1, forward(true, 0.05))
+	local b = newClient(h, 2, still())
+	run(h, 1.0)
+	-- The script restarts: its last packets are still in flight; the new copy asks for its fighter.
+	a.controller, a.prediction = nil, nil
+	h.session:resync(1)
+	local f = fighter(h, a)
+	T.check(f.holding and f.rebased, "held for the new client")
+	run(h, 2.0)
+	T.note(
+		string.format(
+			"duel: restart: %d old-generation packets ignored, %d corrections, held %.0f ms, stale %s",
+			f.oldPackets,
+			f.corrections,
+			f.holdTime * 1000,
+			tostring(f.stale)
+		)
+	)
+	T.check(f.oldPackets >= 1 and f.corrections == 0 and f.resyncs == 1, "old packets ignored, no correction loop")
+	T.check(not f.stale and not f.holding, "the new client's records are stepped")
+	local prediction = a.prediction :: Prediction.Prediction
+	local compared, worst = 0, 0
+	for _, entry in f.history do
+		if entry and entry.seq > prediction.correctionSeq then
+			local predicted = a.positions[entry.seq]
+			if predicted then
+				compared += 1
+				worst = math.max(worst, (predicted - entry.position).Magnitude)
+			end
+		end
+	end
+	T.check(compared > 30 and worst == 0, "the new client and the server agree at the same seq")
+	T.check(fighter(h, b).corrections == 0, "the other fighter is undisturbed")
 end)

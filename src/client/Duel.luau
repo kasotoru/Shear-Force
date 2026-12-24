@@ -164,7 +164,7 @@ function DuelClient.run(script: LuaSourceContainer)
 				local fresh = Controller.new(world, spawn, facing)
 				DuelNet.restore(fresh, message.state)
 				controller = fresh
-				prediction = Prediction.new(fresh, message.seq :: number)
+				prediction = Prediction.new(fresh, message.seq :: number, message.generation :: number)
 				cachedOwnSource = ownSource()
 				if mySlot ~= nil and mySlot ~= slot and views[mySlot] then
 					setTag(views[mySlot], nil, slotColor(mySlot))
@@ -176,8 +176,18 @@ function DuelClient.run(script: LuaSourceContainer)
 			elseif message.kind == "correction" then
 				local own = prediction
 				if own ~= nil then
-					local moved = own:correct(message.seq :: number, message.state)
-					notice = string.format("corrected at #%d (%.2f studs, %d replayed)", message.seq, moved, own.lastReplay)
+					local applied = own.corrections
+					local moved = own:correct(message.seq :: number, message.state, message.generation :: number, message.rebase == true)
+					if own.corrections > applied then
+						notice = string.format(
+							"%s #%d gen %d (%.2f studs, %d replayed)",
+							if message.rebase then "rebased at" else "corrected at",
+							message.seq,
+							message.generation,
+							moved,
+							own.lastReplay
+						)
+					end
 				end
 			elseif message.kind == "waiting" then
 				status = "duel full: waiting for a free slot"
@@ -249,7 +259,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		end
 		return string.format(
 			"duel      you %s  seq %d  server at %d (%d behind, %.0f ms)%s  sent %d\n"
-				.. "          corrections %d (last %.3f studs, %d replayed)  snapshots %d (late %d)  delay %.0f ms\n"
+				.. "          corrections %d (gen %d, %d rebased, last %.3f studs, %d replayed)  snapshots %d (late %d)  delay %.0f ms\n"
 				.. "          opponents %s  (%s)",
 			slotName(mySlot :: number),
 			own.seq,
@@ -259,6 +269,8 @@ function DuelClient.run(script: LuaSourceContainer)
 			if serverSelf and serverSelf.stale then "  SERVER STEPPING NEUTRAL" else "",
 			sent,
 			own.corrections,
+			own.generation,
+			own.rebases,
 			own.lastError,
 			own.lastReplay,
 			poses.received,

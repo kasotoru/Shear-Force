@@ -2,10 +2,14 @@
 -- Pass 4: the owning client's prediction of its own fighter. Pure, so the offline specs run it against DuelSession.
 --
 -- The client steps its own Controller with the same quantized record it sends (DuelNet.Tick), so local movement and
--- the camera answer at once. It keeps the last Duel.ReplayTicks records. When the server sends a correction (its full
--- state after record `seq`), the client takes that state and replays its own later records on top, so it lands where
--- the server will be once those records arrive. A correction for a record the client has not reached yet (the server
--- stepped neutral records for it while its input was late) is taken as is, and numbering carries on from there.
+-- the camera answer at once. It keeps the last Duel.ReplayTicks records. A server correction (DuelSession) carries
+-- the server's full state after record S, a generation and how numbering goes on:
+--   continue  the client takes the state and replays its own records after S on top, landing where the server will
+--             be once those records arrive (the server keeps them);
+--   rebase    the client takes the state as is, drops its unconfirmed records and numbers on from S + 1 (the server
+--             holds the fighter at S until the first packet of the new generation).
+-- Packets carry the generation applied, so the server tells input built on the corrected state from input in flight.
+-- A correction of a generation already applied (a duplicate or late one) is ignored.
 
 local Tuning = require(script.Parent.Tuning)
 local Controller = require(script.Parent.Controller)
@@ -22,23 +26,29 @@ export type Prediction = typeof(setmetatable(
 		controller: Controller.Controller,
 		seq: number, -- the newest record stepped
 		ticks: { [number]: DuelNet.Tick },
-		ack: number, -- seq of the last correction applied (0: the assignment)
+		generation: number, -- of the last correction or assignment applied
+		correctionSeq: number, -- the record seq that correction was taken after
 		serverSeq: number, -- the newest record the server reports it has consumed
 		corrections: number,
+		rebases: number,
+		ignored: number, -- corrections of a generation already applied
 		lastError: number, -- studs the last correction moved the robot (after replay)
 		lastReplay: number, -- records replayed by the last correction
 	},
 	Prediction
 ))
 
-function Prediction.new(controller: Controller.Controller, seq: number?): Prediction
+function Prediction.new(controller: Controller.Controller, seq: number?, generation: number?): Prediction
 	return setmetatable({
 		controller = controller,
 		seq = seq or 0,
 		ticks = {},
-		ack = seq or 0,
+		generation = generation or 0,
+		correctionSeq = seq or 0,
 		serverSeq = seq or 0,
 		corrections = 0,
+		rebases = 0,
+		ignored = 0,
 		lastError = 0,
 		lastReplay = 0,
 	}, Prediction)
@@ -60,13 +70,14 @@ function Prediction.acknowledge(self: Prediction, seq: number)
 	end
 end
 
--- The next input packet: every record the server has not consumed (at most Duel.MaxBatch, newest last), the last
--- correction applied, and the predicted position and mode after the newest record. nil before the first step.
+-- The next input packet: every record after the correction the server has not consumed (at most Duel.MaxBatch,
+-- newest last), the generation applied, and the predicted position and mode after the newest record. nil when there
+-- is no record after the last correction yet.
 function Prediction.packet(self: Prediction): DuelNet.InputPacket?
-	if self.seq < 1 then
+	if self.seq <= self.correctionSeq then
 		return nil
 	end
-	local first = math.max(self.serverSeq + 1, self.seq - Duel.MaxBatch + 1, self.ack + 1)
+	local first = math.max(self.serverSeq + 1, self.seq - Duel.MaxBatch + 1, self.correctionSeq + 1)
 	first = math.min(first, self.seq)
 	local ticks = {}
 	for seq = first, self.seq do
@@ -86,25 +97,36 @@ function Prediction.packet(self: Prediction): DuelNet.InputPacket?
 	return {
 		first = first,
 		ticks = ticks,
-		ack = self.ack,
+		ack = self.generation,
 		check = { seq = self.seq, position = state.position, mode = DuelNet.modeCode(state.mode) },
 	}
 end
 
--- Take the server's state after record `seq` and replay the later records. Older corrections than the last one are
--- ignored. Returns how far the robot moved.
-function Prediction.correct(self: Prediction, seq: number, snapshot: { [string]: any }, dt: number?): number
-	if seq < self.ack then
+-- Take the server's state after record `seq` (generation `generation`). With `rebase`, or when the client has not
+-- reached `seq`, number on from there; otherwise replay the later records. Returns how far the robot moved.
+function Prediction.correct(
+	self: Prediction,
+	seq: number,
+	snapshot: { [string]: any },
+	generation: number,
+	rebase: boolean?,
+	dt: number?
+): number
+	if generation <= self.generation then
+		self.ignored += 1
 		return 0
 	end
 	local before = self.controller:getState().position
 	DuelNet.restore(self.controller, snapshot)
-	self.ack = seq
+	self.generation = generation
+	self.correctionSeq = seq
 	self.corrections += 1
 	local replayed = 0
-	if seq >= self.seq then
+	if rebase or seq >= self.seq then
+		self.rebases += 1
 		table.clear(self.ticks)
 		self.seq = seq
+		self.serverSeq = seq
 	else
 		local last = seq
 		for at = seq + 1, self.seq do
@@ -120,9 +142,9 @@ function Prediction.correct(self: Prediction, seq: number, snapshot: { [string]:
 			self.ticks[at] = nil
 		end
 		self.seq = last
-	end
-	if seq > self.serverSeq then
-		self.serverSeq = seq
+		if seq > self.serverSeq then
+			self.serverSeq = seq
+		end
 	end
 	self.lastReplay = replayed
 	self.lastError = (self.controller:getState().position - before).Magnitude

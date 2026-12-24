@@ -635,6 +635,10 @@ Tuning.Duel = {
 	-- Reconciling the owner's prediction.
 	CheckTolerance = 0.02, -- studs between the client's predicted and the server's position before a correction
 	CorrectionInterval = 0.1, -- seconds between corrections to one fighter at most
+	-- After a rebase correction the server holds the fighter until the client's first packet built on it, at most this
+	-- long (then the client counts as unavailable and neutral steps resume). Also the least time between full states
+	-- sent to a client that keeps answering with an old generation.
+	RecoverTimeout = 1.0,
 	ReplayTicks = 120, -- inputs a client keeps (1 s) to replay after a correction
 	-- Server to every client: each fighter's pose for drawing the opponent.
 	PoseRate = 30, -- snapshots per second

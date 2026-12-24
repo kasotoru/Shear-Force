@@ -5,7 +5,8 @@
 --   Tick       one fixed step of a fighter's intent, quantized: planar move, sprint, aim yaw and pitch, the Space
 --              press. The client quantizes before it predicts, so its own robot and the server's run the same input.
 --   Input      client -> server, unreliable: the records not yet consumed (newest last, at most Duel.MaxBatch), the
---              last correction the client applied, and a check (the predicted position and mode after the newest).
+--              generation of the last correction the client applied, and a check (the predicted position and mode
+--              after the newest record).
 --   Pose       server -> every client, unreliable: each fighter's pose fields for drawing it, at Duel.PoseRate.
 --   capture    a deep copy of a Controller state (no event log or counters) for a correction, sent reliably;
 --              `restore` puts one into a Controller.
@@ -43,7 +44,7 @@ export type Check = { seq: number, position: Vector3, mode: number }
 export type InputPacket = {
 	first: number, -- seq of ticks[1]
 	ticks: { Tick },
-	ack: number, -- seq of the last correction the client applied (0 before any)
+	ack: number, -- generation of the last correction (or assignment) the client applied
 	check: Check?, -- the client's predicted state after the newest tick
 }
 
