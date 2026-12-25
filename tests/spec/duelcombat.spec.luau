@@ -650,6 +650,136 @@ T.test("duelcombat: a late defender gets the contact smooth delivery gives (targ
 	end
 end)
 
+-- Pass 4 Phase A follow-up, split catch-up. false: assert today's KNOWN GAP (a split differs from smooth delivery).
+-- true (Phase 2): a split must match smooth delivery.
+local REQUIRE_SPLIT_DEFENDER_MATCH = false
+
+type Stepped = { frame: number, time: number, stepCount: number, from: number, to: number } -- defender records stepped in a frame
+
+-- Pilot `slot` sends 2 records a frame, nothing for `pauseFor` frames from `pauseAt`, then `sizes[k]` records on the k-th
+-- frame after the pause (2 again once `sizes` runs out). `resend` = { atK, count }: on that k-th frame the pilot first
+-- rewinds `count` records, so the duplicates ride along through the codec. Returns what the defender stepped per frame.
+local function runWithSplit(
+	rig: Rig,
+	frames: number,
+	slot: number,
+	pauseAt: number,
+	pauseFor: number,
+	sizes: { number },
+	resend: { atK: number, count: number }?
+): { Stepped }
+	local p = rig.pilots[slot]
+	local steps: { Stepped } = {}
+	for f = 1, frames do
+		local k = f - (pauseAt + pauseFor) + 1
+		for _, other in rig.pilots do
+			if other ~= p or f < pauseAt then
+				sendRecords(rig, other, 2)
+			elseif k >= 1 then
+				local count = sizes[k] or 2
+				if resend and resend.atK == k then
+					other.seq -= resend.count
+					count += resend.count
+				end
+				sendRecords(rig, other, count)
+			end
+		end
+		local fi = fighter(rig, slot)
+		local before = fi.nextSeq
+		rig.session:step(FRAME)
+		rig.session:drain()
+		rig.frames += 1
+		if fi.nextSeq ~= before then
+			table.insert(
+				steps,
+				{ frame = f, time = rig.session.time, stepCount = rig.session.stepCount, from = before, to = fi.nextSeq - 1 }
+			)
+		end
+	end
+	return steps
+end
+
+-- Which update stepped each of records 44..70 of the defender, as one line.
+local function steppedLine(label: string, steps: { Stepped }): string
+	local parts = {}
+	for _, s in steps do
+		if s.to >= 44 and s.from <= 70 then
+			table.insert(
+				parts,
+				string.format("f%d(u%d t=%.4f):%d-%d", s.frame, s.stepCount, s.time, math.max(s.from, 44), math.min(s.to, 70))
+			)
+		end
+	end
+	return "duelcombat split stepping " .. label .. ": " .. table.concat(parts, " ")
+end
+
+local function splitLine(label: string, rig: Rig, reference: DuelSession.HitEvent): string
+	local hit = rig.session.hits[1]
+	local x: any = hit
+	return string.format(
+		"%s | verdict %s poseTime %s poseSeq %s resolved %s",
+		contactLine(label, hit, reference),
+		tostring(x and x.verdict),
+		if x and x.poseTime then string.format("%.4f", x.poseTime) else "nil",
+		tostring(x and x.poseSeq),
+		tostring(x and x.resolved)
+	)
+end
+
+T.test("duelcombat: a defender's catch-up split across updates (characterization)", function()
+	local smooth = movingRig()
+	local smoothSteps = runWithSplit(smooth, 70, 2, 100, 0, {}) -- never paused
+	local reference = smooth.session.hits[1]
+	T.check(#smooth.session.hits == 1 and reference ~= nil, "setup: smooth delivery gives one hit")
+	T.check(
+		reference.target == 2 and reference.cut == "Quick" and tostring(reference.region) == "Torso" and reference.result == "glance",
+		"baseline: a Quick torso glance: " .. describe(reference)
+	)
+	T.check(reference.seq == 62, "baseline: attacker record 62, got " .. reference.seq)
+	T.note(splitLine("smooth", smooth, reference))
+	T.note(steppedLine("smooth", smoothSteps))
+
+	-- Seq check: with the pause from frame 24 the defender has sent 46 records, so frame 33 starts at 47.
+	local probe = movingRig()
+	runWithSplit(probe, 32, 2, 24, 9, { 2, 20 })
+	T.check(probe.pilots[2].seq == 46, "defender seq before frame 33 is 46, got " .. probe.pilots[2].seq)
+
+	local runs: { { label: string, sizes: { number }, resend: { atK: number, count: number }? } } = {
+		{ label = "split 2/20", sizes = { 2, 20 } },
+		{ label = "split 6/16", sizes = { 6, 16 } },
+		{ label = "overlap 2/22 (47-48 resent)", sizes = { 2, 20 }, resend = { atK = 2, count = 2 } },
+	}
+	for _, spec in runs do
+		local rig = movingRig()
+		local steps = runWithSplit(rig, 70, 2, 24, 9, spec.sizes, spec.resend)
+		T.check(rig.pilots[2].seq == 140, spec.label .. ": defender ends at record " .. rig.pilots[2].seq)
+		local hit = rig.session.hits[1]
+		T.note(splitLine(spec.label, rig, reference))
+		T.note(steppedLine(spec.label, steps))
+		T.check(#rig.session.hits == 1 and hit ~= nil, spec.label .. ": exactly one hit per swing, got " .. #rig.session.hits)
+		if hit == nil then
+			continue
+		end
+		local same = hit.target == reference.target
+			and tostring(hit.region) == tostring(reference.region)
+			and hit.result == reference.result
+			and hit.cut == reference.cut
+			and hit.seq == reference.seq
+			and (hit.point - reference.point).Magnitude < 1e-3
+		if REQUIRE_SPLIT_DEFENDER_MATCH then
+			T.check(same, spec.label .. ": matches smooth: " .. describe(hit) .. " vs " .. describe(reference))
+		elseif spec.resend == nil then
+			-- Known gap today: the split differs from smooth delivery.
+			local differs = hit.target ~= reference.target
+				or tostring(hit.region) ~= tostring(reference.region)
+				or hit.result ~= reference.result
+				or hit.seq ~= reference.seq
+				or (hit.point - reference.point).Magnitude >= 1e-3
+			T.check(differs, spec.label .. ": KNOWN GAP expected (differs from smooth), got " .. describe(hit))
+		end
+	end
+end)
+
 T.test("duelcombat: a sweep is never judged on the defender's pose one step earlier", function()
 	local smooth = movingRig()
 	run(smooth, 70)

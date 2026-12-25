@@ -111,6 +111,7 @@ export type HitEvent = {
 	cut: string,
 	point: Vector3,
 	poseTime: number?, -- the timestamp of the target's box snapshot used (nil: target 0)
+	poseSeq: number?, -- the record seq of that snapshot (nil: target 0; diagnostic)
 	verdict: string, -- "immediate" | "deferred" | "deadline" | "departed" | "rebase" | "overflow"
 	resolved: number, -- session time the verdict was made
 }
@@ -160,7 +161,7 @@ export type Fighter = {
 	pending: { Pending }, -- sweeps awaiting a verdict, oldest first (bounded by DuelSession.MaxPending)
 	plan: { Planned },
 	bodyBoxes: { Strike.Box }?, -- cached hit boxes, cleared whenever the fighter steps
-	boxHistory: { { time: number, boxes: { Strike.Box } } }, -- the boxes after each step by simulation timestamp (bounded; cleared on a rebase)
+	boxHistory: { { time: number, seq: number, boxes: { Strike.Box } } }, -- the boxes after each step by simulation timestamp (bounded; cleared on a rebase)
 	hold: DuelItems.Hold?, -- the last valid hand report, in the body frame (cleared when it picks an item up)
 	-- Counters for F3 and the specs.
 	stepped: number,
@@ -260,13 +261,14 @@ end
 
 -- The boxes of `slot`'s fighter as they were at time t: its latest snapshot at or before t, else its oldest, else
 -- `fallback` (or its boxes now). Also returns the snapshot's timestamp.
-local function boxesAt(self: Session, slot: number, t: number, fallback: { Strike.Box }?): ({ Strike.Box }, number)
+local function boxesAt(self: Session, slot: number, t: number, fallback: { Strike.Box }?): ({ Strike.Box }, number, number?)
 	local history = self.slots[slot].boxHistory
 	local best: { Strike.Box }? = nil
 	local bestTime = -math.huge
+	local bestSeq: number? = nil
 	for _, entry in history do
 		if entry.time <= t + 1e-9 and entry.time >= bestTime then
-			best, bestTime = entry.boxes, entry.time
+			best, bestTime, bestSeq = entry.boxes, entry.time, entry.seq
 		end
 	end
 	if best == nil and #history > 0 then
@@ -276,12 +278,12 @@ local function boxesAt(self: Session, slot: number, t: number, fallback: { Strik
 				oldest = entry
 			end
 		end
-		best, bestTime = oldest.boxes, oldest.time
+		best, bestTime, bestSeq = oldest.boxes, oldest.time, oldest.seq
 	end
 	if best ~= nil then
-		return best, bestTime
+		return best, bestTime, bestSeq
 	end
-	return fallback or self:bodyBoxes(slot), t
+	return fallback or self:bodyBoxes(slot), t, nil
 end
 
 -- Whether every recorded opponent is covered at time t: it is holding or not started (it files nothing), or its newest
@@ -309,7 +311,8 @@ local function publishHit(
 	hit: Swing.Hit,
 	target: number,
 	poseTime: number?,
-	verdict: string
+	verdict: string,
+	poseSeq: number?
 )
 	local cue: DuelNet.HitCue = {
 		serial = hit.serial,
@@ -336,6 +339,7 @@ local function publishHit(
 		cut = cue.cut,
 		point = cue.point,
 		poseTime = if target ~= 0 then poseTime else nil,
+		poseSeq = if target ~= 0 then poseSeq else nil,
 		verdict = verdict,
 		resolved = self.time,
 	})
@@ -351,13 +355,15 @@ local function resolveEntry(self: Session, attacker: Fighter, entry: Pending, ve
 	local boxes: { Strike.Box } = table.clone(self.arena)
 	local owner: { [Strike.Box]: number } = {}
 	local poses: { [number]: number } = {}
+	local poseSeqs: { [number]: number? } = {}
 	local departed = false
 	for _, target in entry.targets do
 		if self.slots[target.slot] ~= target.fighter then
 			departed = true -- left, or the slot has a new occupant: never test against (or name) a newcomer
 		else
-			local list, poseTime = boxesAt(self, target.slot, entry.t, nil)
+			local list, poseTime, poseSeq = boxesAt(self, target.slot, entry.t, nil)
 			poses[target.slot] = poseTime
+			poseSeqs[target.slot] = poseSeq
 			for _, box in list do
 				table.insert(boxes, box)
 				owner[box] = target.slot
@@ -375,7 +381,7 @@ local function resolveEntry(self: Session, attacker: Fighter, entry: Pending, ve
 	Swing.settle(attacker.swing, hit, entry.swing, entry.activeTime)
 	attacker.bodyBoxes = nil
 	local target = if hit.region ~= nil then (owner[hit.box] or 0) else 0
-	publishHit(self, attacker, entry.seq, entry.t, hit, target, poses[target], verdict)
+	publishHit(self, attacker, entry.seq, entry.t, hit, target, poses[target], verdict, poseSeqs[target])
 	table.clear(attacker.pending)
 	return true
 end
@@ -841,6 +847,7 @@ type Due = {
 	hit: Swing.Hit?,
 	owner: { [Strike.Box]: number }?,
 	poses: { [number]: number }?, -- snapshot time used per opponent slot
+	poseSeqs: { [number]: number? }?, -- record seq of that snapshot (diagnostic)
 	deferred: boolean, -- the sweep went to the pending queue
 }
 
@@ -911,6 +918,7 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 		hit = nil,
 		owner = nil,
 		poses = nil,
+		poseSeqs = nil,
 		deferred = false,
 	}
 end
@@ -928,7 +936,7 @@ local function contacts(self: Session, due: { Due }, time: number)
 	local keep = math.ceil(Duel.MaxLead * RATE) * 2 + 4
 	for _, entry in due do
 		local history = entry.fighter.boxHistory
-		table.insert(history, { time = time, boxes = snapshot[entry.fighter.slot] })
+		table.insert(history, { time = time, seq = entry.entry.seq, boxes = snapshot[entry.fighter.slot] })
 		if #history > keep then
 			table.remove(history, 1)
 		end
@@ -956,9 +964,11 @@ local function contacts(self: Session, due: { Due }, time: number)
 				local boxes: { Strike.Box } = table.clone(self.arena)
 				local owner: { [Strike.Box]: number } = {}
 				local poses: { [number]: number } = {}
+				local poseSeqs: { [number]: number? } = {}
 				for _, target in targets do
-					local list, poseTime = boxesAt(self, target.slot, time, snapshot[target.slot])
+					local list, poseTime, poseSeq = boxesAt(self, target.slot, time, snapshot[target.slot])
 					poses[target.slot] = poseTime
+					poseSeqs[target.slot] = poseSeq
 					for _, box in list do
 						table.insert(boxes, box)
 						owner[box] = target.slot
@@ -967,6 +977,7 @@ local function contacts(self: Session, due: { Due }, time: number)
 				local scene: Strike.Scene = { boxes = boxes, target = nil, removed = {} }
 				entry.owner = owner
 				entry.poses = poses
+				entry.poseSeqs = poseSeqs
 				entry.hit = Swing.sweep(fighter.swing, scene, angle, entry.waist)
 			else
 				-- An opponent's pose for this timestamp is not filed yet (or an earlier sweep waits): wait, in order.
@@ -994,7 +1005,18 @@ local function contacts(self: Session, due: { Due }, time: number)
 			if hit ~= nil then
 				local target = if hit.region ~= nil and entry.owner ~= nil then (entry.owner[hit.box] or 0) else 0
 				local poses = entry.poses
-				publishHit(self, fighter, entry.entry.seq, time, hit, target, if poses then poses[target] else nil, "immediate")
+				local poseSeqs = entry.poseSeqs
+				publishHit(
+					self,
+					fighter,
+					entry.entry.seq,
+					time,
+					hit,
+					target,
+					if poses then poses[target] else nil,
+					"immediate",
+					if poseSeqs then poseSeqs[target] else nil
+				)
 			end
 		end
 	end
