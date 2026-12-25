@@ -281,11 +281,14 @@ T.test("dueledges: normal gestures are unchanged (tap, hold, release, throw, can
 	step(c, nil)
 	T.check(c.thrown == 1 and c.hand.held == 0, "left-click throws from Charging")
 
-	-- A plain click from Idle sends nothing.
+	-- A plain click from Idle sends only the primary-down edge (Phase 3: the server decides a cut or a throw); no power
+	-- bits, and nothing is thrown.
 	local idle = newSim(ROCK)
 	leftClick(idle)
 	step(idle, nil)
-	T.check(idle.thrown == 0 and #idle.records == 1 and idle.records[1].flags == 0, "plain click sends no edge")
+	local plain = idle.records[1]
+	T.check(idle.thrown == 0 and #idle.records == 1, "plain click throws nothing")
+	T.check(DuelNet.throws(plain) and not DuelNet.powerDown(plain) and not DuelNet.powerUp(plain), "plain click is the primary edge only")
 
 	-- Right-click while Set cancels (down edge), item kept.
 	local set = charging()

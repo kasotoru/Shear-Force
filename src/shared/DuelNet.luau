@@ -13,12 +13,14 @@
 
 local Tuning = require(script.Parent.Tuning)
 local Controller = require(script.Parent.Controller)
+local PracticeTarget = require(script.Parent.PracticeTarget)
+local Swing = require(script.Parent.Swing)
 
 local Duel = Tuning.Duel
 
 local DuelNet = {}
 
-DuelNet.VERSION = 2
+DuelNet.VERSION = 3
 DuelNet.MODES = { "Upright", "Stumble", "Fallen", "GettingUp" } :: { Controller.Mode }
 local MODE_CODE: { [string]: number } = {}
 for code, mode in DuelNet.MODES do
@@ -35,6 +37,12 @@ local THROW_BIT = 16 -- the throw key (left mouse) was pressed on this step
 local PICKUP_SHIFT = 32 -- bits 32 and 64: the item index (0 none, 1..3) E was pressed for on this step
 local PICKUP_MASK = 3
 local FLAG_MASK = 127
+-- flags2 (Pass 4 Phase 3): the left button's release, a cancelled swing, and two bits reserved for Phase C.
+local PRIMARY_UP_BIT = 1 -- the left button came up on this step
+local SWING_CANCEL_BIT = 2 -- the cursor was freed or focus lost while a swing is drawn
+local SHOVE_BIT = 4 -- reserved (Phase C): F, shove
+local DODGE_BIT = 8 -- reserved (Phase C): Space while upright, dodge
+local FLAG2_MASK = 15
 local UP = Vector3.new(0, 1, 0)
 
 DuelNet.SPRINT_BIT = SPRINT_BIT
@@ -42,18 +50,32 @@ DuelNet.RECOVER_BIT = RECOVER_BIT
 DuelNet.POWER_DOWN_BIT = POWER_DOWN_BIT
 DuelNet.POWER_UP_BIT = POWER_UP_BIT
 DuelNet.THROW_BIT = THROW_BIT
+DuelNet.PRIMARY_DOWN_BIT = THROW_BIT -- Phase 3: the left button went down (a throw if one is pending, else a sword press)
+DuelNet.PRIMARY_UP_BIT = PRIMARY_UP_BIT
+DuelNet.SWING_CANCEL_BIT = SWING_CANCEL_BIT
+DuelNet.SHOVE_BIT = SHOVE_BIT
+DuelNet.DODGE_BIT = DODGE_BIT
 
 export type Tick = {
 	mx: number, -- planar move X, -127..127 (world space, camera-relative input already resolved)
 	mz: number, -- planar move Z
 	yaw: number, -- aim yaw, 0..65535 over a full turn (the CameraRig convention: forward = (-sin, 0, -cos))
 	pitch: number, -- aim pitch, -127..127 over +-90 degrees (unused by movement; later phases aim with it)
-	flags: number, -- SPRINT_BIT, RECOVER_BIT, POWER_DOWN_BIT, POWER_UP_BIT, THROW_BIT, the pickup index in bits 32 and 64
+	flags: number, -- SPRINT_BIT, RECOVER_BIT, POWER_DOWN_BIT, POWER_UP_BIT, THROW_BIT (= PRIMARY_DOWN_BIT), the pickup index in bits 32 and 64
+	flags2: number, -- PRIMARY_UP_BIT, SWING_CANCEL_BIT (SHOVE_BIT and DODGE_BIT are reserved for Phase C)
 }
 
--- The edges one step carries besides movement (all optional): the power key went down or up, the throw key was
--- pressed, and E was pressed aimed at item `pickup` (1..3, the position in Tuning.Pickups.Items; 0 or nil: none).
-export type Actions = { powerDown: boolean?, powerUp: boolean?, throw: boolean?, pickup: number? }
+-- The edges one step carries besides movement (all optional): the power key went down or up, the primary (left) button
+-- went down (`throw`: a throw if one is pending, else a sword press) or came up (`primaryUp`), a drawn swing was
+-- cancelled (`swingCancel`), and E was pressed aimed at item `pickup` (1..3, the position in Tuning.Pickups.Items; 0 or nil: none).
+export type Actions = {
+	powerDown: boolean?,
+	powerUp: boolean?,
+	throw: boolean?,
+	primaryUp: boolean?,
+	swingCancel: boolean?,
+	pickup: number?,
+}
 
 -- A held item's pose and the camera, in the fighter's BODY frame (see DuelNet.toBody): what the server needs to launch
 -- or drop the item from where the client's hand holds it.
@@ -117,12 +139,14 @@ function DuelNet.quantize(move: Vector3, sprint: boolean, aim: Vector3, pitch: n
 			+ (if actions and actions.powerUp then POWER_UP_BIT else 0)
 			+ (if actions and actions.throw then THROW_BIT else 0)
 			+ (if actions and actions.pickup then math.clamp(math.floor(actions.pickup), 0, PICKUP_MASK) * PICKUP_SHIFT else 0),
+		flags2 = (if actions and actions.primaryUp then PRIMARY_UP_BIT else 0)
+			+ (if actions and actions.swingCancel then SWING_CANCEL_BIT else 0),
 	}
 end
 
 -- No move, no sprint, no press; the last aim held. What the server steps when a fighter's input is stale.
 function DuelNet.neutral(last: Tick?): Tick
-	return { mx = 0, mz = 0, yaw = if last then last.yaw else 0, pitch = if last then last.pitch else 0, flags = 0 }
+	return { mx = 0, mz = 0, yaw = if last then last.yaw else 0, pitch = if last then last.pitch else 0, flags = 0, flags2 = 0 }
 end
 
 -- A neutral record aimed along `facing` (planar), pitch level: where a new fighter's aim starts.
@@ -163,6 +187,19 @@ end
 
 function DuelNet.throws(tick: Tick): boolean
 	return bit32.band(tick.flags, THROW_BIT) ~= 0
+end
+
+-- The left button went down on this step (the same bit as `throws`).
+function DuelNet.primaryDown(tick: Tick): boolean
+	return bit32.band(tick.flags, THROW_BIT) ~= 0
+end
+
+function DuelNet.primaryUp(tick: Tick): boolean
+	return bit32.band(tick.flags2, PRIMARY_UP_BIT) ~= 0
+end
+
+function DuelNet.swingCancel(tick: Tick): boolean
+	return bit32.band(tick.flags2, SWING_CANCEL_BIT) ~= 0
 end
 
 -- The item index (0..3) E was pressed for on this step; 0 when there was no press.
@@ -258,18 +295,18 @@ end
 -- Input packets
 
 local INPUT_HEADER = 27 -- u8 version, u32 first, u8 count, u32 ack, u32 check seq, 3 x f32 check position, u8 mode
-local TICK_BYTES = 6 -- i8 mx, i8 mz, u16 yaw, i8 pitch, u8 flags
+local TICK_BYTES = 7 -- i8 mx, i8 mz, u16 yaw, i8 pitch, u8 flags, u8 flags2
 -- Optional trailers after the ticks (their presence is the packet's length). First the hand report: 3 x i16 item and
 -- 3 x i16 view at 1/256 stud, then the item's right and up axes as 3 x i8 each (HAND_BYTES). Then the throw samples:
 -- u8 count n (1..MaxThrowSamples), then n x (u8 offset from `first`, a hand in the same 18-byte layout). With r the bytes
 -- after the ticks: r = 0 none, r = 18 hand, r = 1 + 19n throws, r = 19 + 19n hand and throws (r mod 19 = 0 for n >= 1), so
 -- the length alone says which trailers are present. The cap: a throw needs a pickup, a charge and a release, and only one
 -- item is held at a time, so a 24-record batch (0.2 s) holds at most a couple of throw records; 4 is slack. The largest
--- packet is INPUT_HEADER + 24 x 6 + 18 + 1 + 4 x 19 = 266 bytes.
+-- packet is INPUT_HEADER + 24 x 7 + 18 + 1 + 4 x 19 = 290 bytes.
 local HAND_BYTES = 18
 local THROW_ENTRY_BYTES = 1 + HAND_BYTES
 DuelNet.MaxThrowSamples = 4
-DuelNet.MaxInputBytes = 27 + 6 * Duel.MaxBatch + HAND_BYTES + 1 + THROW_ENTRY_BYTES * DuelNet.MaxThrowSamples
+DuelNet.MaxInputBytes = 27 + TICK_BYTES * Duel.MaxBatch + HAND_BYTES + 1 + THROW_ENTRY_BYTES * DuelNet.MaxThrowSamples
 
 local function writeHand(b: buffer, at: number, hand: HandReport)
 	local function point(offset: number, v: Vector3)
@@ -323,6 +360,7 @@ function DuelNet.encodeInput(packet: InputPacket): buffer
 		buffer.writeu16(b, at + 2, tick.yaw)
 		buffer.writei8(b, at + 4, tick.pitch)
 		buffer.writeu8(b, at + 5, tick.flags)
+		buffer.writeu8(b, at + 6, tick.flags2)
 	end
 	local at = INPUT_HEADER + TICK_BYTES * count
 	if hand then
@@ -385,6 +423,7 @@ function DuelNet.decodeInput(data: any): (InputPacket?, string)
 			yaw = buffer.readu16(b, at + 2),
 			pitch = math.clamp(buffer.readi8(b, at + 4), -127, 127),
 			flags = bit32.band(buffer.readu8(b, at + 5), FLAG_MASK),
+			flags2 = bit32.band(buffer.readu8(b, at + 6), FLAG2_MASK),
 		}
 	end
 	local check: Check? = nil
@@ -453,6 +492,22 @@ export type PoseFall = {
 	angularVelocity: Vector3,
 }
 
+export type SwingState = Swing.SwingState
+
+-- A sword contact as the attacker's pose carries it (Phase 3). `serial` counts the attacker's hits and only rises: a
+-- client shows the cue when the newest serial changes, so a lost snapshot cannot lose it. `target` is the slot hit
+-- (0: arena geometry), `region` nil for the arena.
+export type HitCue = {
+	serial: number,
+	swing: number,
+	target: number,
+	region: string?,
+	part: string,
+	result: string, -- "clean" | "glance"
+	cut: string, -- "Quick" | "Committed"
+	point: Vector3,
+}
+
 export type PoseGetUp = { from: Vector3, to: Vector3, direction: Vector3, fromAngle: number, elapsed: number }
 
 export type PoseFighter = {
@@ -479,6 +534,8 @@ export type PoseFighter = {
 	fall: PoseFall?,
 	getUp: PoseGetUp?,
 	hand: Hand, -- the server's item hand after `lastSeq`
+	swing: SwingState, -- the server's sword swing after `lastSeq` (Swing.restore puts it into a client's Swing)
+	lastHit: HitCue?, -- the fighter's newest sword contact (nil before its first)
 }
 
 export type Pose = { time: number, fighters: { PoseFighter }, items: { PoseItem } }
@@ -494,6 +551,8 @@ export type PoseSource = {
 	pitch: number,
 	state: Controller.State,
 	hand: Hand?, -- the fighter's item hand (empty when omitted)
+	swing: SwingState?, -- the fighter's swing (idle when omitted)
+	lastHit: HitCue?,
 }
 
 -- slot, userId, lastSeq, mode, flags, u16 aim yaw, i8 aim pitch, u32 assignment, u8 held, u8 hand mode, f32 throwHeld,
@@ -507,6 +566,38 @@ local FALL_BYTES = 5 * 12 + 2 * 4
 local GETUP_BYTES = 3 * 12 + 2 * 4
 
 local STALE_BIT, LEFT_BIT, RIGHT_BIT, FALL_BIT, GETUP_BIT, STUMBLE_BIT, DESTROYED_BIT = 1, 2, 4, 8, 16, 32, 64
+local HIT_BIT = 128 -- a HitCue follows the fighter's other sections
+
+-- The swing section (always present): u8 phase (bits 0-2) | kind (3-4: 0 none, 1 Quick, 2 Committed) | locked (5) | hit
+-- (6) | left hand (7); u8 item index (bits 0-3) | allowCommitted (4) | enabled (5); u16 swings; u16 hits. Past Idle,
+-- 11 f32: pressTime, engaged, time, the draw's from, to, duration and elapsed, activeFrom, recoverFrom, aim yaw, aim pitch.
+-- 6 bytes idle, 50 in a swing.
+local SWING_IDLE_BYTES = 6
+local SWING_FULL_BYTES = SWING_IDLE_BYTES + 11 * 4
+-- The hit cue: u32 serial, u16 swing, u8 target slot, u8 region code (0 none, else PracticeTarget.REGIONS), u8 part code,
+-- u8 (bit 0 glance, bit 1 committed), 3 x f32 point. 22 bytes.
+local HIT_BYTES = 4 + 2 + 1 + 1 + 1 + 1 + 12
+local PHASES = { "Idle", "Held", "Windup", "Active", "Recovery" } :: { Swing.Phase }
+local KINDS = { "Quick", "Committed" } :: { Swing.Kind }
+-- Part names the cue can carry: the body's parts, then the arena's boxes (a code of 0 reads back as "Arena").
+local PART_NAMES: { string } = {}
+do
+	local body = {}
+	for name in PracticeTarget.REGION_OF do
+		table.insert(body, name)
+	end
+	table.sort(body)
+	for _, name in body do
+		table.insert(PART_NAMES, name)
+	end
+	for _, box in Tuning.Arena.Boxes do
+		table.insert(PART_NAMES, box.name)
+	end
+end
+
+local function idleSwing(): SwingState
+	return Swing.capture(Swing.new())
+end
 
 local function writeVector(b: buffer, at: number, v: Vector3): number
 	buffer.writef32(b, at, v.X)
@@ -524,6 +615,51 @@ local function writeNumber(b: buffer, at: number, x: number): number
 	return at + 4
 end
 
+local function writeSwing(b: buffer, at: number, swing: SwingState): number
+	local phase = (table.find(PHASES, swing.phase) or 1) - 1
+	local kind = if swing.kind == nil then 0 else table.find(KINDS, swing.kind) :: number
+	buffer.writeu8(
+		b,
+		at,
+		phase + kind * 8 + (if swing.locked then 32 else 0) + (if swing.hit then 64 else 0) + (if swing.side < 0 then 128 else 0)
+	)
+	buffer.writeu8(b, at + 1, math.clamp(swing.item, 0, 15) + (if swing.allowCommitted then 16 else 0) + (if swing.enabled then 32 else 0))
+	buffer.writeu16(b, at + 2, swing.swings % 65536)
+	buffer.writeu16(b, at + 4, swing.hits % 65536)
+	at += SWING_IDLE_BYTES
+	if swing.phase ~= "Idle" then
+		for _, x in
+			{
+				swing.pressTime,
+				swing.engaged,
+				swing.time,
+				swing.drawFrom,
+				swing.drawTo,
+				swing.drawDuration,
+				swing.drawElapsed,
+				swing.activeFrom,
+				swing.recoverFrom,
+				swing.yaw,
+				swing.pitch,
+			}
+		do
+			at = writeNumber(b, at, x)
+		end
+	end
+	return at
+end
+
+local function writeHit(b: buffer, at: number, hit: HitCue): number
+	buffer.writeu32(b, at, hit.serial % 4294967296)
+	buffer.writeu16(b, at + 4, hit.swing % 65536)
+	buffer.writeu8(b, at + 6, hit.target)
+	buffer.writeu8(b, at + 7, if hit.region then (table.find(PracticeTarget.REGIONS, hit.region) or 0) else 0)
+	buffer.writeu8(b, at + 8, table.find(PART_NAMES, hit.part) or 0)
+	buffer.writeu8(b, at + 9, (if hit.result == "clean" then 0 else 1) + (if hit.cut == "Committed" then 2 else 0))
+	writeVector(b, at + 10, hit.point)
+	return at + HIT_BYTES
+end
+
 local function hasFall(state: Controller.State): boolean
 	return state.fall ~= nil and (state.mode == "Fallen" or state.mode == "GettingUp")
 end
@@ -533,6 +669,11 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { Pose
 	local size = 1 + 8 + 1 + 1 + ITEM_BYTES * #itemList
 	for _, source in sources do
 		size += FIGHTER_BASE
+		local swing = source.swing
+		size += if swing ~= nil and swing.phase ~= "Idle" then SWING_FULL_BYTES else SWING_IDLE_BYTES
+		if source.lastHit ~= nil then
+			size += HIT_BYTES
+		end
 		if hasFall(source.state) then
 			size += FALL_BYTES
 		end
@@ -549,7 +690,9 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { Pose
 		local state = source.state
 		local fall = if hasFall(state) then state.fall else nil
 		local getUp = if state.mode == "GettingUp" then state.getUp else nil
+		local hit = source.lastHit
 		local flags = (if source.stale then STALE_BIT else 0)
+			+ (if hit then HIT_BIT else 0)
 			+ (if state.legMissing[1] then LEFT_BIT else 0)
 			+ (if state.legMissing[2] then RIGHT_BIT else 0)
 			+ (if fall then FALL_BIT else 0)
@@ -594,6 +737,10 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { Pose
 			end
 			at = writeNumber(b, at, getUp.fromAngle)
 			at = writeNumber(b, at, getUp.elapsed)
+		end
+		at = writeSwing(b, at, source.swing or idleSwing())
+		if hit then
+			at = writeHit(b, at, hit)
 		end
 	end
 	buffer.writeu8(b, at, #itemList)
@@ -680,6 +827,8 @@ function DuelNet.decodePose(data: any): Pose?
 			fall = nil,
 			getUp = nil,
 			hand = { held = held, mode = handMode :: HandMode, throwHeld = throwHeld, setCharge = setCharge },
+			swing = idleSwing(),
+			lastHit = nil,
 		}
 		if bit32.band(flags, FALL_BIT) ~= 0 then
 			if at + FALL_BYTES > length then
@@ -714,6 +863,61 @@ function DuelNet.decodePose(data: any): Pose?
 			local elapsed = buffer.readf32(b, at + 4)
 			at += 8
 			fighter.getUp = { from = g[1], to = g[2], direction = g[3], fromAngle = fromAngle, elapsed = elapsed }
+		end
+		if at + SWING_IDLE_BYTES > length then
+			return nil
+		end
+		local head, itemByte = buffer.readu8(b, at), buffer.readu8(b, at + 1)
+		local phaseCode, kindCode = bit32.band(head, 7), bit32.band(bit32.rshift(head, 3), 3)
+		local item = bit32.band(itemByte, 15)
+		if phaseCode > 4 or kindCode > 2 or item > #Tuning.Pickups.Items then
+			return nil
+		end
+		local swing = idleSwing()
+		swing.phase = PHASES[phaseCode + 1]
+		swing.kind = if kindCode == 0 then nil else KINDS[kindCode]
+		swing.item = item
+		swing.locked = bit32.band(head, 32) ~= 0
+		swing.hit = bit32.band(head, 64) ~= 0
+		swing.side = if bit32.band(head, 128) ~= 0 then -1 else 1
+		swing.allowCommitted = bit32.band(itemByte, 16) ~= 0
+		swing.enabled = bit32.band(itemByte, 32) ~= 0
+		swing.swings, swing.hits = buffer.readu16(b, at + 2), buffer.readu16(b, at + 4)
+		at += SWING_IDLE_BYTES
+		if phaseCode ~= 0 then
+			if at + 44 > length then
+				return nil
+			end
+			local w = {}
+			for index = 1, 11 do
+				w[index] = buffer.readf32(b, at)
+				at += 4
+			end
+			swing.pressTime, swing.engaged, swing.time = w[1], w[2], w[3]
+			swing.drawFrom, swing.drawTo, swing.drawDuration, swing.drawElapsed = w[4], w[5], w[6], w[7]
+			swing.activeFrom, swing.recoverFrom, swing.yaw, swing.pitch = w[8], w[9], w[10], w[11]
+		end
+		fighter.swing = swing
+		if bit32.band(flags, HIT_BIT) ~= 0 then
+			if at + HIT_BYTES > length then
+				return nil
+			end
+			local regionCode, partCode, bits = buffer.readu8(b, at + 7), buffer.readu8(b, at + 8), buffer.readu8(b, at + 9)
+			if regionCode > #PracticeTarget.REGIONS then
+				return nil
+			end
+			local region: string? = if regionCode == 0 then nil else PracticeTarget.REGIONS[regionCode]
+			fighter.lastHit = {
+				serial = buffer.readu32(b, at),
+				swing = buffer.readu16(b, at + 4),
+				target = buffer.readu8(b, at + 6),
+				region = region,
+				part = PART_NAMES[partCode] or "Arena",
+				result = if bit32.band(bits, 1) ~= 0 then "glance" else "clean",
+				cut = if bit32.band(bits, 2) ~= 0 then "Committed" else "Quick",
+				point = (readVector(b, at + 10)),
+			}
+			at += HIT_BYTES
 		end
 		table.insert(fighters, fighter)
 	end

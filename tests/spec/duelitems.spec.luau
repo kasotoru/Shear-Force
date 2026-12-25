@@ -1716,7 +1716,7 @@ T.test("duel net: the throw trailer round-trips, is bounded, and malformed ones 
 			DuelNet.MaxInputBytes
 		)
 	)
-	T.check(size == DuelNet.MaxInputBytes and size == 266, "the largest packet is 266 bytes: " .. size)
+	T.check(size == DuelNet.MaxInputBytes and size == 290, "the largest packet is 290 bytes (7 per record since wire v3): " .. size)
 	local decoded = DuelNet.decodeInput(bytes)
 	T.check(decoded ~= nil and decoded.hand ~= nil and decoded.throws ~= nil and #decoded.throws == 4, "all four entries and the hand")
 	if decoded and decoded.throws and decoded.hand then
@@ -1750,7 +1750,7 @@ T.test("duel net: the throw trailer round-trips, is bounded, and malformed ones 
 	T.check(capped ~= nil and capped.throws ~= nil and #capped.throws == 4, "the encoder sends at most the cap")
 
 	-- Malformed: the count byte, the length, the offsets.
-	local base = 27 + 6 * 24 + 18
+	local base = 27 + 7 * 24 + 18 -- 7 bytes per record since wire v3
 	local function mutated(change: (buffer) -> ()): (DuelNet.InputPacket?, string)
 		local copy = buffer.create(size)
 		buffer.copy(copy, 0, bytes)

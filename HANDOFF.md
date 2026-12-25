@@ -4,7 +4,85 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is in progress, Phase A first. Phases 3-4 have not started.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact) is checked offline; the Founder two-client check is pending.** Phases B (damage) and C (shove and dodge) have not started. Phases 3-4 have not started.
+
+### Phase 3, Phase A: authoritative sword contact (built on `b195713`)
+
+**Status: checked offline. The Founder two-client check is pending.** No damage, shoves or dodges yet: a contact produces a hit event and cue only.
+
+- **Input (`DuelNet` wire `VERSION` 3).**
+  - Each record has a second flags byte `flags2` (7 bytes per record): `PRIMARY_UP_BIT` 1 and `SWING_CANCEL_BIT` 2. `SHOVE_BIT` 4 and `DODGE_BIT` 8 are reserved for Phase C.
+  - `THROW_BIT` now means "left down", alias `PRIMARY_DOWN_BIT`.
+  - Largest input packet: **290 bytes**.
+- **Server rules (`DuelSession`, `DuelItems`, `Swing`).** Each stepped record applies, in order: movement, pickup, power, left down, left up, cancel, then the swing's timing.
+  - **Left down** throws if a power is pending. Otherwise, with the sword held, it starts a swing. A cut starts only when no power was pending before or after the record and nothing was thrown, so throws keep priority.
+  - **Left up:** a tap cuts Quick, and a hold past `HoldThreshold` cuts Committed.
+  - **Refusals:** a power press is refused while a swing is busy.
+  - **Swing cancels:**
+    - a fall, or losing the item;
+    - a cancel edge (M or focus loss while Held or in Windup);
+    - a neutral (stale) step while Held;
+    - a rebase.
+  - **Aim:** the swing aims with the record's own yaw and pitch.
+  - **Swing refactor:** `Swing` is split into `begin`, `advance`, `sweep` and `resolve` (plus `stepHeld`, and `capture`/`restore` snapshots). Solo `Swing.step` delegates to these, and the Pass 3 specs are unchanged.
+- **Live hit regions (new `src/shared/FighterBody.luau`).**
+  - The six regions' boxes come from the authoritative `Controller.State` and Tuning.Rig geometry, following RobotView's upright pose. The holding arm follows the swing pose. The practice target's boxes are unchanged; `PracticeTarget.segmentBox` is now exported.
+  - **Approximations:**
+    - lean is unsmoothed;
+    - no arm pump or balance reach;
+    - Fallen uses the kinematic fall pose, not the client ragdoll.
+- **Consistent simulation time.**
+  - In each server update, a fighter's j-th of n records is timestamped `time + (j - n) * STEP`. All fighters' steps are merged in timestamp order. At each timestamp:
+    1. every due fighter steps;
+    2. one box snapshot is taken;
+    3. each active blade sweeps against the arena (including the crate) and the *other* fighters' boxes at that timestamp, from a per-fighter box history ring (cleared on a rebase or a new assignment);
+    4. hits apply after all sweeps.
+  - Slot order doesn't affect combat. The old `stepCount` rotation remains only for the Phase 2 pickup race.
+- **Replication.**
+  - `PoseFighter.swing`: a restorable `SwingState`, 6 bytes when idle and 50 in a swing.
+  - `PoseFighter.lastHit`: a `HitCue` of 22 bytes (serial, swing, target slot or 0 for the arena, region, part, clean or glance, cut, point).
+- **Client (`src/client/Duel.luau`, `src/shared/DuelEdges.luau`).**
+  - Left up sends `primaryUp`. M or focus loss also sends `swingCancel`.
+  - The own swing is predicted with the server's per-record rule (`DuelEdges.stepFighter`). It is rebuilt from the server's swing at `lastSeq` and the ring, and cleared on an assignment, a rebase or a reset.
+  - Throw samples attach only to records `DuelEdges.predictsThrow` marks.
+  - Opponent cuts are drawn from the replicated swing.
+  - Hit cues show once per new serial on both clients; a fighter's first snapshot only records the serial.
+  - F3 shows swing and hit state.
+- **Specs (new `tests/spec/duelcombat.spec.luau`, 15 tests).** They run through the real input and pose codecs and `DuelSession`, and cover:
+  - tap and hold;
+  - a moving opponent;
+  - high aim hitting Head and low aim hitting LeftLeg;
+  - the crate intercepting a cut;
+  - an arm shielding the torso;
+  - one outcome per swing;
+  - duplicate and replayed packets;
+  - a click with power set throwing once and starting no cut;
+  - a power press refused mid-swing;
+  - swing cancel;
+  - catch-up bursts of 3, 6 and 9 frames, which hit at the same record and point as smooth delivery (`point gap 0.000 studs`);
+  - mirrored setups in swapped slots;
+  - client edges;
+  - client prediction against the server;
+  - swing snapshot restore and replay;
+  - pose round trips.
+
+  Existing specs changed only for the v3 wire sizes: in `duel`, `duelitems` and `dueledges`, a plain click now sends only the left-down edge.
+- **Checks:**
+
+  | Command | Result |
+  |---|---|
+  | `python tools/run_tests.py --only duel,duelitems,dueledges,duelcombat,pickups,throws,charge,interrupts,injury,posture` | SCRIPT-RUNTIME: PASS, 129 passed, 0 failed |
+  | `python tools/run_tests.py` | SCRIPT-RUNTIME: PASS, 250 passed, 0 failed, including the batched-throw (`1.801 -> 0.000`), hitch and reconnect regressions |
+  | `python tools/check.py` | 7 passed, 1 failed. The failure is the file scan, which flags only the untracked `assets/` |
+  | `git diff --check` | exit 0 |
+
+- **Studio:** no playtest was run. Studio's synthetic mouse can't aim the camera or click, so it can't exercise a cut. The drawing of the own and opponent swings and the hit cues has only been type-checked.
+- **Founder check (5 min, pending):**
+  1. With two clients, land high and low cuts on a moving opponent.
+  2. Swing through the crate's edge.
+  3. Left-click with throw power set.
+
+  Both views should agree on each contact (region, clean or glance), and the charged click should throw once with no cut.
 
 ### Phase 2 follow-up: the launch sample survives input batches (built on `283d499`)
 

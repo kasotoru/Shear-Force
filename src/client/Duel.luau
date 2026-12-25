@@ -11,7 +11,11 @@
 -- Phase 2: the sword and the rock are shared. E, the right button and the left button become edges inside the same
 -- records (DuelNet flags); the server owns the items (DuelItems). This client only predicts its own hand (a ring of its
 -- records replayed over each server snapshot), draws every item from server-confirmed state, shows a pickup cue and the
--- throw preview. No swing or damage input yet (later phases), and the practice robot and its debug keys do not exist here.
+-- throw preview. The practice robot and its debug keys do not exist here.
+-- Phase 3 (Pass 4): the left button is one primary edge pair (down, up) inside the same records; the server decides a throw
+-- (a power is pending) or a sword cut, owns the blade sweep and the contacts, and replicates each fighter's Swing state and
+-- last hit. This client predicts its own cut (a Swing with no scene, stepped by the same records and rebuilt from the server's
+-- Swing at the snapshot's lastSeq), draws the opponent's cut from its replicated state, and shows each fighter's hit cue once.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -33,6 +37,7 @@ local PickupAssets = require(Shared:WaitForChild("PickupAssets"))
 local ItemFlight = require(Shared:WaitForChild("ItemFlight"))
 local DuelItems = require(Shared:WaitForChild("DuelItems"))
 local DuelEdges = require(Shared:WaitForChild("DuelEdges"))
+local Swing = require(Shared:WaitForChild("Swing"))
 
 local Input = require(script.Parent:WaitForChild("Input"))
 local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
@@ -40,6 +45,7 @@ local RobotView = require(script.Parent:WaitForChild("RobotView"))
 local DebugView = require(script.Parent:WaitForChild("DebugView"))
 local ThrowView = require(script.Parent:WaitForChild("ThrowView"))
 local PickupView = require(script.Parent:WaitForChild("PickupView"))
+local StrikeView = require(script.Parent:WaitForChild("StrikeView"))
 
 local Duel = Tuning.Duel
 local RENDER_STEP_NAME = "ShearForceDuel"
@@ -48,7 +54,8 @@ local TAG_NAME = "ShearForceDuelTag"
 local DuelClient = {}
 
 -- One own record kept for replaying the hand: what was stepped, with the dt and whether the robot was on its feet then.
-type HandRecord = { tick: DuelNet.Tick, dt: number, onFeet: boolean }
+-- (with the swing's pivot, `waist`, so a replay sweeps the same trail)
+type HandRecord = DuelEdges.Record
 
 local function slotName(slot: number): string
 	return Duel.SlotNames[slot] or ("P" .. slot)
@@ -172,28 +179,28 @@ function DuelClient.run(script: LuaSourceContainer)
 	-- body-frame report the throw preview used, so the captured release matches what the player saw.
 	local throwSamples: { [number]: DuelNet.HandReport } = {}
 	local previewReport: DuelNet.HandReport? = nil
+	-- Phase 3. The own predicted cut (no scene: the server owns contacts) and the left button's release edge.
+	local swing = Swing.new(nil)
+	local pendingPrimaryUp = false
+	local strikeView = StrikeView.new()
+	local oppSwings: { [number]: Swing.Swing } = {} -- per opponent slot: the replicated swing state, restored for drawing
+	local cueSeen: { [number]: number } = {} -- per slot: the newest hit serial already shown (a first sighting shows nothing)
+	local cueCounter = 0
+	local cueLine = "no hits yet"
 
 	local function onFeetMode(mode: string): boolean
 		return mode == "Upright" or mode == "Stumble"
 	end
 
-	local function clearHand(target: DuelItems.Hand)
-		target.held = 0
-		target.mode = "Idle"
-		target.throwHeld = 0
-		target.setCharge = 0
+	-- One record through the hand AND the cut, in the server's order (DuelEdges.stepFighter, shared with the offline specs).
+	-- A throw leaves the hand empty; the item itself is drawn only when the server confirms it.
+	local function stepFighterWith(target: DuelItems.Hand, cut: Swing.Swing, record: HandRecord): string
+		return DuelEdges.stepFighter(target, cut, record)
 	end
 
-	-- One record through the hand (live, and again when replaying after a snapshot).
-	local function stepHandWith(target: DuelItems.Hand, record: HandRecord): string
-		local def = if target.held ~= 0 then Pickups.defs()[target.held] else nil
-		local result = DuelItems.stepHand(target, record.tick, record.dt, target.held ~= 0, record.onFeet, def)
-		if result == "throw" then
-			-- The server launches here; the item leaves the hand once. The item itself is drawn only when the server
-			-- confirms it, so a throw never shows before the server has it.
-			clearHand(target)
-		end
-		return result
+	-- Whether this record is a throw as the server will decide it (the hand steps, on a copy, to a throw).
+	local function predictsThrow(record: HandRecord): boolean
+		return DuelEdges.predictsThrow(hand, swing, record)
 	end
 
 	-- The hand report: the held item's pivot pose (PickupAssets.heldCFrame at the own robot's right grip) and the camera
@@ -215,10 +222,13 @@ function DuelClient.run(script: LuaSourceContainer)
 		table.clear(throwSamples)
 		previewReport = nil
 		hand = DuelItems.newHand()
+		swing = Swing.new(nil)
+		strikeView:clear()
 		reconciledFrom = nil
 		handDirty = false
 		lastTick = nil
 		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
+		pendingPrimaryUp = false
 		cancelPending = false
 	end
 
@@ -227,10 +237,17 @@ function DuelClient.run(script: LuaSourceContainer)
 		reconciledFrom = serverSelf
 		handDirty = false
 		hand = DuelItems.copyHand(serverSelf.hand)
+		-- The cut: the server's Swing at lastSeq (a server without one leaves it Idle), then the same records on top.
+		local snapshot: any = (serverSelf :: any).swing
+		if snapshot ~= nil then
+			Swing.restore(swing, snapshot)
+		else
+			swing:cancel("no server swing")
+		end
 		for seq = serverSelf.lastSeq + 1, own.seq do
 			local record = ring[seq]
 			if record ~= nil then
-				stepHandWith(hand, record)
+				stepFighterWith(hand, swing, record)
 			end
 		end
 	end
@@ -370,7 +387,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		onCursorToggle = function()
 			if cameraRig:toggleCursor() then
 				-- Cancellation wins over queued input: drop the queued charge, release and throw edges.
-				pendingDown, pendingUp, pendingThrow = false, false, false
+				pendingDown, pendingUp, pendingThrow, pendingPrimaryUp = false, false, false, false
 				powerKeyDown = false
 				cancelPending = true
 			end
@@ -398,18 +415,27 @@ function DuelClient.run(script: LuaSourceContainer)
 				cancelPending = true
 				return
 			end
+			if swing:busy() then
+				handNotice = "throw blocked: swinging"
+				return
+			end
 			pendingDown = true
 		end,
 		onPowerReleased = function()
 			powerKeyDown = false
 			pendingUp = true
 		end,
-		-- Left button: throw. Whether it is sent is decided at the record: only from a pending power (Charging or Set).
+		-- Left button down: always the primary edge when the robot can act; the server (and this client's prediction of it)
+		-- throws from a pending power and otherwise starts a cut with the sword.
 		onThrow = function()
 			local own = controller
 			if own ~= nil and onFeetMode(own:getState().mode) and not cameraRig.cursorFree then
 				pendingThrow = true
 			end
+		end,
+		-- Left button up: a tap lets the quick cut go, a hold the committed cut (the server decides from the held time).
+		onThrowReleased = function()
+			pendingPrimaryUp = true
 		end,
 	}, nil)
 	table.insert(
@@ -417,10 +443,66 @@ function DuelClient.run(script: LuaSourceContainer)
 		UserInputService.WindowFocusReleased:Connect(function()
 			pendingRecover = false
 			pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
+			pendingPrimaryUp = false
 			powerKeyDown = false
 			cancelPending = true
 		end)
 	)
+
+	-- A fighter's newest hit (PoseFighter.lastHit), once per new serial: the impact marker and its label, on every client.
+	-- The first snapshot of a fighter only records its serial (a hit from before this client saw it is not replayed).
+	local function showCue(slot: number, fighter: DuelNet.PoseFighter)
+		local cue: any = (fighter :: any).lastHit
+		local seen = cueSeen[slot]
+		if seen == nil then
+			cueSeen[slot] = if cue then cue.serial else 0
+			return
+		end
+		if cue == nil or cue.serial == seen then
+			return
+		end
+		cueSeen[slot] = cue.serial
+		cueCounter += 1
+		local hit: any = {
+			serial = cueCounter, -- one counter for every fighter's cues: StrikeView shows each serial once
+			region = cue.region,
+			part = cue.part,
+			result = cue.result,
+			point = cue.point,
+			cut = cue.cut,
+		}
+		strikeView:showHit(hit, nil)
+		cueLine = string.format(
+			"%s %s cut #%d: %s  (%s)",
+			slotName(slot),
+			string.lower(cue.cut),
+			cue.swing,
+			if cue.region then cue.region .. " " .. cue.result else "stopped by " .. cue.part,
+			cue.part
+		)
+	end
+
+	local function swingText(): string
+		local phase = swing.phase
+		local own = if phase == "Idle" then "idle" else string.format("%s%s", phase, if swing.kind then " " .. swing.kind else "")
+		local server = ownLatest()
+		local replicated: any = if server then (server :: any).swing else nil
+		local theirs = {}
+		for slot, scratch in oppSwings do
+			if scratch.phase ~= "Idle" then
+				table.insert(theirs, string.format("%s %s", slotName(slot), scratch.phase))
+			end
+		end
+		return string.format(
+			"swing     you %s%s  quick %d committed %d  opponents %s  last hit: %s",
+			own,
+			if replicated ~= nil then string.format("  (server %s)", tostring(replicated.phase)) else "",
+			swing.quick,
+			swing.committed,
+			if #theirs > 0 then table.concat(theirs, ", ") else "idle",
+			cueLine
+		)
+	end
 
 	local function netLine(): string
 		local own = prediction
@@ -459,6 +541,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			"duel      you %s  seq %d  server at %d (%d behind, %.0f ms)%s  sent %d\n"
 				.. "          corrections %d (gen %d, %d rebased, last %.3f studs, %d replayed)  snapshots %d (late %d)  delay %.0f ms\n"
 				.. "          opponents %s  (%s)\n"
+				.. "          %s\n"
 				.. "          %s",
 			slotName(mySlot :: number),
 			own.seq,
@@ -477,7 +560,8 @@ function DuelClient.run(script: LuaSourceContainer)
 			Duel.InterpDelay * 1000,
 			if #opponents > 0 then table.concat(opponents, ", ") else "none",
 			notice,
-			handLine
+			handLine,
+			swingText()
 		)
 	end
 
@@ -507,18 +591,27 @@ function DuelClient.run(script: LuaSourceContainer)
 					powerKeyDown = powerKeyDown,
 					handMode = hand.mode,
 					held = hand.held,
+					pendingPrimaryUp = pendingPrimaryUp,
+					swingPhase = swing.phase,
 				})
 				pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
+				pendingPrimaryUp = false
 				local tick = DuelNet.quantize(move, sprint, forward, pitch, pendingRecover, actions)
 				pendingRecover = false
 				own:step(tick, dt)
 				lastTick = tick
-				local record: HandRecord = { tick = tick, dt = dt, onFeet = onFeetMode(own.controller:getState().mode) }
+				local after = own.controller:getState()
+				local record: HandRecord = {
+					tick = tick,
+					dt = dt,
+					onFeet = onFeetMode(after.mode),
+					waist = Swing.waist(after.position, after.crouch, after.stumbleBlend),
+				}
 				ring[own.seq] = record
 				ring[own.seq - Duel.ReplayTicks] = nil
 				throwSamples[own.seq] = nil -- a record number is never reused with a stale sample
 				throwSamples[own.seq - Duel.ReplayTicks] = nil
-				if DuelNet.throws(tick) then
+				if predictsThrow(record) then
 					-- The launch sample for this throw, fixed now: the preview's report, else this frame's hand pose. If
 					-- neither exists nothing is stored and the server uses its default hold.
 					local sample = previewReport
@@ -533,7 +626,7 @@ function DuelClient.run(script: LuaSourceContainer)
 						throwSamples[own.seq] = sample
 					end
 				end
-				stepHandWith(hand, record)
+				stepFighterWith(hand, swing, record)
 			end)
 			if mySlot then
 				local serverSelf = ownLatest()
@@ -575,8 +668,20 @@ function DuelClient.run(script: LuaSourceContainer)
 						view.getUpFrom = nil
 						Posture.reset(view.posture)
 						drawnAssignment[slot] = latest.assignment
+						cueSeen[slot] = nil
+						oppSwings[slot] = nil
 					end
-					view:update(source :: RobotView.Source, frameTime, aim, nil)
+					-- The opponent's cut from its replicated Swing state (phase, angle, aim), posed on the drawn body.
+					local oppPose: Swing.Pose? = nil
+					local replicated: any = (latest :: any).swing
+					if replicated ~= nil and onFeetMode(state.mode) then
+						local restored: Swing.Swing = oppSwings[slot] or Swing.new(nil)
+						oppSwings[slot] = restored
+						Swing.restore(restored, replicated)
+						oppPose = restored:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
+					end
+					view:update(source :: RobotView.Source, frameTime, aim, oppPose)
+					showCue(slot, latest)
 					setTag(view, slotName(slot) .. " · " .. displayName(latest.userId), slotColor(slot))
 				elseif views[slot] then
 					drawnAssignment[slot] = nil
@@ -590,7 +695,11 @@ function DuelClient.run(script: LuaSourceContainer)
 		if state ~= nil and mySlot ~= nil and cachedOwnSource ~= nil then
 			local view = viewFor(mySlot :: number)
 			view:setVisible(true)
-			view:update(cachedOwnSource :: RobotView.Source, frameTime, { direction = forward, pitch = pitch }, nil)
+			local ownPose: Swing.Pose? = nil
+			if standing and swing:busy() then
+				ownPose = swing:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
+			end
+			view:update(cachedOwnSource :: RobotView.Source, frameTime, { direction = forward, pitch = pitch }, ownPose)
 			cameraRig:update(frameTime, state.position, state.facing, standing, state.velocity.Magnitude, view:getHead())
 			view:setHeadHidden(cameraRig:isFirstPerson())
 		else
@@ -602,6 +711,10 @@ function DuelClient.run(script: LuaSourceContainer)
 		-- threw) is taken from the newest snapshot, so a confirmed pickup or throw shows without the interpolation delay.
 		-- A held item is drawn at its holder's grip (own robot or the opponent's view); one live instance of each asset.
 		local ownFighter = if mySlot then ownLatest() else nil
+		if mySlot ~= nil and ownFighter ~= nil then
+			showCue(mySlot :: number, ownFighter)
+		end
+		strikeView:update(swing, frameTime)
 		local sampledItems = poses:sampleItems(renderTime)
 		local newestItems = poses:latestItems()
 		table.clear(heldPoses)
@@ -620,7 +733,11 @@ function DuelClient.run(script: LuaSourceContainer)
 				if shownItem.status == "Held" then
 					local holderView: RobotView.RobotView? = views[shownItem.holder]
 					if holderView ~= nil then
-						heldPoses[item.id] = PickupAssets.heldCFrame(item.def, holderView:getGrip("Right"))
+						-- A cut under way poses the sword itself (the view's swordGrip); otherwise it sits in the right hand.
+						local swordGrip = holderView:getSwordGrip()
+						heldPoses[item.id] = if swordGrip ~= nil
+							then swordGrip * CFrame.new(-item.def.GripPoint)
+							else PickupAssets.heldCFrame(item.def, holderView:getGrip("Right"))
 					end
 				else
 					item.position, item.right, item.up = shownItem.position, shownItem.right, shownItem.up
@@ -731,6 +848,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		end
 		input:destroy()
 		throwView:destroy()
+		strikeView:destroy()
 		pickupView:destroy()
 		debugView:destroy()
 		for _, view in views do

@@ -84,6 +84,9 @@ local function segmentBox(name: string, top: Vector3, bottom: Vector3, thickness
 	)
 end
 
+-- Pass 4: the same segment box for FighterBody (a live fighter's limbs).
+PracticeTarget.segmentBox = segmentBox
+
 -- Optional arm poses (ArmChain angles) for a guard or for the specs; the relaxed standing arm otherwise.
 export type Options = { leftArm: ArmChain.ArmPose?, rightArm: ArmChain.ArmPose? }
 

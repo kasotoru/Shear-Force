@@ -632,6 +632,7 @@ Tuning.Duel = {
 	StaleTime = 0.2, -- with no input this far behind server time, the server steps a neutral (no move) input
 	MaxQueue = 60, -- records the server holds ahead of the next one it needs (0.5 s); later ones are dropped
 	History = 64, -- server-side positions kept per fighter, to judge late prediction checks
+	HitLog = 2048, -- sword contacts DuelSession.hits keeps (the oldest are dropped past this)
 	-- Reconciling the owner's prediction.
 	CheckTolerance = 0.02, -- studs between the client's predicted and the server's position before a correction
 	CorrectionInterval = 0.1, -- seconds between corrections to one fighter at most

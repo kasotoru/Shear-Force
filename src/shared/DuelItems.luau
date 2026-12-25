@@ -83,13 +83,15 @@ end
 -- definition). Pickup is not decided here (it needs the pool). Not on its feet: any pending throw is cancelled.
 -- Returns the edge's result ("", "charging", "set", "cancelled" or "throw") and, for a throw, its charge. A throw
 -- leaves the hand empty and Idle: the caller launches the item it held with that charge.
+-- Phase 3: `powerBlocked` (a sword swing is under way) refuses a power press, as Swing.powerPress does.
 function DuelItems.stepHand(
 	hand: Hand,
 	tick: DuelNet.Tick,
 	dt: number,
 	holding: boolean,
 	onFeet: boolean,
-	def: Pickups.ItemDef?
+	def: Pickups.ItemDef?,
+	powerBlocked: boolean?
 ): (string, number)
 	local pending = hand.mode ~= "Idle"
 	if not onFeet or (pending and not holding) then
@@ -102,7 +104,7 @@ function DuelItems.stepHand(
 		if hand.mode == "Set" then
 			cancel(hand)
 			result = "cancelled"
-		elseif hand.mode == "Idle" and holding then
+		elseif hand.mode == "Idle" and holding and not powerBlocked then
 			hand.mode = "Charging"
 			hand.throwHeld = 0
 			result = "charging"
@@ -247,6 +249,7 @@ end
 -- One fighter's step of items, after its movement step: `state` is the fighter's state after the step. A fall drops the
 -- held item once and clears the charge (from `hold`, the last movement report); a throw launches from `throwHold`, the
 -- throw record's own sample (nil: the default hold); otherwise a pickup press is decided, then the hand steps and a throw launches.
+-- `swingBusy` (Phase 3: the fighter's sword swing is not Idle) refuses a power press.
 -- Returns what happened: "", "picked", "refused", "thrown" or "dropped".
 function DuelItems.applyRecord(
 	self: Pool,
@@ -256,7 +259,8 @@ function DuelItems.applyRecord(
 	state: Controller.State,
 	hold: Hold?,
 	dt: number,
-	throwHold: Hold?
+	throwHold: Hold?,
+	swingBusy: boolean?
 ): string
 	if not DuelItems.onFeet(state.mode) then
 		local item = self:drop(hand, state :: any, hold)
@@ -271,7 +275,7 @@ function DuelItems.applyRecord(
 	end
 	local heldIndex = hand.held
 	local item = if heldIndex ~= 0 then self:itemAt(heldIndex) else nil
-	local result, charge = DuelItems.stepHand(hand, tick, dt, heldIndex ~= 0, true, if item then item.def else nil)
+	local result, charge = DuelItems.stepHand(hand, tick, dt, heldIndex ~= 0, true, if item then item.def else nil, swingBusy)
 	if result == "throw" and item ~= nil and item.status == "Held" then
 		local launch = DuelItems.throwLaunch(self.world, item.def, state :: any, throwHold, tick, charge)
 		release(self, item, launch)

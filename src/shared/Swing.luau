@@ -68,10 +68,39 @@ export type Hit = {
 	result: string, -- "clean" or "glance"
 	point: Vector3,
 	normal: Vector3?, -- nil when the blade started its active window inside the box
+	box: Strike.Box, -- the box itself (the duel names its owner from it)
 	along: number, -- studs from the grip
 	edge: number,
 	bite: number,
 	angle: number, -- blade angle at the contact
+}
+
+-- Pass 4: a compact snapshot of a swing's state (the duel's pose snapshots carry it): enough for a client to restore
+-- the server's swing exactly at one input record and replay its own later records on top (Swing.capture/restore).
+-- `item` is the position of the swing's item in Tuning.Pickups.Items (0 none); `yaw` is the locked or live aim forward
+-- as radians (the CameraRig convention: forward = (-sin, 0, -cos)); `hit` says this swing already met something.
+export type SwingState = {
+	phase: Phase,
+	kind: Kind?,
+	item: number,
+	pressTime: number,
+	engaged: number,
+	time: number,
+	drawFrom: number,
+	drawTo: number,
+	drawDuration: number,
+	drawElapsed: number,
+	activeFrom: number,
+	recoverFrom: number,
+	yaw: number,
+	pitch: number,
+	side: number,
+	locked: boolean,
+	hit: boolean,
+	swings: number,
+	hits: number,
+	allowCommitted: boolean,
+	enabled: boolean,
 }
 
 local Swing = {}
@@ -278,9 +307,17 @@ function Swing.press(
 		end
 		return "", nil, 0
 	end
-	local item = pickups:heldItem()
+	if Swing.begin(self, pickups:heldItem()) then
+		return "swing", nil, 0
+	end
+	return "", nil, 0
+end
+
+-- Start drawing a swing with `item` in hand (the left press that no throw claims): only the sword, only from Idle, only
+-- when the sword can swing at all. Returns whether it started. The duel drives it straight from a fighter's hand.
+function Swing.begin(self: Swing, item: Pickups.Item?): boolean
 	if self.phase ~= "Idle" or not self.enabled or not Swing.canSwing(item) then
-		return "", nil, 0
+		return false
 	end
 	self.phase = "Held"
 	self.kind = nil
@@ -291,7 +328,7 @@ function Swing.press(
 	local draw = if self.allowCommitted then Settings.Committed else Settings.Quick
 	self.draw = { from = Settings.GuardAngle, to = draw.WindupAngle, duration = draw.Windup, elapsed = 0 }
 	self.lastEvent = "drawing"
-	return "swing", nil, 0
+	return true
 end
 
 local function drawAngle(draw: Segment): number
@@ -330,9 +367,8 @@ local function startRecovery(self: Swing, from: number)
 end
 
 -- Sweep the blade from the last swept pose to (angle, waist) through sub-steps of at most MaxSubAngle along the arc.
--- Returns the hit, or nil.
-local function sweep(self: Swing, angle: number, waist: Vector3): Hit?
-	local scene = self.scene
+-- Returns the hit, or nil. `scene` is what the blade can hit (the duel builds one per simulation time).
+function Swing.sweep(self: Swing, scene: Strike.Scene?, angle: number, waist: Vector3): Hit?
 	local fromWaist = self.prevWaist or waist
 	local fromAngle = self.prevAngle
 	local roll = self:roll()
@@ -389,6 +425,7 @@ local function sweep(self: Swing, angle: number, waist: Vector3): Hit?
 		cut = self.kind :: Kind,
 		region = contact.box.region :: string?,
 		part = contact.box.name,
+		box = contact.box,
 		result = Strike.classify(edge, bite, contact.normal == nil),
 		point = contact.point,
 		normal = contact.normal,
@@ -413,7 +450,7 @@ function Swing.release(self: Swing): string
 		self.draw = { from = current, to = math.max(current, quick.WindupAngle), duration = quick.Windup, elapsed = 0 }
 	end
 	self.phase = "Windup"
-	if self.draw.elapsed >= self.draw.duration then
+	if self.draw.elapsed >= self.draw.duration - 1e-6 then
 		startActive(self)
 	end
 	return if self.kind == "Committed" then "Committed" else "Quick"
@@ -431,16 +468,36 @@ end
 -- `waist` (Swing.waist of the body this tick) lets the active window sweep the blade against the scene; without it
 -- nothing is swept.
 function Swing.step(self: Swing, dt: number, pickups: Pickups.Pickups, onFeet: boolean, waist: Vector3?)
-	if self.phase == "Idle" then
+	Swing.stepHeld(self, dt, pickups.held, onFeet, waist)
+end
+
+-- Swing.step for a caller with no Pickups (the duel's hand): `held` is the id of the item in hand, or nil.
+function Swing.stepHeld(self: Swing, dt: number, held: string?, onFeet: boolean, waist: Vector3?)
+	local angle = Swing.advance(self, dt, held, onFeet)
+	if angle == nil then
 		return
 	end
-	if pickups.held == nil or pickups.held ~= self.itemId then
+	local hit: Hit? = nil
+	if waist ~= nil then
+		hit = Swing.sweep(self, self.scene, angle, waist)
+	end
+	Swing.resolve(self, angle, hit, waist ~= nil)
+end
+
+-- The time half of a tick: everything Swing.step does but the sweep. `held` is the id of the item in hand. Returns the
+-- blade angle to sweep when the swing is in its active window this tick (then Swing.resolve must follow with the
+-- contact, or nil), else nil.
+function Swing.advance(self: Swing, dt: number, held: string?, onFeet: boolean): number?
+	if self.phase == "Idle" then
+		return nil
+	end
+	if held == nil or held ~= self.itemId then
 		self:cancel("item lost")
-		return
+		return nil
 	end
 	if not onFeet then
 		self:cancel("fell")
-		return
+		return nil
 	end
 	self.engaged += dt
 	local phase = self.phase
@@ -453,30 +510,13 @@ function Swing.step(self: Swing, dt: number, pickups: Pickups.Pickups, onFeet: b
 		end
 	elseif phase == "Windup" then
 		self.draw.elapsed = math.min(self.draw.elapsed + dt, self.draw.duration)
-		if self.draw.elapsed >= self.draw.duration then
+		if self.draw.elapsed >= self.draw.duration - 1e-6 then
 			startActive(self)
 		end
 	elseif phase == "Active" then
 		local duration = Swing.timing(self.kind :: Kind).Active
 		self.time = math.min(self.time + dt, duration)
-		local angle = activeAngle(self, self.time)
-		if waist ~= nil then
-			local hit = sweep(self, angle, waist)
-			if hit ~= nil then
-				self.hit = hit
-				self.outcome = if hit.region then string.format("%s %s", hit.region, hit.result) else "stopped by " .. hit.part
-				self.lastEvent = string.format("%s cut: %s", hit.cut, self.outcome)
-				startRecovery(self, hit.angle)
-				return
-			end
-		end
-		if self.time >= duration - 1e-9 then
-			if self.hit == nil and waist ~= nil then
-				self.outcome = "no contact"
-				self.lastEvent = (if self.kind == "Committed" then "Committed" else "Quick") .. " cut: no contact"
-			end
-			startRecovery(self, angle)
-		end
+		return activeAngle(self, self.time)
 	elseif phase == "Recovery" then
 		self.time += dt
 		if self.time >= Swing.timing(self.kind :: Kind).Recovery - 1e-9 then
@@ -487,6 +527,93 @@ function Swing.step(self: Swing, dt: number, pickups: Pickups.Pickups, onFeet: b
 			self.lastEvent = "recovered"
 		end
 	end
+	return nil
+end
+
+-- The end of an active tick: `hit` is what the sweep to `angle` met first (nil: nothing); `swept` whether a sweep was
+-- made at all (a swing with no body to sweep reports no contact verdict).
+function Swing.resolve(self: Swing, angle: number, hit: Hit?, swept: boolean)
+	if self.phase ~= "Active" then
+		return
+	end
+	if hit ~= nil then
+		self.hit = hit
+		self.outcome = if hit.region then string.format("%s %s", hit.region, hit.result) else "stopped by " .. hit.part
+		self.lastEvent = string.format("%s cut: %s", hit.cut, self.outcome)
+		startRecovery(self, hit.angle)
+		return
+	end
+	local duration = Swing.timing(self.kind :: Kind).Active
+	if self.time >= duration - 1e-9 then
+		if self.hit == nil and swept then
+			self.outcome = "no contact"
+			self.lastEvent = (if self.kind == "Committed" then "Committed" else "Quick") .. " cut: no contact"
+		end
+		startRecovery(self, angle)
+	end
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Snapshots (Pass 4)
+
+local function itemIndex(id: string?): number
+	if id == nil then
+		return 0
+	end
+	for index, def in Tuning.Pickups.Items do
+		if def.id == id then
+			return index
+		end
+	end
+	return 0
+end
+
+function Swing.capture(self: Swing): SwingState
+	local forward = self.aim.forward
+	return {
+		phase = self.phase,
+		kind = self.kind,
+		item = itemIndex(self.itemId),
+		pressTime = self.pressTime,
+		engaged = self.engaged,
+		time = self.time,
+		drawFrom = self.draw.from,
+		drawTo = self.draw.to,
+		drawDuration = self.draw.duration,
+		drawElapsed = self.draw.elapsed,
+		activeFrom = self.activeFrom,
+		recoverFrom = self.recoverFrom,
+		yaw = math.atan2(-forward.X, -forward.Z) % (2 * math.pi),
+		pitch = self.aim.pitch,
+		side = self.side,
+		locked = self.locked,
+		hit = self.hit ~= nil,
+		swings = self.swings,
+		hits = self.hits,
+		allowCommitted = self.allowCommitted,
+		enabled = self.enabled,
+	}
+end
+
+-- Put a captured state into `self` (counters of quick/committed/cancels and the trail stay as they are; the scene too).
+-- A restored swing has no `hit` record: the state's `hit` only says it met something.
+function Swing.restore(self: Swing, state: SwingState)
+	self.phase = state.phase
+	self.kind = state.kind
+	local def = if state.item ~= 0 then Tuning.Pickups.Items[state.item] else nil
+	self.itemId = if def then def.id else nil
+	self.pressTime, self.engaged, self.time = state.pressTime, state.engaged, state.time
+	self.draw = { from = state.drawFrom, to = state.drawTo, duration = state.drawDuration, elapsed = state.drawElapsed }
+	self.activeFrom, self.recoverFrom = state.activeFrom, state.recoverFrom
+	self.aim = { forward = Vector3.new(-math.sin(state.yaw), 0, -math.cos(state.yaw)), pitch = state.pitch, side = state.side }
+	self.side = state.side
+	self.locked = state.locked
+	self.hit = nil
+	self.swings, self.hits = state.swings, state.hits
+	self.allowCommitted, self.enabled = state.allowCommitted, state.enabled
+	self.prevAngle = self.activeFrom
+	self.prevWaist = nil
+	table.clear(self.trail)
 end
 
 -- 0..1 through the active window (nil outside it).

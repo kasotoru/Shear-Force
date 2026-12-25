@@ -37,12 +37,34 @@
 -- player id across assignments, so packets of a previous occupant of the slot are old-generation packets of the new
 -- fighter and are ignored. Two presses for one item in the same server step resolve in stepping order (it alternates
 -- between slots every step, so neither slot is always first); the second finds the item taken and is refused.
+--
+-- Sword (Phase 3). The primary button (left) is an edge pair inside the records too: a press throws when a throw is
+-- pending, else starts a sword swing (Swing.begin); a release lets a tap cut quick or a hold cut committed; a cancel edge
+-- drops a drawn swing. Each fighter owns a Swing; its aim is the record's, its timing runs once per stepped record.
+--
+-- Simulation time and contact. An update may step a fighter several records (it catches up a queue). Each stepped
+-- record gets a server timestamp: a fighter's j-th of n steps in one update is at `time - (n - j) * STEP`, so every
+-- fighter's newest step is at `time` and two fighters' steps at the same offset from it are simultaneous. Steps are
+-- processed in timestamp order, and for each timestamp:
+--   (a) every fighter due at that time steps movement, items and swing timing (no sweep);
+--   (b) one snapshot of every fighter's six hit regions (FighterBody) is taken, and each fighter due now files its snapshot
+--       under this timestamp (a bounded ring per fighter, cleared on a rebase);
+--   (c) each due swing in its active window sweeps its blade from the previous pose to the new one against the arena
+--       boxes and the OTHER fighters' boxes as they were at this timestamp (the latest snapshot at or before it) (Strike.firstContact: the nearest contact in time wins, so an arm in
+--       front of the torso or a crate edge intercepts it);
+--   (d) every sweep's contact is applied after all sweeps (a swing ends with its first contact), then logged.
+-- Nothing in (c) depends on which fighter was stepped first, so mirroring the inputs across the slots mirrors the
+-- outcome. (Only the pickup race of two presses in one step still uses the alternating order of the Phase 2 rule.)
 
 local Tuning = require(script.Parent.Tuning)
 local World = require(script.Parent.World)
 local Controller = require(script.Parent.Controller)
 local DuelNet = require(script.Parent.DuelNet)
 local DuelItems = require(script.Parent.DuelItems)
+local Swing = require(script.Parent.Swing)
+local Strike = require(script.Parent.Strike)
+local Posture = require(script.Parent.Posture)
+local FighterBody = require(script.Parent.FighterBody)
 
 local Duel = Tuning.Duel
 local RATE = Tuning.Simulation.StepRate
@@ -54,6 +76,26 @@ DuelSession.__index = DuelSession
 export type Spawn = { position: Vector3, facing: Vector3 }
 
 export type HistoryEntry = { seq: number, position: Vector3, mode: number }
+
+-- One stepped record, planned before it is simulated (see DuelSession.step).
+type Planned = { seq: number, tick: DuelNet.Tick, hold: DuelItems.Hold?, throwHold: DuelItems.Hold?, stale: boolean }
+
+-- One sword contact, appended to Session.hits (Phase 3): the HitCue fields plus who and when. `time` is the simulation
+-- timestamp of the contact's step, `seq` the attacker's record, `update` the DuelSession.step call.
+export type HitEvent = {
+	attacker: number,
+	seq: number,
+	update: number,
+	time: number,
+	serial: number,
+	swing: number,
+	target: number,
+	region: string?,
+	part: string,
+	result: string,
+	cut: string,
+	point: Vector3,
+}
 
 export type Fighter = {
 	id: number,
@@ -83,6 +125,12 @@ export type Fighter = {
 	lastCorrection: number,
 	stale: boolean,
 	hand: DuelItems.Hand, -- what the fighter holds and its throw charge (empty at a new assignment)
+	swing: Swing.Swing, -- the fighter's sword swing (no scene: the session sweeps it, see DuelSession.step)
+	posture: Posture.State, -- head and torso posture from the aim, as the view computes it (shapes the hit boxes)
+	lastHit: DuelNet.HitCue?, -- the fighter's newest sword contact
+	plan: { Planned },
+	bodyBoxes: { Strike.Box }?, -- cached hit boxes, cleared whenever the fighter steps
+	boxHistory: { { time: number, boxes: { Strike.Box } } }, -- the boxes after each step by simulation timestamp (bounded; cleared on a rebase)
 	hold: DuelItems.Hold?, -- the last valid hand report, in the body frame (cleared when it picks an item up)
 	-- Counters for F3 and the specs.
 	stepped: number,
@@ -121,6 +169,8 @@ export type Session = typeof(setmetatable(
 		outbox: { Message },
 		time: number,
 		items: DuelItems.Pool,
+		arena: { Strike.Box }, -- the arena's boxes (Strike.worldBoxes), built once
+		hits: { HitEvent }, -- every sword contact in order (the oldest are dropped past Tuning.Duel.HitLog)
 		itemTime: number, -- fixed steps owed to the items in flight
 		stepCount: number,
 		generationFloor: number, -- the lowest generation the next new fighter starts at (above every earlier one)
@@ -150,6 +200,8 @@ function DuelSession.new(world: World.World, spawns: { Spawn }, available: { str
 		outbox = {},
 		time = 0,
 		items = DuelItems.new(world, available),
+		arena = Strike.worldBoxes(world),
+		hits = {},
 		itemTime = 0,
 		stepCount = 0,
 		generationFloor = 0,
@@ -186,8 +238,12 @@ local function newGeneration(self: Session, fighter: Fighter, rebase: boolean)
 	table.clear(fighter.checks)
 	fighter.checkCount = 0
 	if rebase then
-		-- Anything queued was numbered before the rebase.
+		-- Anything queued was numbered before the rebase (a release among it never comes): a swing still being drawn is lost.
+		if fighter.swing.phase == "Held" then
+			fighter.swing:cancel("rebase")
+		end
 		clearQueue(fighter)
+		table.clear(fighter.boxHistory) -- boxes from before the correction are never used after it
 		fighter.maxReceived = fighter.correctionSeq
 	end
 end
@@ -266,6 +322,12 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		lastCorrection = -math.huge,
 		stale = false,
 		hand = DuelItems.newHand(),
+		swing = Swing.new(nil),
+		posture = Posture.new(),
+		lastHit = nil,
+		plan = {},
+		bodyBoxes = nil,
+		boxHistory = {},
 		hold = nil,
 		stepped = 0,
 		staleSteps = 0,
@@ -454,7 +516,10 @@ function DuelSession.receive(self: Session, id: number, packet: DuelNet.InputPac
 	return true, ""
 end
 
-local function stepFighter(self: Session, fighter: Fighter, dt: number)
+-- Plan the fighter's steps for this update: which records it steps, in order (it banks Simulation.StepRate steps per
+-- second and a step needs a record, or a neutral one once the client is stale). Nothing is simulated yet.
+local function plan(self: Session, fighter: Fighter, dt: number)
+	table.clear(fighter.plan)
 	fighter.tokens = math.min(Duel.MaxPacketsPerSecond, fighter.tokens + dt * Duel.MaxPacketsPerSecond)
 	if not fighter.started then
 		return
@@ -472,7 +537,9 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 	while fighter.budget >= 1 - 1e-9 do
 		local seq = fighter.nextSeq
 		local tick = fighter.queue[seq]
+		local sampleHold: DuelItems.Hold? = nil
 		local throwHold: DuelItems.Hold? = nil
+		local neutral = false
 		if tick then
 			fighter.queue[seq] = nil
 			fighter.queued -= 1
@@ -480,7 +547,7 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 			local sample = fighter.samples[seq]
 			if sample then
 				fighter.samples[seq] = nil
-				fighter.hold = sample.hold
+				sampleHold = sample.hold
 			end
 			-- A throw record launches only from its own captured sample (packet.throws); missing or invalid: the default
 			-- hold. Never a movement report, so the launch cannot depend on which packet arrived first.
@@ -490,31 +557,204 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 			fighter.lastReal = self.time
 		elseif self.time - fighter.lastReal > Duel.StaleTime then
 			tick = DuelNet.neutral(fighter.last)
+			neutral = true
 			fighter.stale = true
 			fighter.staleSteps += 1
 		else
 			break
 		end
-		local record = tick :: DuelNet.Tick
-		DuelNet.apply(fighter.controller, record, STEP)
-		fighter.last = record
-		fighter.stepped += 1
-		local state = fighter.controller:getState()
-		-- Items: decided once, here, from the record (a fall drops the held item, a press picks up or throws).
-		if self.items:applyRecord(fighter.slot, fighter.hand, record, state, fighter.hold, STEP, throwHold) == "picked" then
-			fighter.hold = nil
-		end
-		local mode = DuelNet.modeCode(state.mode)
-		fighter.history[seq % Duel.History + 1] = { seq = seq, position = state.position, mode = mode }
-		local check = fighter.checks[seq]
-		if check then
-			fighter.checks[seq] = nil
-			fighter.checkCount -= 1
-			judge(fighter, check, state.position, mode)
-		end
+		fighter.last = tick :: DuelNet.Tick
+		table.insert(fighter.plan, { seq = seq, tick = tick :: DuelNet.Tick, hold = sampleHold, throwHold = throwHold, stale = neutral })
 		fighter.nextSeq = seq + 1
 		fighter.budget -= 1
 	end
+end
+
+-- The fighter's hit boxes now (cached until it steps).
+function DuelSession.bodyBoxes(self: Session, slot: number): { Strike.Box }
+	local fighter = self.slots[slot]
+	if fighter == nil then
+		return {}
+	end
+	local cached = fighter.bodyBoxes
+	if cached then
+		return cached
+	end
+	local state = fighter.controller:getState()
+	local pose = fighter.swing:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
+	local boxes = FighterBody.boxes(state, { posture = fighter.posture, swing = pose })
+	fighter.bodyBoxes = boxes
+	return boxes
+end
+
+type Due = { fighter: Fighter, entry: Planned, angle: number?, waist: Vector3, hit: Swing.Hit?, owner: { [Strike.Box]: number }? }
+
+-- (a) One fighter's step at one timestamp: movement, items and swing timing. No sweep.
+local function advance(self: Session, fighter: Fighter, entry: Planned): Due
+	local record = entry.tick
+	local seq = entry.seq
+	if entry.hold then
+		fighter.hold = entry.hold
+	end
+	DuelNet.apply(fighter.controller, record, STEP)
+	fighter.stepped += 1
+	fighter.bodyBoxes = nil
+	local state = fighter.controller:getState()
+	local hand = fighter.hand
+	local swing = fighter.swing
+	local pendingBefore = hand.mode ~= "Idle"
+	-- Items: decided once, here, from the record (a fall drops the held item, a press picks up or throws). A swing under
+	-- way refuses a power press.
+	local event = self.items:applyRecord(fighter.slot, hand, record, state, fighter.hold, STEP, entry.throwHold, swing:busy())
+	if event == "picked" then
+		fighter.hold = nil
+	end
+	local onFeet = DuelItems.onFeet(state.mode)
+	-- The sword: the record's aim, then its edges, then the swing's own time (a fall or a lost item cancels it).
+	local item = if hand.held ~= 0 then self.items:itemAt(hand.held) else nil
+	local heldId: string? = if item ~= nil and item.status == "Held" then item.id else nil
+	swing:setAim(DuelNet.aimOf(record), DuelNet.pitchOf(record))
+	-- A pending throw has priority over a cut: the left press starts a swing only with no throw pending before or after
+	-- this record's power edges, and none thrown by it.
+	if DuelNet.primaryDown(record) and onFeet and not pendingBefore and hand.mode == "Idle" and event ~= "thrown" then
+		swing:begin(item)
+	end
+	if DuelNet.primaryUp(record) then
+		swing:release()
+	end
+	if DuelNet.swingCancel(record) then
+		swing:cancel("cancelled")
+	elseif entry.stale and swing.phase == "Held" then
+		swing:cancel("input lost") -- the release may never come: a neutral step stands in for a missing record
+	end
+	local angle = Swing.advance(swing, STEP, heldId, onFeet)
+	-- The posture follows the aim while on its feet and resets when the body is getting up (frozen while fallen).
+	if onFeet then
+		local aim = DuelNet.aimOf(record)
+		local aimYaw = math.atan2(-aim.X, -aim.Z)
+		local facingYaw = math.atan2(-state.facing.X, -state.facing.Z)
+		Posture.step(fighter.posture, aimYaw - facingYaw, DuelNet.pitchOf(record), state.stumbleBlend, STEP)
+	elseif state.mode == "GettingUp" then
+		Posture.reset(fighter.posture)
+	end
+	local mode = DuelNet.modeCode(state.mode)
+	fighter.history[seq % Duel.History + 1] = { seq = seq, position = state.position, mode = mode }
+	local check = fighter.checks[seq]
+	if check then
+		fighter.checks[seq] = nil
+		fighter.checkCount -= 1
+		judge(fighter, check, state.position, mode)
+	end
+	return {
+		fighter = fighter,
+		entry = entry,
+		angle = angle,
+		waist = Swing.waist(state.position, state.crouch, state.stumbleBlend),
+		hit = nil,
+		owner = nil,
+	}
+end
+
+-- (b) to (d) for the fighters due at one timestamp.
+local function contacts(self: Session, due: { Due }, time: number)
+	local snapshot: { [number]: { Strike.Box } } = {}
+	for slot = 1, #self.spawns do
+		if self.slots[slot] then
+			snapshot[slot] = self:bodyBoxes(slot)
+		end
+	end
+	-- Every fighter due now records the boxes it has after this step; a sweep reads each other fighter's boxes as they
+	-- were at the sweep's timestamp (its latest snapshot at or before it, else its oldest, else its newest boxes).
+	local keep = math.ceil(Duel.MaxLead * RATE) * 2 + 4
+	for _, entry in due do
+		local history = entry.fighter.boxHistory
+		table.insert(history, { time = time, boxes = snapshot[entry.fighter.slot] })
+		if #history > keep then
+			table.remove(history, 1)
+		end
+	end
+	local function boxesAt(slot: number): { Strike.Box }
+		local history = self.slots[slot].boxHistory
+		local best: { Strike.Box }? = nil
+		local bestTime = -math.huge
+		for _, entry in history do
+			if entry.time <= time + 1e-9 and entry.time >= bestTime then
+				best, bestTime = entry.boxes, entry.time
+			end
+		end
+		if best == nil and #history > 0 then
+			local oldest = history[1]
+			for _, entry in history do
+				if entry.time < oldest.time then
+					oldest = entry
+				end
+			end
+			best = oldest.boxes
+		end
+		return best or snapshot[slot]
+	end
+	for _, entry in due do
+		local angle = entry.angle
+		if angle ~= nil then
+			local boxes: { Strike.Box } = table.clone(self.arena)
+			local owner: { [Strike.Box]: number } = {}
+			for slot in snapshot do
+				if slot ~= entry.fighter.slot then
+					for _, box in boxesAt(slot) do
+						table.insert(boxes, box)
+						owner[box] = slot
+					end
+				end
+			end
+			local scene: Strike.Scene = { boxes = boxes, target = nil, removed = {} }
+			entry.owner = owner
+			entry.hit = Swing.sweep(entry.fighter.swing, scene, angle, entry.waist)
+		end
+	end
+	for _, entry in due do
+		local angle = entry.angle
+		if angle ~= nil then
+			local fighter = entry.fighter
+			local hit = entry.hit
+			Swing.resolve(fighter.swing, angle, hit, true)
+			fighter.bodyBoxes = nil
+			if hit ~= nil then
+				local target = if hit.region ~= nil and entry.owner ~= nil then (entry.owner[hit.box] or 0) else 0
+				local cue: DuelNet.HitCue = {
+					serial = hit.serial,
+					swing = hit.swing,
+					target = target,
+					region = hit.region,
+					part = hit.part,
+					result = hit.result,
+					cut = hit.cut,
+					point = hit.point,
+				}
+				fighter.lastHit = cue
+				table.insert(self.hits, {
+					attacker = fighter.slot,
+					seq = entry.entry.seq,
+					update = self.stepCount,
+					time = time,
+					serial = cue.serial,
+					swing = cue.swing,
+					target = cue.target,
+					region = cue.region,
+					part = cue.part,
+					result = cue.result,
+					cut = cue.cut,
+					point = cue.point,
+				})
+				if #self.hits > Duel.HitLog then
+					table.remove(self.hits, 1)
+				end
+			end
+		end
+	end
+end
+
+-- A correction, when one is due and rate-allowed, after the fighter's steps.
+local function correct(self: Session, fighter: Fighter)
 	if fighter.needsCorrection and self.time - fighter.lastCorrection >= Duel.CorrectionInterval - 1e-9 then
 		-- Continue when the client has sent records past the newest stepped one (it is ahead); otherwise rebase.
 		newGeneration(self, fighter, fighter.maxReceived < fighter.nextSeq - 1)
@@ -523,16 +763,40 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 	end
 end
 
--- Advance server time by dt (any length: each fighter steps in fixed steps as its records allow).
+-- Advance server time by dt (any length: each fighter steps in fixed steps as its records allow). See the header for the
+-- order: every step gets a timestamp, and steps at one timestamp resolve contact together.
 function DuelSession.step(self: Session, dt: number)
 	self.time += dt
 	self.stepCount += 1
 	local count = #self.spawns
+	-- Rotation order: only the pickup race of two presses in one step depends on it.
+	local order: { Fighter } = {}
 	for offset = 0, count - 1 do
 		local fighter = self.slots[(offset + self.stepCount) % count + 1]
 		if fighter then
-			stepFighter(self, fighter, dt)
+			table.insert(order, fighter)
+			plan(self, fighter, dt)
 		end
+	end
+	local earliest = 0 -- offsets are j - n: the newest step of each fighter is at offset 0
+	for _, fighter in order do
+		earliest = math.min(earliest, 1 - #fighter.plan)
+	end
+	for offset = earliest, 0 do
+		local due: { Due } = {}
+		for _, fighter in order do
+			local entry = fighter.plan[#fighter.plan + offset]
+			if entry ~= nil and #fighter.plan + offset >= 1 then
+				table.insert(due, advance(self, fighter, entry))
+			end
+		end
+		if #due > 0 then
+			contacts(self, due, self.time + offset * STEP)
+		end
+	end
+	for _, fighter in order do
+		table.clear(fighter.plan)
+		correct(self, fighter)
 	end
 	-- Items in flight move after the fighters, in fixed steps.
 	self.itemTime += dt
@@ -567,6 +831,8 @@ function DuelSession.poseSources(self: Session): { DuelNet.PoseSource }
 				pitch = aim.pitch,
 				state = fighter.controller:getState(),
 				hand = DuelItems.copyHand(fighter.hand),
+				swing = fighter.swing:capture(),
+				lastHit = fighter.lastHit,
 			})
 		end
 	end
