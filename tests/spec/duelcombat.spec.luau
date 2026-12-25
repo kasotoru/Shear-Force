@@ -569,7 +569,7 @@ end
 -- while a verdict is still pending (a provisional cue) or before the hit log has the matching event.
 type Watched = { rig: Rig, cues: number, early: number, last: DuelNet.HitCue? }
 
-local function watched(rig: Rig, slot: number?, pauseAt: number?, pauseFor: number?): Watched
+local function cueWatcher(rig: Rig): (Watched, () -> ())
 	local w: Watched = { rig = rig, cues = 0, early = 0, last = nil }
 	local seen = 0
 	local function sample()
@@ -586,6 +586,11 @@ local function watched(rig: Rig, slot: number?, pauseAt: number?, pauseFor: numb
 			w.early += 1
 		end
 	end
+	return w, sample
+end
+
+local function watched(rig: Rig, slot: number?, pauseAt: number?, pauseFor: number?): Watched
+	local w, sample = cueWatcher(rig)
 	if slot then
 		runWithBurst(rig, 70, slot, pauseAt :: number, pauseFor :: number, sample)
 	else
@@ -650,9 +655,7 @@ T.test("duelcombat: a late defender gets the contact smooth delivery gives (targ
 	end
 end)
 
--- Pass 4 Phase A follow-up, split catch-up. false: assert today's KNOWN GAP (a split differs from smooth delivery).
--- true (Phase 2): a split must match smooth delivery.
-local REQUIRE_SPLIT_DEFENDER_MATCH = false
+-- Pass 4 Phase A follow-up, split catch-up: a defender's catch-up split across updates must match smooth delivery.
 
 type Stepped = { frame: number, time: number, stepCount: number, from: number, to: number } -- defender records stepped in a frame
 
@@ -666,7 +669,8 @@ local function runWithSplit(
 	pauseAt: number,
 	pauseFor: number,
 	sizes: { number },
-	resend: { atK: number, count: number }?
+	resend: { atK: number, count: number }?,
+	onFrame: (() -> ())?
 ): { Stepped }
 	local p = rig.pilots[slot]
 	local steps: { Stepped } = {}
@@ -689,6 +693,9 @@ local function runWithSplit(
 		rig.session:step(FRAME)
 		rig.session:drain()
 		rig.frames += 1
+		if onFrame then
+			onFrame()
+		end
 		if fi.nextSeq ~= before then
 			table.insert(
 				steps,
@@ -726,7 +733,7 @@ local function splitLine(label: string, rig: Rig, reference: DuelSession.HitEven
 	)
 end
 
-T.test("duelcombat: a defender's catch-up split across updates (characterization)", function()
+T.test("duelcombat: a defender's catch-up split across updates matches smooth delivery", function()
 	local smooth = movingRig()
 	local smoothSteps = runWithSplit(smooth, 70, 2, 100, 0, {}) -- never paused
 	local reference = smooth.session.hits[1]
@@ -751,7 +758,8 @@ T.test("duelcombat: a defender's catch-up split across updates (characterization
 	}
 	for _, spec in runs do
 		local rig = movingRig()
-		local steps = runWithSplit(rig, 70, 2, 24, 9, spec.sizes, spec.resend)
+		local w, sample = cueWatcher(rig)
+		local steps = runWithSplit(rig, 70, 2, 24, 9, spec.sizes, spec.resend, sample)
 		T.check(rig.pilots[2].seq == 140, spec.label .. ": defender ends at record " .. rig.pilots[2].seq)
 		local hit = rig.session.hits[1]
 		T.note(splitLine(spec.label, rig, reference))
@@ -760,24 +768,47 @@ T.test("duelcombat: a defender's catch-up split across updates (characterization
 		if hit == nil then
 			continue
 		end
-		local same = hit.target == reference.target
-			and tostring(hit.region) == tostring(reference.region)
-			and hit.result == reference.result
-			and hit.cut == reference.cut
-			and hit.seq == reference.seq
-			and (hit.point - reference.point).Magnitude < 1e-3
-		if REQUIRE_SPLIT_DEFENDER_MATCH then
-			T.check(same, spec.label .. ": matches smooth: " .. describe(hit) .. " vs " .. describe(reference))
-		elseif spec.resend == nil then
-			-- Known gap today: the split differs from smooth delivery.
-			local differs = hit.target ~= reference.target
-				or tostring(hit.region) ~= tostring(reference.region)
-				or hit.result ~= reference.result
-				or hit.seq ~= reference.seq
-				or (hit.point - reference.point).Magnitude >= 1e-3
-			T.check(differs, spec.label .. ": KNOWN GAP expected (differs from smooth), got " .. describe(hit))
-		end
+		local x: any = hit
+		local ref: any = reference
+		T.check(hit.target == reference.target, spec.label .. ": same target as smooth: " .. describe(hit))
+		T.check(tostring(hit.region) == tostring(reference.region), spec.label .. ": same region as smooth: " .. describe(hit))
+		T.check(hit.result == reference.result, spec.label .. ": same clean/glance result as smooth: " .. describe(hit))
+		T.check(hit.cut == reference.cut, spec.label .. ": same cut as smooth: " .. hit.cut)
+		T.check(hit.seq == reference.seq, spec.label .. ": same attacker record as smooth: " .. hit.seq .. " vs " .. reference.seq)
+		T.check(
+			(hit.point - reference.point).Magnitude < 1e-3,
+			spec.label .. ": contact point within 0.001 studs of smooth: " .. describe(hit)
+		)
+		T.check(
+			x.poseSeq == ref.poseSeq,
+			spec.label .. ": selected defender record matches smooth: " .. tostring(x.poseSeq) .. " vs " .. tostring(ref.poseSeq)
+		)
+		T.check(
+			x.poseTime ~= nil and ref.poseTime ~= nil and math.abs(x.poseTime - ref.poseTime) < 1e-9,
+			spec.label .. ": judged on the same pose time as smooth: " .. tostring(x.poseTime) .. " vs " .. tostring(ref.poseTime)
+		)
+		T.check(w.cues == 1, spec.label .. ": one cue per cut, got " .. w.cues)
+		T.check(w.early == 0, spec.label .. ": no provisional cue, got " .. w.early)
+		T.check(
+			(rig.session :: any).timelineBreaks == 0,
+			spec.label .. ": no forced timeline re-anchor, got " .. tostring((rig.session :: any).timelineBreaks)
+		)
 	end
+end)
+
+T.test("duelcombat: a defender that starts sending late, then catches up in a split, still gets one contact and no early cue", function()
+	-- The defender is silent for the first 6 frames, then 2 + 14 records, then steady: a different start than the attacker.
+	local rig = movingRig()
+	local w, sample = cueWatcher(rig)
+	runWithSplit(rig, 70, 2, 1, 6, { 2, 14 }, nil, sample)
+	T.check(#rig.session.hits == 1, "late-start split: exactly one hit per swing, got " .. #rig.session.hits)
+	T.check(w.cues == 1, "late-start split: exactly one cue, got " .. w.cues)
+	T.check(
+		(rig.session :: any).timelineBreaks == 0,
+		"late-start split: no forced timeline re-anchor, got " .. tostring((rig.session :: any).timelineBreaks)
+	)
+	T.check(w.early == 0, "late-start split: no provisional cue, got " .. w.early)
+	T.check(pendingOf(rig, 1) == 0, "late-start split: nothing left pending")
 end)
 
 T.test("duelcombat: a sweep is never judged on the defender's pose one step earlier", function()

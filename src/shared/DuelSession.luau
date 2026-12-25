@@ -42,29 +42,36 @@
 -- pending, else starts a sword swing (Swing.begin); a release lets a tap cut quick or a hold cut committed; a cancel edge
 -- drops a drawn swing. Each fighter owns a Swing; its aim is the record's, its timing runs once per stepped record.
 --
--- Simulation time and contact. An update may step a fighter several records (it catches up a queue). Each stepped
--- record gets a server timestamp: a fighter's j-th of n steps in one update is at `time - (n - j) * STEP`, so every
--- fighter's newest step is at `time` and two fighters' steps at the same offset from it are simultaneous. Steps are
--- processed in timestamp order, and for each timestamp:
---   (a) every fighter due at that time steps movement, items and swing timing (no sweep);
+-- Simulation time and contact. Every fighter steps on one shared integer tick timeline (tick * STEP seconds). A fighter's
+-- stamp is fixed by its record number: record `seq` is at tick `seq + tickOffset`, whatever batches its records arrive in
+-- (a neutral step stamps like a real one). The offset is set once, at the fighter's first step after it joins or is
+-- rebased: that update's j-th of n steps lands at (the session's current tick) - (n - j), so fighters that start at
+-- different times simply have different offsets. It is never recomputed from later batch sizes. A step is never stamped
+-- after the current tick (it stays queued), and stamps are contiguous. The one exception is time the bank clamp throws away
+-- (Duel.MaxLead): the offset moves forward by those whole ticks, a declared gap that counts as filed with the fighter's
+-- previous snapshot. In each update the planned steps of all fighters are processed in tick order, and for each tick:
+--   (a) every fighter due at that tick steps movement, items and swing timing (no sweep);
 --   (b) one snapshot of every fighter's six hit regions (FighterBody) is taken, and each fighter due now files its snapshot
---       under this timestamp (a bounded ring per fighter, cleared on a rebase); then pending sweeps are resolved (below);
+--       under this tick (a bounded ring per fighter, cleared on a rebase), advancing its `coveredTick`; then pending sweeps
+--       whose targets are covered (or departed) are resolved, never by deadline;
 --   (c) each due swing in its active window sweeps its blade from the previous pose to the new one against the arena
---       boxes and the OTHER fighters' boxes as they were at this timestamp (the latest snapshot at or before it)
+--       boxes and the OTHER fighters' boxes as they were at this tick (the latest snapshot at or before it)
 --       (Strike.firstContact: the nearest contact in time wins, so an arm in front of the torso or a crate edge
 --       intercepts it);
 --   (d) every sweep's contact is applied after all sweeps (a swing ends with its first contact), then logged.
--- A sweep at time t is judged at once only when every opponent is covered at t: its newest filed snapshot is at t or later
--- (a snapshot at t - STEP never counts: the opponent may be catching up and file t later in the same update), or it is
--- holding, not started, or absent. Otherwise the sweep waits in the attacker's pending queue (at most DuelSession.MaxPending;
--- the oldest is forced out on overflow) and the swing keeps advancing provisionally with no cue and no hit counted. Pending
--- sweeps resolve oldest first, each against the arena and the opponents' snapshots for ITS time, once every opponent is
--- covered at it, or at the deadline (`contactDeadline`, default StaleTime + 2 steps; then against the snapshots as filed).
--- The first sweep with a contact is the swing's one final result: its cue and `hits` event are published (HitEvent.verdict
--- says how it was decided), the swing is set as an immediate hit would have left it by now, and the swing's other pending
--- sweeps are dropped. A target that left or was replaced is dropped from the test (a cue never names a newcomer); a target's
--- rebase resolves everything aimed at it before its snapshots are cleared; an attacker that leaves loses its queue; a new
--- swing reaching Active first resolves the old queue. Movement, items and throws never wait on a verdict.
+-- A sweep at tick t is judged at once only when every opponent is covered at t: its `coveredTick` (the last tick whose pose
+-- is final: advanced only by filing the next contiguous tick or by a declared gap, so a later snapshot never covers an
+-- undeclared gap) is t or later, or it is holding, not started, or absent. Otherwise the sweep waits in the attacker's pending
+-- queue (at most DuelSession.MaxPending; the oldest is forced out on overflow) and the swing keeps advancing provisionally
+-- with no cue and no hit counted. Pending sweeps resolve oldest first, each against the arena and the opponents' snapshots
+-- for ITS tick, as soon as every opponent is covered at it. Only after every tick of the update has been processed does the
+-- bounded fallback run: a sweep older than `contactDeadline` (default StaleTime + 2 steps) is judged against the snapshots as
+-- filed. The first sweep with a contact is the swing's one final result: its cue and `hits` event are published
+-- (HitEvent.verdict says how it was decided; poseSeq is the opponent record whose snapshot was used), the swing is set as an
+-- immediate hit would have left it by now, and the swing's other pending sweeps are dropped. A target that left or was
+-- replaced is dropped from the test (a cue never names a newcomer); a target's rebase resolves everything aimed at it before
+-- its snapshots are cleared; an attacker that leaves loses its queue; a new swing reaching Active first resolves the old
+-- queue. Movement, items and throws never wait on a verdict.
 -- Nothing in (c) depends on which fighter was stepped first, so mirroring the inputs across the slots mirrors the
 -- outcome. (Only the pickup race of two presses in one step still uses the alternating order of the Phase 2 rule.)
 
@@ -93,7 +100,7 @@ export type Spawn = { position: Vector3, facing: Vector3 }
 export type HistoryEntry = { seq: number, position: Vector3, mode: number }
 
 -- One stepped record, planned before it is simulated (see DuelSession.step).
-type Planned = { seq: number, tick: DuelNet.Tick, hold: DuelItems.Hold?, throwHold: DuelItems.Hold?, stale: boolean }
+type Planned = { seq: number, stamp: number, tick: DuelNet.Tick, hold: DuelItems.Hold?, throwHold: DuelItems.Hold?, stale: boolean }
 
 -- One sword contact, appended to Session.hits (Phase 3): the HitCue fields plus who and when. `time` is the simulation
 -- timestamp of the contact's step, `seq` the attacker's record, `update` the DuelSession.step call.
@@ -121,6 +128,7 @@ export type HitEvent = {
 export type Pending = {
 	seq: number,
 	t: number,
+	tick: number, -- the integer simulation tick of t
 	request: Swing.Sweep,
 	swing: number,
 	activeTime: number, -- the swing's Active time at the sweep
@@ -161,7 +169,12 @@ export type Fighter = {
 	pending: { Pending }, -- sweeps awaiting a verdict, oldest first (bounded by DuelSession.MaxPending)
 	plan: { Planned },
 	bodyBoxes: { Strike.Box }?, -- cached hit boxes, cleared whenever the fighter steps
-	boxHistory: { { time: number, seq: number, boxes: { Strike.Box } } }, -- the boxes after each step by simulation timestamp (bounded; cleared on a rebase)
+	boxHistory: { { time: number, tick: number, seq: number, boxes: { Strike.Box } } }, -- the boxes after each step by simulation timestamp (bounded; cleared on a rebase)
+	tickOffset: number?, -- record seq is stamped at tick seq + tickOffset (nil until its first step, and after a rebase)
+	lastTick: number?, -- the stamp of its newest planned step
+	gap: number, -- ticks declared skipped (bank clamp) since lastTick
+	discard: number, -- fraction of a step thrown away by the bank clamp, not yet whole
+	coveredTick: number, -- the last tick whose pose is final (filed, or declared skipped)
 	hold: DuelItems.Hold?, -- the last valid hand report, in the body frame (cleared when it picks an item up)
 	-- Counters for F3 and the specs.
 	stepped: number,
@@ -205,6 +218,7 @@ export type Session = typeof(setmetatable(
 		hits: { HitEvent }, -- every sword contact in order (the oldest are dropped past Tuning.Duel.HitLog)
 		itemTime: number, -- fixed steps owed to the items in flight
 		stepCount: number,
+		timelineBreaks: number, -- re-anchors forced by a non-contiguous stamp (diagnostic; expected 0)
 		generationFloor: number, -- the lowest generation the next new fighter starts at (above every earlier one)
 	},
 	DuelSession
@@ -237,6 +251,7 @@ function DuelSession.new(world: World.World, spawns: { Spawn }, available: { str
 		hits = {},
 		itemTime = 0,
 		stepCount = 0,
+		timelineBreaks = 0, -- steps that broke the contiguous stamp rule and were re-anchored (diagnostic; expected 0)
 		generationFloor = 0,
 	}, DuelSession)
 end
@@ -286,17 +301,13 @@ local function boxesAt(self: Session, slot: number, t: number, fallback: { Strik
 	return fallback or self:bodyBoxes(slot), t, nil
 end
 
--- Whether every recorded opponent is covered at time t: it is holding or not started (it files nothing), or its newest
--- snapshot is at t or later. A snapshot before t never covers it, however close: its pose for t may still be coming.
+-- Whether every recorded opponent is covered at tick t: it is holding or not started (it files nothing), or its coveredTick
+-- has reached t. A newer snapshot alone never covers t: the ticks between may still be coming.
 local function covered(targets: { { slot: number, fighter: Fighter } }, t: number): boolean
 	for _, target in targets do
 		local fighter = target.fighter
-		if fighter.started and not fighter.holding then
-			local history = fighter.boxHistory
-			local newest = history[#history]
-			if newest == nil or newest.time < t - 1e-9 then
-				return false
-			end
+		if fighter.started and not fighter.holding and fighter.coveredTick < t then
+			return false
 		end
 	end
 	return true
@@ -388,7 +399,7 @@ end
 
 -- Resolve the attacker's queue oldest first until it is empty, `stop` says to wait, or a contact decides the swing.
 -- `forceVerdict` resolves everything regardless ("departed" still wins when a target left).
-local function drain(self: Session, attacker: Fighter, forceVerdict: string?)
+local function drain(self: Session, attacker: Fighter, forceVerdict: string?, deadlines: boolean)
 	local queue = attacker.pending
 	while #queue > 0 do
 		local entry = queue[1]
@@ -403,9 +414,9 @@ local function drain(self: Session, attacker: Fighter, forceVerdict: string?)
 			verdict = "departed"
 		elseif forceVerdict ~= nil then
 			verdict = forceVerdict
-		elseif covered(entry.targets, entry.t) then
+		elseif covered(entry.targets, entry.tick) then
 			verdict = "deferred"
-		elseif self.time >= entry.t + self.contactDeadline - 1e-9 then
+		elseif deadlines and self.time >= entry.t + self.contactDeadline - 1e-9 then
 			verdict = "deadline"
 		else
 			return
@@ -417,12 +428,12 @@ local function drain(self: Session, attacker: Fighter, forceVerdict: string?)
 	end
 end
 
--- Resolve every attacker's ready queue (covered, past its deadline, or aimed at a departed target).
-local function resolvePending(self: Session)
+-- Resolve every attacker's ready queue (covered, aimed at a departed target, and with `deadlines` also past its deadline).
+local function resolvePending(self: Session, deadlines: boolean)
 	for slot = 1, #self.spawns do
 		local attacker = self.slots[slot]
 		if attacker and #attacker.pending > 0 then
-			drain(self, attacker, nil)
+			drain(self, attacker, nil, deadlines)
 		end
 	end
 end
@@ -493,6 +504,11 @@ local function newGeneration(self: Session, fighter: Fighter, rebase: boolean)
 		clearQueue(fighter)
 		resolveAimedAt(self, fighter) -- sweeps aimed at it are decided on the boxes it had, before they are cleared
 		table.clear(fighter.boxHistory) -- boxes from before the correction are never used after it
+		fighter.tickOffset = nil -- its next step anchors a new timeline
+		fighter.lastTick = nil
+		fighter.gap = 0
+		fighter.discard = 0
+		fighter.coveredTick = -math.huge
 		fighter.maxReceived = fighter.correctionSeq
 	end
 end
@@ -578,6 +594,11 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		plan = {},
 		bodyBoxes = nil,
 		boxHistory = {},
+		tickOffset = nil,
+		lastTick = nil,
+		gap = 0,
+		discard = 0,
+		coveredTick = -math.huge,
 		hold = nil,
 		stepped = 0,
 		staleSteps = 0,
@@ -635,7 +656,7 @@ function DuelSession.leave(self: Session, id: number): number?
 	self.slots[slot] = nil
 	clearQueue(fighter)
 	table.clear(fighter.pending) -- its unresolved sweeps go with it
-	resolvePending(self) -- sweeps aimed at it end now, on the arena only, before a newcomer takes the slot
+	resolvePending(self, true) -- sweeps aimed at it end now, on the arena only, before a newcomer takes the slot
 	-- A held item leaves the hand once, from the last valid hold pose, with the fighter's last velocity.
 	self.items:drop(fighter.hand, fighter.controller:getState(), fighter.hold)
 	self.generationFloor = math.max(self.generationFloor, fighter.generation + 1)
@@ -770,7 +791,7 @@ end
 
 -- Plan the fighter's steps for this update: which records it steps, in order (it banks Simulation.StepRate steps per
 -- second and a step needs a record, or a neutral one once the client is stale). Nothing is simulated yet.
-local function plan(self: Session, fighter: Fighter, dt: number)
+local function plan(self: Session, fighter: Fighter, dt: number, now: number)
 	table.clear(fighter.plan)
 	fighter.tokens = math.min(Duel.MaxPacketsPerSecond, fighter.tokens + dt * Duel.MaxPacketsPerSecond)
 	if not fighter.started then
@@ -785,9 +806,24 @@ local function plan(self: Session, fighter: Fighter, dt: number)
 		end
 		fighter.holding = false -- no answer: the client is unavailable again, neutral steps resume
 	end
-	fighter.budget = math.min(fighter.budget + dt * RATE, Duel.MaxLead * RATE)
+	local banked = fighter.budget + dt * RATE
+	fighter.budget = math.min(banked, Duel.MaxLead * RATE)
+	if fighter.tickOffset ~= nil and banked > fighter.budget then
+		-- Time the clamp throws away is a declared gap: whole ticks move the offset on and count as filed.
+		fighter.discard += banked - fighter.budget
+		local whole = math.floor(fighter.discard + 1e-9)
+		if whole > 0 then
+			fighter.discard -= whole
+			fighter.tickOffset += whole
+			fighter.gap += whole
+			fighter.coveredTick = math.min(fighter.coveredTick + whole, now)
+		end
+	end
 	while fighter.budget >= 1 - 1e-9 do
 		local seq = fighter.nextSeq
+		if fighter.tickOffset ~= nil and seq + fighter.tickOffset > now then
+			break -- never stamped in the future: stays queued
+		end
 		local tick = fighter.queue[seq]
 		local sampleHold: DuelItems.Hold? = nil
 		local throwHold: DuelItems.Hold? = nil
@@ -816,9 +852,36 @@ local function plan(self: Session, fighter: Fighter, dt: number)
 			break
 		end
 		fighter.last = tick :: DuelNet.Tick
-		table.insert(fighter.plan, { seq = seq, tick = tick :: DuelNet.Tick, hold = sampleHold, throwHold = throwHold, stale = neutral })
+		table.insert(
+			fighter.plan,
+			{ seq = seq, stamp = 0, tick = tick :: DuelNet.Tick, hold = sampleHold, throwHold = throwHold, stale = neutral }
+		)
 		fighter.nextSeq = seq + 1
 		fighter.budget -= 1
+	end
+	local steps = #fighter.plan
+	if steps > 0 then
+		-- The anchor (first step, or first after a rebase): this update's j-th of n steps lands at now - (n - j).
+		-- Fixed until a rebase.
+		local offset: number = fighter.tickOffset or (now - (steps - 1) - fighter.plan[1].seq)
+		fighter.tickOffset = offset
+		for _, entry in fighter.plan do
+			entry.stamp = entry.seq + offset
+		end
+		local last = fighter.lastTick
+		if last ~= nil and fighter.plan[1].stamp ~= last + 1 + fighter.gap then
+			-- Never expected. Recover instead of failing the whole session's step: re-anchor onto the contiguous tick
+			-- (never earlier than the last filed one) and count it so a spec can assert it stays 0.
+			local expected = last + 1 + fighter.gap
+			offset = expected - fighter.plan[1].seq
+			fighter.tickOffset = offset
+			for _, entry in fighter.plan do
+				entry.stamp = entry.seq + offset
+			end
+			self.timelineBreaks += 1
+		end
+		fighter.lastTick = fighter.plan[steps].stamp
+		fighter.gap = 0
 	end
 end
 
@@ -891,7 +954,7 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 	end
 	local angle = Swing.advance(swing, STEP, heldId, onFeet)
 	if swing.phase == "Active" and #fighter.pending > 0 and fighter.pending[1].swing ~= swing.swings then
-		drain(self, fighter, "deadline") -- a new swing starts: the old one's verdicts come first
+		drain(self, fighter, "deadline", true) -- a new swing starts: the old one's verdicts come first
 	end
 	-- The posture follows the aim while on its feet and resets when the body is getting up (frozen while fallen).
 	if onFeet then
@@ -924,7 +987,8 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 end
 
 -- (b) to (d) for the fighters due at one timestamp.
-local function contacts(self: Session, due: { Due }, time: number)
+local function contacts(self: Session, due: { Due }, tick: number)
+	local time = tick * STEP
 	local snapshot: { [number]: { Strike.Box } } = {}
 	for slot = 1, #self.spawns do
 		if self.slots[slot] then
@@ -936,12 +1000,13 @@ local function contacts(self: Session, due: { Due }, time: number)
 	local keep = math.ceil(Duel.MaxLead * RATE) * 2 + 4
 	for _, entry in due do
 		local history = entry.fighter.boxHistory
-		table.insert(history, { time = time, seq = entry.entry.seq, boxes = snapshot[entry.fighter.slot] })
+		table.insert(history, { time = time, tick = tick, seq = entry.entry.seq, boxes = snapshot[entry.fighter.slot] })
+		entry.fighter.coveredTick = tick
 		if #history > keep then
 			table.remove(history, 1)
 		end
 	end
-	resolvePending(self)
+	resolvePending(self, false) -- covered or departed only: a deadline waits until every tick of the update is processed
 	-- A swing settled by a verdict resolved just above (a pending sweep with a contact) is already in Recovery: this step's
 	-- sweep lies after its contact, so it is not made.
 	for _, entry in due do
@@ -959,7 +1024,7 @@ local function contacts(self: Session, due: { Due }, time: number)
 					table.insert(targets, { slot = slot, fighter = self.slots[slot] })
 				end
 			end
-			if #fighter.pending == 0 and covered(targets, time) then
+			if #fighter.pending == 0 and covered(targets, tick) then
 				-- Every opponent has filed this timestamp (or cannot): judge now, from each opponent's snapshot at it.
 				local boxes: { Strike.Box } = table.clone(self.arena)
 				local owner: { [Strike.Box]: number } = {}
@@ -987,6 +1052,7 @@ local function contacts(self: Session, due: { Due }, time: number)
 				enqueue(self, fighter, {
 					seq = entry.entry.seq,
 					t = time,
+					tick = tick,
 					request = request,
 					swing = request.swing,
 					activeTime = swing.time,
@@ -1038,32 +1104,37 @@ function DuelSession.step(self: Session, dt: number)
 	self.time += dt
 	self.stepCount += 1
 	local count = #self.spawns
+	local now = math.floor(self.time * RATE + 1e-6) -- the current simulation tick
 	-- Rotation order: only the pickup race of two presses in one step depends on it.
 	local order: { Fighter } = {}
 	for offset = 0, count - 1 do
 		local fighter = self.slots[(offset + self.stepCount) % count + 1]
 		if fighter then
 			table.insert(order, fighter)
-			plan(self, fighter, dt)
+			plan(self, fighter, dt, now)
 		end
 	end
-	local earliest = 0 -- offsets are j - n: the newest step of each fighter is at offset 0
+	local first, last = math.huge, -math.huge
 	for _, fighter in order do
-		earliest = math.min(earliest, 1 - #fighter.plan)
+		local steps = #fighter.plan
+		if steps > 0 then
+			first = math.min(first, fighter.plan[1].stamp)
+			last = math.max(last, fighter.plan[steps].stamp)
+		end
 	end
-	for offset = earliest, 0 do
+	for tick = first, last do
 		local due: { Due } = {}
 		for _, fighter in order do
-			local entry = fighter.plan[#fighter.plan + offset]
-			if entry ~= nil and #fighter.plan + offset >= 1 then
+			local entry = fighter.plan[1] and fighter.plan[tick - fighter.plan[1].stamp + 1]
+			if entry ~= nil then
 				table.insert(due, advance(self, fighter, entry))
 			end
 		end
 		if #due > 0 then
-			contacts(self, due, self.time + offset * STEP)
+			contacts(self, due, tick)
 		end
 	end
-	resolvePending(self) -- deadlines
+	resolvePending(self, true) -- the bounded fallback, after every eligible catch-up step
 	for _, fighter in order do
 		table.clear(fighter.plan)
 		correct(self, fighter)
