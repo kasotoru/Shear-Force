@@ -6,6 +6,39 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 **Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact) is checked offline; the Founder two-client check is pending.** Phases B (damage) and C (shove and dodge) have not started. Phases 3-4 have not started.
 
+### Phase A follow-up, Phase 1: late defender input changes the contact (on `f28af1d`)
+
+**Status: reproduced offline, and the policy is agreed. No gameplay source changed. Phase 2 (the fix) awaits Founder approval.**
+
+- **Reproduction.** The spec is `duelcombat: a late defender changes the contact today`. It uses `movingRig()`, the real input codec, and `runWithBurst(rig, 70, 2, 24, 9)`, which holds only the defender's records:
+  - Smooth: one Quick Torso glance at attacker record 62, point (-6.140, 7.149, -6.985), t 0.5167.
+  - Defender late 9 frames: one Quick **clean Head** hit at record **61**, point (-5.061, 7.216, -6.150), t 0.5083. That is **1.365 studs** from smooth.
+  - Defender stale 18 and 30 frames: the same as late 9. A both-fighter burst matches smooth exactly.
+  - The test is a characterization that stays green. `REQUIRE_LATE_DEFENDER_MATCH = false` turns it into the required match in Phase 2: same target, region, result and attack record, and a point within 1e-3.
+- **Trace (`src/shared/DuelSession.luau`).**
+  - `plan` steps the starved defender only when a record exists. Neutral steps wait for `StaleTime` (0.2 s), so its `boxHistory` freezes at t 0.3833.
+  - Each attacker sweep's `boxesAt` takes the latest entry at or before t. That entry falls 0.058 s, then 0.092 s, then 0.125 s behind, and the hit is final at record 61 (`Swing.resolve`, then `lastHit` is written).
+  - The late batch arrives two updates later. It is stamped with exactly the smooth-delivery timestamps and overwrites nothing. The data is right, but it arrives after the verdict.
+- **Agreed policy for Phase 2.**
+  - **Covered:** a defender is covered at t when its latest step is at or after t - STEP. A holding, unstarted, absent or reassigned defender always counts as covered.
+  - **Pending:** a sweep against an uncovered opponent is recorded, not judged. A pending contact publishes no cue, writes no `hits` entry and increments no `Swing.hits`. Its retained entries are {seq, t, angle and waist range}, about 150 B each, capped at the active steps (at most 32), with overflow force-resolving the oldest. `Swing.sweep` is split into a pure contact test.
+  - **Resolve:** in each timestamp pass, after the history insert, oldest first, stopping at the first uncovered entry. The earliest contact (the arena or the defender) wins, publishes one cue, and discards the rest.
+  - **Swing state:** there is no rewind. The attacker's swing is set to the state the decided hit gives (Recovery from the hit angle, advanced by the elapsed steps), and only if the same swing is still running.
+  - **Accepted approximations:**
+    - Until the verdict, the attacker's provisional swing stays busy, which can refuse a power press that smooth delivery would allow within about 0.22 s.
+    - In a trade, the other blade sees the provisional arm pose.
+  - **Deadline:** an entry force-resolves at `t + StaleTime + 2*STEP`, a wait of about 0.22 s, against the existing `boxesAt` fallback. A stale defender normally resolves sooner, once its neutral steps cover t.
+  - **Departures:**
+    - The attacker leaves or is reassigned: its pending entries are dropped.
+    - The target leaves or is reassigned: resolve at once against the arena only, so a cue never names a newcomer.
+    - A rebase of the defender: force-resolve before its history is cleared.
+    - A rebase of the attacker: keep the pending entries.
+    - A new swing reaching Active: the old pending entries resolve first.
+  - Movement, pickups and throws never wait. Both slots run the same code.
+- **Cue review.** Clients show `lastHit` once per serial. Publishing only final contacts keeps both clients on one cue per cut. A provisional cue that is later replaced would show twice, so the policy forbids one.
+- **Checks:** `python tools/run_tests.py --only duelcombat` and the full `python tools/run_tests.py` both pass (SCRIPT-RUNTIME).
+- **Founder check (2 min, pending):** in a normal two-client duel, land one cut on a moving opponent and confirm both windows show the same contact.
+
 ### Phase 3, Phase A: authoritative sword contact (built on `b195713`)
 
 **Status: checked offline. The Founder two-client check is pending.** No damage, shoves or dodges yet: a contact produces a hit event and cue only.

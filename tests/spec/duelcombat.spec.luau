@@ -516,6 +516,88 @@ T.test("duelcombat: a fighter catching up several queued records in one update g
 	T.check(hit ~= nil and outcomeOf(hit) == outcomeOf(reference) and hit.target == reference.target, "both caught up: " .. describe(hit))
 end)
 
+-- Pass 4 Phase A follow-up, Phase 1: characterise the defender-only delay (attacker smooth, defender's records held).
+-- Phase 2 sets this to true so the defender-late run must match smooth delivery.
+local REQUIRE_LATE_DEFENDER_MATCH = false
+
+local function contactLine(label: string, hit: DuelSession.HitEvent?, reference: DuelSession.HitEvent?): string
+	if hit == nil then
+		return label .. ": hits=0"
+	end
+	local gap = if reference then (hit.point - reference.point).Magnitude else 0
+	return string.format(
+		"%s: attacker record %d, target %d, region %s (%s), result %s, cut %s, point (%.3f, %.3f, %.3f), time %.4f, point gap vs smooth %.4f",
+		label,
+		hit.seq,
+		hit.target,
+		tostring(hit.region),
+		hit.part,
+		hit.result,
+		hit.cut,
+		hit.point.X,
+		hit.point.Y,
+		hit.point.Z,
+		hit.time,
+		gap
+	)
+end
+
+T.test("duelcombat: a late defender changes the contact today (characterization of the Phase A follow-up gap)", function()
+	local smooth = movingRig()
+	run(smooth, 70)
+	local reference = smooth.session.hits[1]
+	T.check(#smooth.session.hits == 1 and reference ~= nil, "setup: smooth delivery gives one hit")
+	T.note("duelcombat late-defender: hits=" .. #smooth.session.hits .. " " .. contactLine("smooth", reference, nil))
+
+	local late = movingRig()
+	runWithBurst(late, 70, 2, 24, 9) -- only the defender (slot 2) is held back; A's input stays smooth
+	local hit = late.session.hits[1]
+	T.check(#late.session.hits == 1 and hit ~= nil, "the delayed defender still gives exactly one result per swing")
+	T.note("duelcombat late-defender: hits=" .. #late.session.hits .. " " .. contactLine("defender late 9", hit, reference))
+
+	local differs = hit.target ~= reference.target
+		or tostring(hit.region) ~= tostring(reference.region)
+		or hit.result ~= reference.result
+		or hit.seq ~= reference.seq
+		or (hit.point - reference.point).Magnitude >= 1e-3
+	if REQUIRE_LATE_DEFENDER_MATCH then
+		T.check(hit.target == reference.target, "late defender: same target")
+		T.check(tostring(hit.region) == tostring(reference.region), "late defender: same region")
+		T.check(hit.result == reference.result, "late defender: same clean/glance result")
+		T.check(hit.seq == reference.seq, "late defender: same attacker record")
+		T.check((hit.point - reference.point).Magnitude < 1e-3, "late defender: same contact point")
+	else
+		T.check(
+			differs,
+			"KNOWN GAP (Pass 4 Phase A follow-up, Phase 1): late defender input changes the contact; Phase 2 flips this to require a match"
+		)
+	end
+
+	-- Baselines for Phase 2 (notes only): both fighters bursting, and the defender staying stale longer.
+	local both = movingRig()
+	for f = 1, 70 do
+		local burst = f == 33
+		for _, p in both.pilots do
+			if not (f >= 24 and f < 33) then
+				sendRecords(both, p, if burst then 2 * 10 else 2)
+			end
+		end
+		both.session:step(FRAME)
+		both.session:drain()
+	end
+	T.note("duelcombat late-defender: hits=" .. #both.session.hits .. " " .. contactLine("both burst", both.session.hits[1], reference))
+	for _, pauseFor in { 18, 30 } do
+		local stale = movingRig()
+		runWithBurst(stale, 70, 2, 24, pauseFor)
+		T.note(
+			"duelcombat late-defender: hits="
+				.. #stale.session.hits
+				.. " "
+				.. contactLine("defender stale " .. pauseFor, stale.session.hits[1], reference)
+		)
+	end
+end)
+
 T.test("duelcombat: mirrored setups in swapped slots give equivalent outcomes", function()
 	local function setups(): { { name: string, spawns: { DuelSession.Spawn }, pitch: number, held: number } }
 		return {
