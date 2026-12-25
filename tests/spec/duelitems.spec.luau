@@ -203,6 +203,16 @@ local function frame(h: Harness)
 				if own and own.hand.held ~= 0 then
 					packet.hand = client.hold
 				end
+				-- As the real client does: every batch that resends a throw record carries its captured launch sample.
+				if client.hold then
+					local throws: { DuelNet.ThrowSample } = {}
+					for index, tick in packet.ticks do
+						if DuelNet.throws(tick) and #throws < DuelNet.MaxThrowSamples then
+							table.insert(throws, { seq = packet.first + index - 1, hand = client.hold })
+						end
+					end
+					packet.throws = if #throws > 0 then throws else nil
+				end
 				table.insert(h.toServer, { at = h.t + delay(h), id = client.id, data = DuelNet.encodeInput(packet) })
 			end
 		end
@@ -1153,6 +1163,7 @@ local function holdShifted(dx: number): DuelNet.HandReport
 end
 
 local HOLD_A, HOLD_B, HOLD_C = holdShifted(-0.3), holdShifted(0.3), holdShifted(-1.5)
+local NEWEST_A, NEWEST_B = holdShifted(-0.9), holdShifted(0.9) -- the newest-record reports of two overlapping batches
 
 -- Records 1..THROW_AT: 1 pickup, 2 power down, THROW_AT-8 power up (Set at a charge above zero), THROW_AT throw. Two adjacent packets: the
 -- earlier records 1..9 sampled at HOLD_A, and the throw record alone sampled at HOLD_B.
@@ -1181,7 +1192,14 @@ local function packetsAB(generation: number?): (DuelNet.InputPacket, DuelNet.Inp
 	local ticks = throwTicks()
 	local g = generation or 0
 	local early = { first = 1, ticks = { table.unpack(ticks, 1, THROW_AT - 1) }, ack = g, hand = HOLD_A } :: DuelNet.InputPacket
-	local late = { first = THROW_AT, ticks = { ticks[THROW_AT] }, ack = g, hand = HOLD_B } :: DuelNet.InputPacket
+	-- The throw record carries its captured launch sample (packet.throws), as the client sends it.
+	local late = {
+		first = THROW_AT,
+		ticks = { ticks[THROW_AT] },
+		ack = g,
+		hand = HOLD_B,
+		throws = { { seq = THROW_AT, hand = HOLD_B } },
+	} :: DuelNet.InputPacket
 	return early, late
 end
 
@@ -1361,7 +1379,7 @@ T.test("duel items: a rejoin starts with no samples and an old fighter's sample 
 	T.check(not ok and next(fresh.samples) == nil, "ignored, no sample")
 	-- The new fighter throws from its own report only.
 	local ticks = throwTicks()
-	session:receive(1, { first = 1, ticks = ticks, ack = fresh.generation, hand = HOLD_C })
+	session:receive(1, { first = 1, ticks = ticks, ack = fresh.generation, hand = HOLD_C, throws = { { seq = THROW_AT, hand = HOLD_C } } })
 	stepFrames(session, FRAMES)
 	T.check(fresh.hand.held == 0 and session.items.thrown == 1, "the new fighter picked up and threw")
 	local launch = swordLaunch(session)
@@ -1371,6 +1389,413 @@ T.test("duel items: a rejoin starts with no samples and an old fighter's sample 
 	local charge = (probe:fighterOf(1) :: DuelSession.Fighter).hand.setCharge
 	local mine = DuelItems.throwLaunch(world, DEFS[SWORD], fresh.controller:getState(), HOLD_C, ticks[THROW_AT], charge)
 	T.check((launch.position - mine.position).Magnitude < 1e-9, "launched from the new fighter's own sample")
+end)
+
+-- ---------------------------------------------------------------------------------------------------------
+-- The captured launch sample (packet.throws) rides every batch that resends the throw record. Through the codec.
+
+local CAP = holdShifted(0.6) -- the sample the client captured when it created the throw record
+local EXTRA = 4 -- records after the throw in the stream
+
+local function streamTicks(): { DuelNet.Tick }
+	local ticks = throwTicks()
+	for _ = 1, EXTRA do
+		table.insert(ticks, act(nil))
+	end
+	return ticks
+end
+
+local function wire(packet: DuelNet.InputPacket): DuelNet.InputPacket
+	local decoded = DuelNet.decodeInput(DuelNet.encodeInput(packet))
+	assert(decoded ~= nil, "packet did not survive the codec")
+	return decoded
+end
+
+-- Records first..last of the stream, `hand` the sample at `last`, `sample` the captured throw sample (nil: none).
+local function slice(first: number, last: number, hand: DuelNet.HandReport?, sample: DuelNet.HandReport?): DuelNet.InputPacket
+	local ticks = streamTicks()
+	local throws: { DuelNet.ThrowSample }? = nil
+	if sample and first <= THROW_AT and THROW_AT <= last then
+		throws = { { seq = THROW_AT, hand = sample } }
+	end
+	return wire({ first = first, ticks = { table.unpack(ticks, first, last) }, ack = 0, hand = hand, throws = throws })
+end
+
+-- The records before the batches: 1..47, in two packets (no hand reports).
+local function prefix(session: DuelSession.Session)
+	session:receive(1, slice(1, 24, nil, nil))
+	session:receive(1, slice(25, 47, nil, nil))
+end
+
+-- Two overlapping batches that both resend the throw (58) before their newest records, with different newest samples.
+local function batchesAB(sample: DuelNet.HandReport?): (DuelNet.InputPacket, DuelNet.InputPacket)
+	return slice(48, THROW_AT + 2, NEWEST_A, sample), slice(THROW_AT - 6, THROW_AT + EXTRA, NEWEST_B, sample)
+end
+
+local function runOrder(send: (DuelSession.Session, DuelNet.InputPacket, DuelNet.InputPacket) -> ()): (any, DuelSession.Session)
+	local session = sessionTwo()
+	prefix(session)
+	local a, b = batchesAB(nil)
+	send(session, a, b)
+	stepFrames(session, FRAMES)
+	return swordLaunch(session), session
+end
+
+local function throwEnv(): (any, number)
+	local probe = sessionTwo()
+	probe:receive(1, { first = 1, ticks = { table.unpack(streamTicks(), 1, THROW_AT - 1) }, ack = 0 })
+	stepFrames(probe, FRAMES)
+	local f = probe:fighterOf(1) :: DuelSession.Fighter
+	return f.controller:getState(), f.hand.setCharge
+end
+
+T.test("duel items: the throw sample travels with the throw record through overlapping batches (codec)", function()
+	local state, charge = throwEnv()
+	T.check(charge > 0, "a real charge: " .. charge)
+	local tick = streamTicks()[THROW_AT]
+	local def = DEFS[SWORD]
+
+	-- The old rule: the sample came from whichever batch's newest record was taken first.
+	local oldAB = DuelItems.throwLaunch(world, def, state, NEWEST_A, tick, charge)
+	local oldBA = DuelItems.throwLaunch(world, def, state, NEWEST_B, tick, charge)
+	local beforeOrigin = (oldAB.position - oldBA.position).Magnitude
+	local beforeVelocity = (oldAB.velocity - oldBA.velocity).Magnitude
+	T.check(beforeOrigin > 0.5 and beforeVelocity > 0.5, "the old rule differs by order: " .. beforeOrigin .. " / " .. beforeVelocity)
+
+	-- Without entries (an old client): the batches' newest samples are not the throw record's, so the launch is the
+	-- default hold in both orders.
+	local plainAB, plainSession = runOrder(function(s, a, b)
+		s:receive(1, a)
+		s:receive(1, b)
+	end)
+	local plainBA = runOrder(function(s, a, b)
+		s:receive(1, b)
+		s:receive(1, a)
+	end)
+	local defaultLaunch = DuelItems.throwLaunch(world, def, state, nil, tick, charge)
+	T.check(
+		plainSession.items.thrown == 1 and sameLaunch(plainAB, plainBA),
+		"no entries: one throw, same launch in both orders "
+			.. plainSession.items.thrown
+			.. " "
+			.. tostring(plainAB.position)
+			.. tostring(plainAB.velocity)
+			.. " "
+			.. tostring(plainBA.position)
+			.. tostring(plainBA.velocity)
+			.. " "
+			.. (plainSession:fighterOf(1) :: any).nextSeq
+	)
+	T.check(sameLaunch(plainAB, defaultLaunch), "no entries: the default hold")
+
+	-- With the captured sample in both batches.
+	local function withEntries(
+		order: number,
+		extra: ((DuelSession.Session, DuelNet.InputPacket, DuelNet.InputPacket) -> ())?
+	): (any, DuelSession.Session)
+		local session = sessionTwo()
+		prefix(session)
+		local a, b = batchesAB(CAP)
+		T.check(a.throws ~= nil and b.throws ~= nil and #a.throws == 1 and a.throws[1].seq == THROW_AT, "both batches carry the entry")
+		if order == 1 then
+			session:receive(1, a)
+			session:receive(1, b)
+		else
+			session:receive(1, b)
+			session:receive(1, a)
+		end
+		if extra then
+			extra(session, a, b)
+		end
+		stepFrames(session, FRAMES)
+		return swordLaunch(session), session
+	end
+	local ab, abSession = withEntries(1)
+	local ba, baSession = withEntries(2)
+	T.check(abSession.items.thrown == 1 and baSession.items.thrown == 1, "exactly one throw in each order")
+	local expected = DuelItems.throwLaunch(world, def, state, CAP, tick, charge)
+	T.check(sameLaunch(ab, ba) and sameLaunch(ab, expected), "the launch is the captured sample's, in both orders")
+	local afterOrigin = (ab.position - ba.position).Magnitude
+	local afterVelocity = (ab.velocity - ba.velocity).Magnitude
+	T.check(
+		afterOrigin == 0 and afterVelocity == 0 and ab.velocity.Magnitude == ba.velocity.Magnitude,
+		"identical origin, velocity and charge"
+	)
+	T.check(math.abs(ab.velocity.Magnitude - expected.velocity.Magnitude) < 1e-9, "the charge is the throw record's")
+	print(
+		string.format(
+			"[throw batch] origin delta before %.3f studs, after %.3f; velocity delta before %.3f, after %.3f",
+			beforeOrigin,
+			afterOrigin,
+			beforeVelocity,
+			afterVelocity
+		)
+	)
+
+	-- The first batch lost: the later resend alone carries the same sample.
+	local lost, lostSession = (function()
+		local session = sessionTwo()
+		prefix(session)
+		local _, b = batchesAB(CAP)
+		session:receive(1, slice(48, 51, nil, nil))
+		session:receive(1, b)
+		stepFrames(session, FRAMES)
+		return swordLaunch(session), session
+	end)()
+	T.check(lostSession.items.thrown == 1 and sameLaunch(lost, ab), "first batch lost: the resend's sample, the same launch")
+	-- The batch carrying the newest sample lost instead (only the earlier one arrives).
+	local early = (function()
+		local session = sessionTwo()
+		prefix(session)
+		local a = batchesAB(CAP)
+		session:receive(1, a)
+		session:receive(1, slice(THROW_AT + 3, THROW_AT + EXTRA, HOLD_B, nil)) -- the later batch, throw not in it
+		stepFrames(session, FRAMES)
+		return swordLaunch(session), session
+	end)()
+	T.check(sameLaunch(early, ab), "the later batch lost its throw record: still the captured sample")
+
+	-- Duplicates, interleaved, and a resend with a different (later) captured sample: the first valid one wins, once.
+	local dup, dupSession = withEntries(1, function(s, a, b)
+		s:receive(1, b)
+		s:receive(1, a)
+		s:receive(1, slice(48, THROW_AT + 2, HOLD_C, HOLD_C))
+		s:receive(1, b)
+	end)
+	T.check(dupSession.items.thrown == 1 and sameLaunch(dup, ab), "duplicates and a different later sample change nothing")
+	local f = dupSession:fighterOf(1) :: DuelSession.Fighter
+	T.check(next(f.throwSamples) == nil, "no throw sample is kept after the step")
+	-- A resend after the record was stepped writes nothing.
+	dupSession:receive(1, slice(THROW_AT - 6, THROW_AT + EXTRA, HOLD_B, HOLD_C))
+	T.check(next(f.throwSamples) == nil and dupSession.items.thrown == 1, "a resend after the step stores nothing")
+end)
+
+T.test("duel items: a missing, invalid or misplaced throw sample falls back to the default hold, in both orders", function()
+	local state, charge = throwEnv()
+	local tick = streamTicks()[THROW_AT]
+	local default = DuelItems.throwLaunch(world, DEFS[SWORD], state, nil, tick, charge)
+	local far: DuelNet.HandReport = { item = Vector3.new(50, 0, 0), right = HOLD_A.right, up = HOLD_A.up, view = HOLD_A.view }
+	-- Invalid (out of bounds): the codec carries it, the session rejects it.
+	local function launchWith(sample: DuelNet.HandReport?, reversed: boolean): (any, DuelSession.Session)
+		local session = sessionTwo()
+		prefix(session)
+		local a, b = batchesAB(sample)
+		if reversed then
+			session:receive(1, b)
+			session:receive(1, a)
+		else
+			session:receive(1, a)
+			session:receive(1, b)
+		end
+		stepFrames(session, FRAMES)
+		return swordLaunch(session), session
+	end
+	local i1, s1 = launchWith(far, false)
+	local i2 = launchWith(far, true)
+	T.check(s1.items.thrown == 1 and sameLaunch(i1, i2) and sameLaunch(i1, default), "invalid sample: default hold, same in both orders")
+	local m1, ms = launchWith(nil, false)
+	local m2 = launchWith(nil, true)
+	T.check(ms.items.thrown == 1 and sameLaunch(m1, m2) and sameLaunch(m1, default), "missing sample: default hold, same in both orders")
+
+	-- An entry on a non-throw record is dropped by the decoder, and ignored by the session even when it bypasses it.
+	local ticks = streamTicks()
+	local pointing =
+		wire({ first = 48, ticks = { table.unpack(ticks, 48, THROW_AT + 2) }, ack = 0, throws = { { seq = THROW_AT - 1, hand = CAP } } })
+	T.check(pointing.throws == nil, "the decoder drops an entry on a record without the throw bit")
+	local session = sessionTwo()
+	prefix(session)
+	session:receive(1, {
+		first = 48,
+		ticks = { table.unpack(ticks, 48, THROW_AT + 2) },
+		ack = 0,
+		throws = { { seq = THROW_AT - 1, hand = CAP }, { seq = THROW_AT + 30, hand = CAP }, { seq = 3, hand = CAP } },
+	})
+	local f = session:fighterOf(1) :: DuelSession.Fighter
+	T.check(next(f.throwSamples) == nil, "entries on a non-throw record, outside the packet or already stepped are ignored")
+	-- An entry on a throw record that this packet does not carry (it belongs to another packet's numbering) is ignored.
+	session:receive(1, {
+		first = THROW_AT + 1,
+		ticks = { table.unpack(ticks, THROW_AT + 1, THROW_AT + 3) },
+		ack = 0,
+		throws = { { seq = THROW_AT, hand = CAP } },
+	})
+	T.check(next(f.throwSamples) == nil, "an entry for a seq outside its own packet is ignored")
+	stepFrames(session, 2) -- records 1..4 only, so the queue stays bounded
+	T.check(f.queued <= Tuning.Duel.MaxQueue, "the queue stays bounded")
+end)
+
+T.test("duel items: a rebase or a rejoin discards the throw samples", function()
+	local session = sessionTwo()
+	local f = session:fighterOf(1) :: DuelSession.Fighter
+	prefix(session)
+	local a, b = batchesAB(CAP)
+	session:receive(1, a)
+	session:receive(1, b)
+	T.check(f.throwSamples[THROW_AT] ~= nil, "the sample is stored for the queued throw record")
+	T.check(session:resync(1), "resync")
+	T.check(next(f.throwSamples) == nil and f.queued == 0, "a rebase clears the throw samples with the queue")
+	session:drain()
+	local generation = f.generation
+	-- Old numbering's batches are ignored; new numbering with no entry throws from the default hold.
+	T.check(not session:receive(1, a) and next(f.throwSamples) == nil, "old-generation batches leave no sample")
+	local ticks = streamTicks()
+	session:receive(1, { first = 1, ticks = { table.unpack(ticks, 1, 24) }, ack = generation })
+	session:receive(1, { first = 25, ticks = { table.unpack(ticks, 25, 47) }, ack = generation })
+	session:receive(1, { first = 48, ticks = { table.unpack(ticks, 48, #ticks) }, ack = generation })
+	stepFrames(session, FRAMES)
+	local state, charge = throwEnv()
+	local launch = swordLaunch(session)
+	T.check(session.items.thrown == 1, "thrown once after the rebase")
+	T.check(
+		sameLaunch(launch, DuelItems.throwLaunch(world, DEFS[SWORD], state, nil, ticks[THROW_AT], charge)),
+		"launched from the default hold, not the old sample"
+	)
+
+	-- A rejoin: a new fighter, nothing carried; the old fighter's batch cannot reach it.
+	local rejoin = sessionTwo()
+	local old = rejoin:fighterOf(1) :: DuelSession.Fighter
+	prefix(rejoin)
+	rejoin:receive(1, a)
+	T.check(old.throwSamples[THROW_AT] ~= nil, "the old fighter holds a throw sample")
+	rejoin:leave(1)
+	rejoin:drain()
+	rejoin:join(1, "a again")
+	local fresh = rejoin:fighterOf(1) :: DuelSession.Fighter
+	T.check(fresh ~= old and next(fresh.throwSamples) == nil, "the new fighter starts with none")
+	stepFrames(rejoin, 240) -- the dropped sword settles
+	T.check(not rejoin:receive(1, b) and next(fresh.throwSamples) == nil, "the old batch is ignored by the new fighter")
+	rejoin:leave(1)
+	rejoin:drain()
+	rejoin:join(1, "a third time")
+	fresh = rejoin:fighterOf(1) :: DuelSession.Fighter
+	rejoin:receive(1, { first = 1, ticks = { table.unpack(ticks, 1, 24) }, ack = fresh.generation })
+	rejoin:receive(1, { first = 25, ticks = { table.unpack(ticks, 25, 47) }, ack = fresh.generation })
+	rejoin:receive(
+		1,
+		wire({
+			first = 48,
+			ticks = { table.unpack(ticks, 48, #ticks) },
+			ack = fresh.generation,
+			throws = { { seq = THROW_AT, hand = HOLD_C } },
+		})
+	)
+	stepFrames(rejoin, FRAMES)
+	T.check(rejoin.items.thrown == 1, "the new fighter threw once")
+	T.check(
+		sameLaunch(
+			swordLaunch(rejoin),
+			DuelItems.throwLaunch(world, DEFS[SWORD], fresh.controller:getState(), HOLD_C, ticks[THROW_AT], charge)
+		),
+		"from the new fighter's own sample"
+	)
+end)
+
+T.test("duel net: the throw trailer round-trips, is bounded, and malformed ones are rejected", function()
+	local function ticksWithThrows(count: number, throwAt: { number }): { DuelNet.Tick }
+		local ticks = {}
+		for seq = 1, count do
+			table.insert(ticks, act(if table.find(throwAt, seq) then { throw = true } else nil))
+		end
+		return ticks
+	end
+	local at4 = { 2, 7, 13, 24 }
+	local entries: { DuelNet.ThrowSample } = {}
+	for _, seq in at4 do
+		table.insert(entries, { seq = 100 + seq - 1, hand = CAP })
+	end
+	local full: DuelNet.InputPacket =
+		{ first = 100, ticks = ticksWithThrows(Tuning.Duel.MaxBatch, at4), ack = 0, hand = HOLD_A, throws = entries }
+	local bytes = DuelNet.encodeInput(full)
+	local size = buffer.len(bytes)
+	print(
+		string.format(
+			"[input packet] largest %d bytes (MaxBatch %d, hand + %d throw samples); cap %d",
+			size,
+			Tuning.Duel.MaxBatch,
+			DuelNet.MaxThrowSamples,
+			DuelNet.MaxInputBytes
+		)
+	)
+	T.check(size == DuelNet.MaxInputBytes and size == 266, "the largest packet is 266 bytes: " .. size)
+	local decoded = DuelNet.decodeInput(bytes)
+	T.check(decoded ~= nil and decoded.hand ~= nil and decoded.throws ~= nil and #decoded.throws == 4, "all four entries and the hand")
+	if decoded and decoded.throws and decoded.hand then
+		for index, entry in decoded.throws do
+			T.check(entry.seq == entries[index].seq and (entry.hand.item - CAP.item).Magnitude < 1e-6, "entry " .. index .. " round-trips")
+		end
+		T.check((decoded.hand.item - HOLD_A.item).Magnitude < 1e-6, "the hand report round-trips")
+	end
+	-- Every combination of trailers decodes with its own length.
+	local two = { entries[1], entries[2] }
+	for _, withHand in { false, true } do
+		for _, throws in { nil :: any, two } do
+			local p = DuelNet.decodeInput(DuelNet.encodeInput({
+				first = 100,
+				ticks = ticksWithThrows(24, at4),
+				ack = 0,
+				hand = if withHand then HOLD_A else nil,
+				throws = throws,
+			}))
+			T.check(
+				p ~= nil and (p.hand ~= nil) == withHand and ((p.throws ~= nil) == (throws ~= nil)) and (throws == nil or #p.throws == 2),
+				"trailers hand=" .. tostring(withHand) .. " throws=" .. tostring(throws ~= nil)
+			)
+		end
+	end
+	-- Over the cap: only the first four are sent.
+	local five: { DuelNet.ThrowSample } = { table.unpack(entries) }
+	table.insert(five, { seq = 100 + 23, hand = CAP })
+	local capped =
+		DuelNet.decodeInput(DuelNet.encodeInput({ first = 100, ticks = ticksWithThrows(24, { 2, 7, 13, 23, 24 }), ack = 0, throws = five }))
+	T.check(capped ~= nil and capped.throws ~= nil and #capped.throws == 4, "the encoder sends at most the cap")
+
+	-- Malformed: the count byte, the length, the offsets.
+	local base = 27 + 6 * 24 + 18
+	local function mutated(change: (buffer) -> ()): (DuelNet.InputPacket?, string)
+		local copy = buffer.create(size)
+		buffer.copy(copy, 0, bytes)
+		change(copy)
+		return DuelNet.decodeInput(copy)
+	end
+	local _, why = mutated(function(b)
+		buffer.writeu8(b, base, 0)
+	end)
+	T.check(why == "length", "count 0 is rejected: " .. why)
+	_, why = mutated(function(b)
+		buffer.writeu8(b, base, 5)
+	end)
+	T.check(why == "length", "count 5 is rejected: " .. why)
+	_, why = mutated(function(b)
+		buffer.writeu8(b, base, 3)
+	end)
+	T.check(why == "length", "a count that does not match the length is rejected: " .. why)
+	local short = buffer.create(size - 5)
+	buffer.copy(short, 0, bytes, 0, size - 5)
+	local p5, why5 = DuelNet.decodeInput(short)
+	T.check(p5 == nil and why5 == "length", "a truncated trailer is rejected")
+	local long = buffer.create(size + 1)
+	buffer.copy(long, 0, bytes)
+	local p6 = DuelNet.decodeInput(long)
+	T.check(p6 == nil, "a trailing byte is rejected")
+	-- Offsets: out of order, past the batch, on a record without the throw bit: that entry alone is dropped.
+	local p7 = mutated(function(b)
+		buffer.writeu8(b, base + 1 + 19, 1)
+	end) -- entry 2 at offset 1: not a throw record
+	T.check(p7 ~= nil and p7.throws ~= nil and #p7.throws == 3 and p7.hand ~= nil, "an entry on a non-throw record is dropped alone")
+	local p8 = mutated(function(b)
+		buffer.writeu8(b, base + 1 + 2 * 19, 1)
+	end) -- entry 3 at offset 1 < previous
+	T.check(p8 ~= nil and p8.throws ~= nil and #p8.throws == 3, "an out-of-order entry is dropped alone")
+	local p9 = mutated(function(b)
+		buffer.writeu8(b, base + 1 + 3 * 19, 200)
+	end)
+	T.check(p9 ~= nil and p9.throws ~= nil and #p9.throws == 3, "an offset past the batch is dropped alone")
+	local p10 = mutated(function(b) -- degenerate right axis in entry 1
+		buffer.writei8(b, base + 1 + 1 + 12, 0)
+		buffer.writei8(b, base + 1 + 1 + 13, 0)
+		buffer.writei8(b, base + 1 + 1 + 14, 0)
+	end)
+	T.check(p10 ~= nil and p10.throws ~= nil and #p10.throws == 3 and p10.hand ~= nil, "a degenerate axis drops that entry only")
 end)
 
 T.test("duel items: a throw that leaves the arena returns the item to its spawn, resting", function()

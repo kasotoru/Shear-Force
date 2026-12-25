@@ -245,7 +245,8 @@ function DuelItems.drop(self: Pool, hand: Hand, state: { position: Vector3, faci
 end
 
 -- One fighter's step of items, after its movement step: `state` is the fighter's state after the step. A fall drops the
--- held item once and clears the charge; otherwise a pickup press is decided, then the hand steps and a throw launches.
+-- held item once and clears the charge (from `hold`, the last movement report); a throw launches from `throwHold`, the
+-- throw record's own sample (nil: the default hold); otherwise a pickup press is decided, then the hand steps and a throw launches.
 -- Returns what happened: "", "picked", "refused", "thrown" or "dropped".
 function DuelItems.applyRecord(
 	self: Pool,
@@ -254,7 +255,8 @@ function DuelItems.applyRecord(
 	tick: DuelNet.Tick,
 	state: Controller.State,
 	hold: Hold?,
-	dt: number
+	dt: number,
+	throwHold: Hold?
 ): string
 	if not DuelItems.onFeet(state.mode) then
 		local item = self:drop(hand, state :: any, hold)
@@ -271,7 +273,7 @@ function DuelItems.applyRecord(
 	local item = if heldIndex ~= 0 then self:itemAt(heldIndex) else nil
 	local result, charge = DuelItems.stepHand(hand, tick, dt, heldIndex ~= 0, true, if item then item.def else nil)
 	if result == "throw" and item ~= nil and item.status == "Held" then
-		local launch = DuelItems.throwLaunch(self.world, item.def, state :: any, hold, tick, charge)
+		local launch = DuelItems.throwLaunch(self.world, item.def, state :: any, throwHold, tick, charge)
 		release(self, item, launch)
 		self.launches[item.id] = launch
 		item.throws += 1

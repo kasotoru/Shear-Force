@@ -18,7 +18,7 @@ local Duel = Tuning.Duel
 
 local DuelNet = {}
 
-DuelNet.VERSION = 1
+DuelNet.VERSION = 2
 DuelNet.MODES = { "Upright", "Stumble", "Fallen", "GettingUp" } :: { Controller.Mode }
 local MODE_CODE: { [string]: number } = {}
 for code, mode in DuelNet.MODES do
@@ -75,6 +75,8 @@ export type PoseItem = {
 	up: Vector3,
 }
 
+export type ThrowSample = { seq: number, hand: HandReport }
+
 export type Check = { seq: number, position: Vector3, mode: number }
 
 export type InputPacket = {
@@ -83,6 +85,10 @@ export type InputPacket = {
 	ack: number, -- generation of the last correction (or assignment) the client applied
 	check: Check?, -- the client's predicted state after the newest tick
 	hand: HandReport?, -- while holding an item: where the hand holds it and where the camera is (body frame)
+	-- The launch sample captured when each throw record was created, in the same body frame as `hand`. Ascending seq,
+	-- each within [first, first + #ticks - 1] and on a record with THROW_BIT. The client sends the identical entry for a
+	-- seq in every batch that resends it. At most DuelNet.MaxThrowSamples; nil or empty means none.
+	throws: { ThrowSample }?,
 }
 
 function DuelNet.modeCode(mode: string): number
@@ -253,9 +259,17 @@ end
 
 local INPUT_HEADER = 27 -- u8 version, u32 first, u8 count, u32 ack, u32 check seq, 3 x f32 check position, u8 mode
 local TICK_BYTES = 6 -- i8 mx, i8 mz, u16 yaw, i8 pitch, u8 flags
--- Optional trailer after the ticks (its presence is the packet's length): the hand report, 3 x i16 item and 3 x i16
--- view at 1/256 stud, then the item's right and up axes as 3 x i8 each.
+-- Optional trailers after the ticks (their presence is the packet's length). First the hand report: 3 x i16 item and
+-- 3 x i16 view at 1/256 stud, then the item's right and up axes as 3 x i8 each (HAND_BYTES). Then the throw samples:
+-- u8 count n (1..MaxThrowSamples), then n x (u8 offset from `first`, a hand in the same 18-byte layout). With r the bytes
+-- after the ticks: r = 0 none, r = 18 hand, r = 1 + 19n throws, r = 19 + 19n hand and throws (r mod 19 = 0 for n >= 1), so
+-- the length alone says which trailers are present. The cap: a throw needs a pickup, a charge and a release, and only one
+-- item is held at a time, so a 24-record batch (0.2 s) holds at most a couple of throw records; 4 is slack. The largest
+-- packet is INPUT_HEADER + 24 x 6 + 18 + 1 + 4 x 19 = 266 bytes.
 local HAND_BYTES = 18
+local THROW_ENTRY_BYTES = 1 + HAND_BYTES
+DuelNet.MaxThrowSamples = 4
+DuelNet.MaxInputBytes = 27 + 6 * Duel.MaxBatch + HAND_BYTES + 1 + THROW_ENTRY_BYTES * DuelNet.MaxThrowSamples
 
 local function writeHand(b: buffer, at: number, hand: HandReport)
 	local function point(offset: number, v: Vector3)
@@ -278,7 +292,19 @@ end
 function DuelNet.encodeInput(packet: InputPacket): buffer
 	local count = #packet.ticks
 	local hand = packet.hand
-	local b = buffer.create(INPUT_HEADER + TICK_BYTES * count + (if hand then HAND_BYTES else 0))
+	-- Entries that cannot ride the wire (outside the batch, unordered, over the cap) are not sent.
+	local throws: { ThrowSample } = {}
+	local previous = -1
+	local requested: { ThrowSample } = packet.throws or {}
+	for _, entry in requested do
+		local offset = entry.seq - packet.first
+		if #throws < DuelNet.MaxThrowSamples and offset > previous and offset < count then
+			table.insert(throws, entry)
+			previous = offset
+		end
+	end
+	local trailer = (if hand then HAND_BYTES else 0) + (if #throws > 0 then 1 + THROW_ENTRY_BYTES * #throws else 0)
+	local b = buffer.create(INPUT_HEADER + TICK_BYTES * count + trailer)
 	buffer.writeu8(b, 0, DuelNet.VERSION)
 	buffer.writeu32(b, 1, packet.first)
 	buffer.writeu8(b, 5, count)
@@ -298,8 +324,19 @@ function DuelNet.encodeInput(packet: InputPacket): buffer
 		buffer.writei8(b, at + 4, tick.pitch)
 		buffer.writeu8(b, at + 5, tick.flags)
 	end
+	local at = INPUT_HEADER + TICK_BYTES * count
 	if hand then
-		writeHand(b, INPUT_HEADER + TICK_BYTES * count, hand)
+		writeHand(b, at, hand)
+		at += HAND_BYTES
+	end
+	if #throws > 0 then
+		buffer.writeu8(b, at, #throws)
+		at += 1
+		for _, entry in throws do
+			buffer.writeu8(b, at, entry.seq - packet.first)
+			writeHand(b, at + 1, entry.hand)
+			at += THROW_ENTRY_BYTES
+		end
 	end
 	return b
 end
@@ -322,8 +359,18 @@ function DuelNet.decodeInput(data: any): (InputPacket?, string)
 		return nil, "batch size"
 	end
 	local base = INPUT_HEADER + TICK_BYTES * count
-	if length ~= base and length ~= base + HAND_BYTES then
-		return nil, "length"
+	local rest = length - base
+	local hasHand = rest == HAND_BYTES or (rest >= 2 * THROW_ENTRY_BYTES and rest % THROW_ENTRY_BYTES == 0)
+	local throwsAt = base + (if hasHand then HAND_BYTES else 0)
+	local throwCount = 0
+	if rest ~= 0 and rest ~= HAND_BYTES then
+		if length <= throwsAt then
+			return nil, "length"
+		end
+		throwCount = buffer.readu8(b, throwsAt)
+		if throwCount < 1 or throwCount > DuelNet.MaxThrowSamples or length ~= throwsAt + 1 + THROW_ENTRY_BYTES * throwCount then
+			return nil, "length"
+		end
 	end
 	local first = buffer.readu32(b, 1)
 	if first < 1 then
@@ -351,9 +398,7 @@ function DuelNet.decodeInput(data: any): (InputPacket?, string)
 		check = { seq = checkSeq, position = Vector3.new(x, y, z), mode = mode }
 	end
 	-- A hand report with a degenerate axis is ignored (the packet's movement still counts).
-	local hand: HandReport? = nil
-	if length == base + HAND_BYTES then
-		local at = base
+	local function readHand(at: number): HandReport?
 		local function point(offset: number): Vector3
 			return Vector3.new(buffer.readi16(b, offset) / 256, buffer.readi16(b, offset + 2) / 256, buffer.readi16(b, offset + 4) / 256)
 		end
@@ -366,10 +411,33 @@ function DuelNet.decodeInput(data: any): (InputPacket?, string)
 		end
 		local right, up = axis(at + 12), axis(at + 15)
 		if right ~= nil and up ~= nil then
-			hand = { item = point(at), view = point(at + 6), right = right, up = up }
+			return { item = point(at), view = point(at + 6), right = right, up = up }
+		end
+		return nil
+	end
+	local hand: HandReport? = if hasHand then readHand(base) else nil
+	-- A throw entry that is out of order, outside the batch, on a record without THROW_BIT or with a degenerate axis is
+	-- dropped alone; the packet's movement and its other entries still count.
+	local throws: { ThrowSample }? = nil
+	if throwCount > 0 then
+		local list: { ThrowSample } = {}
+		local previous = -1
+		for index = 1, throwCount do
+			local at = throwsAt + 1 + (index - 1) * THROW_ENTRY_BYTES
+			local offset = buffer.readu8(b, at)
+			if offset > previous and offset < count and DuelNet.throws(ticks[offset + 1]) then
+				previous = offset
+				local sample = readHand(at + 1)
+				if sample then
+					table.insert(list, { seq = first + offset, hand = sample })
+				end
+			end
+		end
+		if #list > 0 then
+			throws = list
 		end
 	end
-	return { first = first, ticks = ticks, ack = buffer.readu32(b, 6), check = check, hand = hand }, ""
+	return { first = first, ticks = ticks, ack = buffer.readu32(b, 6), check = check, hand = hand, throws = throws }, ""
 end
 
 -- ---------------------------------------------------------------------------------------------------------

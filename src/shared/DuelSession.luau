@@ -65,6 +65,7 @@ export type Fighter = {
 	nextSeq: number, -- the next record to step
 	queue: { [number]: DuelNet.Tick },
 	samples: { [number]: { hold: DuelItems.Hold, exact: boolean } }, -- hand sample per queued record seq (see takeRecords)
+	throwSamples: { [number]: DuelItems.Hold }, -- launch sample per queued throw record seq (packet.throws), written once
 	queued: number,
 	maxReceived: number, -- highest record seq taken from the current generation (or kept across a continue)
 	last: DuelNet.Tick?, -- the last record stepped (a neutral step keeps its aim); before the first step, a neutral record aimed along the spawn's facing
@@ -167,6 +168,7 @@ end
 local function clearQueue(fighter: Fighter)
 	table.clear(fighter.queue)
 	table.clear(fighter.samples)
+	table.clear(fighter.throwSamples)
 	fighter.queued = 0
 	table.clear(fighter.checks)
 	fighter.checkCount = 0
@@ -246,6 +248,7 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		nextSeq = 1,
 		queue = {},
 		samples = {},
+		throwSamples = {},
 		queued = 0,
 		maxReceived = 0,
 		last = DuelNet.aimed(spawn.facing),
@@ -349,7 +352,9 @@ end
 -- record, seq L. The sample belongs to that record, not to the arrival: an exact sample (L == seq) is written once and
 -- never replaced; a record first queued from a packet whose L is later holds that report provisionally, until an exact
 -- one arrives; duplicates and out-of-order packets never overwrite. The stepper applies the sample of the record it steps
--- to fighter.hold, so a throw launches from its own sample (else the last stepped one, else the default hold).
+-- to fighter.hold (used for drops); a throw does not use it. A throw record launches from its own captured sample,
+-- packet.throws[seq] (validated, written once per seq, only for a queued record that has THROW_BIT), else from the
+-- default hold. It never reads a movement report, so the launch does not depend on arrival order.
 local function takeRecords(fighter: Fighter, packet: DuelNet.InputPacket)
 	local hold = DuelItems.acceptHold(packet.hand)
 	local newest = packet.first + #packet.ticks - 1
@@ -373,6 +378,19 @@ local function takeRecords(fighter: Fighter, packet: DuelNet.InputPacket)
 			end
 			if hold ~= nil then
 				fighter.samples[seq] = { hold = hold, exact = seq == newest }
+			end
+		end
+	end
+	local requested: { DuelNet.ThrowSample } = packet.throws or {}
+	for _, entry in requested do
+		local seq = entry.seq
+		local index = seq - packet.first + 1
+		local own = packet.ticks[index]
+		local queued = fighter.queue[seq]
+		if own ~= nil and DuelNet.throws(own) and queued ~= nil and DuelNet.throws(queued) and fighter.throwSamples[seq] == nil then
+			local accepted = DuelItems.acceptHold(entry.hand)
+			if accepted ~= nil then
+				fighter.throwSamples[seq] = accepted
 			end
 		end
 	end
@@ -454,6 +472,7 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 	while fighter.budget >= 1 - 1e-9 do
 		local seq = fighter.nextSeq
 		local tick = fighter.queue[seq]
+		local throwHold: DuelItems.Hold? = nil
 		if tick then
 			fighter.queue[seq] = nil
 			fighter.queued -= 1
@@ -463,6 +482,10 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 				fighter.samples[seq] = nil
 				fighter.hold = sample.hold
 			end
+			-- A throw record launches only from its own captured sample (packet.throws); missing or invalid: the default
+			-- hold. Never a movement report, so the launch cannot depend on which packet arrived first.
+			throwHold = fighter.throwSamples[seq]
+			fighter.throwSamples[seq] = nil
 			fighter.stale = false
 			fighter.lastReal = self.time
 		elseif self.time - fighter.lastReal > Duel.StaleTime then
@@ -478,7 +501,7 @@ local function stepFighter(self: Session, fighter: Fighter, dt: number)
 		fighter.stepped += 1
 		local state = fighter.controller:getState()
 		-- Items: decided once, here, from the record (a fall drops the held item, a press picks up or throws).
-		if self.items:applyRecord(fighter.slot, fighter.hand, record, state, fighter.hold, STEP) == "picked" then
+		if self.items:applyRecord(fighter.slot, fighter.hand, record, state, fighter.hold, STEP, throwHold) == "picked" then
 			fighter.hold = nil
 		end
 		local mode = DuelNet.modeCode(state.mode)

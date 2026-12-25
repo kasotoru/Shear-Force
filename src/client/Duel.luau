@@ -167,6 +167,11 @@ function DuelClient.run(script: LuaSourceContainer)
 	local cancelPending = false -- cancel the pending power (cursor freed, focus lost): up if charging, then down if set
 	local powerKeyDown = false
 	local handNotice = ""
+	-- The launch sample of each throw record, captured once when the record is created and resent unchanged with every
+	-- batch that carries it (keyed by the record's seq; bounded like `ring`). `previewReport` is the newest quantized
+	-- body-frame report the throw preview used, so the captured release matches what the player saw.
+	local throwSamples: { [number]: DuelNet.HandReport } = {}
+	local previewReport: DuelNet.HandReport? = nil
 
 	local function onFeetMode(mode: string): boolean
 		return mode == "Upright" or mode == "Stumble"
@@ -207,6 +212,8 @@ function DuelClient.run(script: LuaSourceContainer)
 
 	local function resetHandPrediction()
 		table.clear(ring)
+		table.clear(throwSamples)
+		previewReport = nil
 		hand = DuelItems.newHand()
 		reconciledFrom = nil
 		handDirty = false
@@ -301,10 +308,16 @@ function DuelClient.run(script: LuaSourceContainer)
 						-- every unconfirmed record; a replay keeps those up to own.seq).
 						if own.rebases > rebasedBefore then
 							table.clear(ring)
+							table.clear(throwSamples)
 						else
 							for seq in ring do
 								if seq > own.seq then
 									ring[seq] = nil
+								end
+							end
+							for seq in throwSamples do
+								if seq > own.seq then
+									throwSamples[seq] = nil
 								end
 							end
 						end
@@ -503,12 +516,34 @@ function DuelClient.run(script: LuaSourceContainer)
 				local record: HandRecord = { tick = tick, dt = dt, onFeet = onFeetMode(own.controller:getState().mode) }
 				ring[own.seq] = record
 				ring[own.seq - Duel.ReplayTicks] = nil
+				throwSamples[own.seq] = nil -- a record number is never reused with a stale sample
+				throwSamples[own.seq - Duel.ReplayTicks] = nil
+				if DuelNet.throws(tick) then
+					-- The launch sample for this throw, fixed now: the preview's report, else this frame's hand pose. If
+					-- neither exists nothing is stored and the server uses its default hold.
+					local sample = previewReport
+					if sample == nil then
+						local heldNow = if hand.held ~= 0 then itemByOrder[hand.held] else nil
+						local view = if mySlot then views[mySlot :: number] else nil
+						if heldNow ~= nil and view ~= nil then
+							sample = DuelNet.quantizeHand(handReport(own.controller:getState(), heldNow, view))
+						end
+					end
+					if sample ~= nil then
+						throwSamples[own.seq] = sample
+					end
+				end
 				stepHandWith(hand, record)
 			end)
 			if mySlot then
 				local serverSelf = ownLatest()
 				if serverSelf then
 					own:acknowledge(serverSelf.lastSeq)
+					for seq in throwSamples do
+						if seq <= serverSelf.lastSeq then
+							throwSamples[seq] = nil
+						end
+					end
 					if serverSelf ~= reconciledFrom or handDirty then
 						reconcileHand(serverSelf, own)
 					end
@@ -610,10 +645,24 @@ function DuelClient.run(script: LuaSourceContainer)
 		-- hand goes Idle or empty (a confirmed throw, a cancel, a fall or a correction that drops the pending power).
 		local heldItem = if hand.held ~= 0 then itemByOrder[hand.held] else nil
 		local lookTick = lastTick
-		if standing and state ~= nil and heldItem ~= nil and hand.mode ~= "Idle" and lookTick ~= nil and ownView ~= nil then
+		-- The report is cached whenever a power is pending (drawn or not): a throw record captures it as its launch sample.
+		if state ~= nil and heldItem ~= nil and hand.mode ~= "Idle" and ownView ~= nil then
+			previewReport = DuelNet.quantizeHand(handReport(state, heldItem, ownView))
+		else
+			previewReport = nil
+		end
+		local report = previewReport
+		if
+			standing
+			and state ~= nil
+			and heldItem ~= nil
+			and hand.mode ~= "Idle"
+			and lookTick ~= nil
+			and ownView ~= nil
+			and report ~= nil
+		then
 			local charge = DuelItems.charge(hand, heldItem.def)
 			local _, power = ItemFlight.power(heldItem.def, charge)
-			local report = DuelNet.quantizeHand(handReport(state, heldItem, ownView))
 			local launch = DuelItems.throwLaunch(world, heldItem.def, state, report, lookTick, charge)
 			ItemFlight.predict(world, heldItem.def, launch, fixed.step, Tuning.Pickups.Preview.MaxTime, previewPath)
 			throwView:update(power, previewPath, heldItem.id, hand.mode)
@@ -635,6 +684,15 @@ function DuelClient.run(script: LuaSourceContainer)
 					if held ~= nil and state ~= nil and ownView ~= nil then
 						packet.hand = handReport(state, held, ownView)
 					end
+					-- Each throw record's own launch sample, exactly as captured (never rebuilt from this frame).
+					local entries: { DuelNet.ThrowSample } = {}
+					for seq = packet.first, packet.first + #packet.ticks - 1 do
+						local sample = throwSamples[seq]
+						if sample ~= nil then
+							table.insert(entries, { seq = seq, hand = sample })
+						end
+					end
+					packet.throws = if #entries > 0 then entries else nil
 					inputRemote:FireServer(DuelNet.encodeInput(packet))
 					sent += 1
 				end

@@ -4,7 +4,68 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`) and its throw ordering and cancellation follow-up are checked offline; the two-client Founder check is pending.** Phases 3-4 have not started.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is in progress, Phase A first. Phases 3-4 have not started.
+
+### Phase 2 follow-up: the launch sample survives input batches (built on `283d499`)
+
+**Status: checked offline; the Founder approved the two-client Studio check (2026-12-25).**
+
+- **Bug.**
+  - A packet's single hand report is the sample at its newest record.
+  - A throw record that is *not* the newest record of a batch only got a provisional sample, from whichever overlapping batch queued it first.
+  - **Before:** two overlapping batches, the same throw before the last record, different valid newest-record samples, delivered in both orders. Through the real codec this threw once per run, but the origin moved by **1.801 studs** and the velocity by **2.988 studs/s**. The review measured 2.819 with its own hands; the spec uses ±0.9-stud newest samples.
+- **Wire (`src/shared/DuelNet.luau`, `VERSION` 2).**
+  - `InputPacket.throws: { ThrowSample }?`, where `ThrowSample = { seq, hand }`. It rides after the optional 18-byte hand trailer as `u8 n`, then n × (`u8 offset from first`, 18-byte hand).
+  - The trailer layout follows from the length alone:
+    - 0 bytes after the ticks: no trailers.
+    - 18 bytes: hand only.
+    - 1 + 19n bytes: throws only.
+    - 19(n + 1) bytes: both.
+  - `MaxThrowSamples = 4`.
+  - The decoder rejects a bad count or length. It drops single entries that are non-increasing, outside the batch, on a record without `THROW_BIT`, or that have a degenerate axis.
+  - **Largest input packet: 266 bytes** (`MaxInputBytes`; 24 records + hand + 4 throw samples).
+- **Client (`src/client/Duel.luau`).**
+  - When a throw record is created, it captures once the quantized body-frame report the throw preview used (`previewReport`). If there is none, it uses that frame's hand pose.
+  - Every batch that resends the record carries that same entry, never rebuilt at send time.
+  - Samples are bounded like the replay ring and dropped once the server acknowledges the record.
+  - They are cleared on a rebase, a reset or a rejoin. A replay correction drops those past `own.seq`.
+  - M and focus-loss cancellation (`DuelEdges`) are unchanged.
+- **Server (`src/shared/DuelSession.luau`, `src/shared/DuelItems.luau`).**
+  - `fighter.throwSamples[seq]` is written once, only for a record in that packet that is still queued and has `THROW_BIT`, after `DuelItems.acceptHold`.
+  - `applyRecord` launches from that record's own sample.
+  - **Fallback:** a missing or invalid sample launches from the **default hold**. A throw never reads a movement report, so the fallback is the same in any arrival order.
+  - Movement samples and `fighter.hold` still drive the drop on a fall or disconnect, exactly as before.
+  - `clearQueue` (rebase, resync, leave) clears the throw samples too.
+- **After:** `[throw batch] origin delta before 1.801 studs, after 0.000; velocity delta before 2.988, after 0.000`.
+- **Specs (`tests/spec/duelitems.spec.luau`).** New tests, through the codec, cover:
+  - both delivery orders;
+  - loss of the first batch and a later resend;
+  - loss of the newest-sample batch;
+  - duplicates;
+  - a resend after the step;
+  - a missing and an invalid sample, each falling back to the default hold identically in both orders;
+  - entries on a non-throw record or outside the packet;
+  - a rebase and a rejoin;
+  - codec round trips, the cap, and malformed trailers.
+
+  The simulated client now sends `throws` for its throw records, like the real client. The two `283d499` exact-sample tests now send the throw record's entry, because a throw with no entry uses the default hold. Their assertions are unchanged: `[throw order] ... new rule: 0.000 studs` and `[dueledges] bug sequence throws: before=1 after=0` still hold.
+- **Checks:**
+
+  | Command | Result |
+  |---|---|
+  | `python tools/run_tests.py --only duel,duelitems,dueledges,pickups,throws,charge,interrupts,injury,posture` | SCRIPT-RUNTIME: PASS, 114 passed, 0 failed, including the hitch repro and the reconnect regressions |
+  | `python tools/run_tests.py` | SCRIPT-RUNTIME: PASS, 235 passed, 0 failed |
+  | `python tools/check.py` | 7 passed, 1 failed. The failure is the file scan, which flags only the untracked `assets/` |
+  | `git diff --check` | exit 0 |
+
+- **Studio:** no playtest was run. Studio's synthetic mouse can't aim the camera or click, so it can't exercise a batched throw.
+- **Founder check (8 min, passed 2026-12-25):**
+  1. In a two-client duel, race for the sword and confirm it has one holder. Let the other fighter take the rock.
+  2. Set different throw powers, then jog and turn while throwing. Compare the preview, the visible release and the first impact from both clients.
+  3. Charge again, then free the cursor (M) or switch focus before throwing. The item should stay held, and the next charge should start at zero.
+  4. Check that a fall or a disconnect drops the held item once, and that the other fighter can retrieve it.
+
+  Packet reordering and loss are covered by the offline regressions.
 
 ### Phase 2 follow-up: throw ordering and cancellation (built on `0a17170`)
 
