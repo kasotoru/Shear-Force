@@ -151,4 +151,23 @@ function Prediction.correct(
 	return self.lastError
 end
 
+-- Pass 4 Task 1: mirror the server's injuries for this fighter (PoseFighter.legMissing / destroyed) into the predicted
+-- controller: legs through setLegs (both ways), destruction through destroy (a restore comes as a rebase snapshot, which
+-- DuelNet.restore already carries, so a destroyed controller is never cleared here). Returns whether anything changed.
+function Prediction.mirrorInjury(self: Prediction, legMissing: { boolean }, destroyed: boolean, reason: string?): boolean
+	local controller = self.controller
+	local state = controller:getState()
+	local changed = false
+	local left, right = legMissing[1] == true, legMissing[2] == true
+	if state.legMissing[1] ~= left or state.legMissing[2] ~= right then
+		controller:setLegs(not left, not right)
+		changed = true
+	end
+	if destroyed and not state.destroyed then
+		controller:destroy(reason or "destroyed")
+		changed = true
+	end
+	return changed
+end
+
 return Prediction

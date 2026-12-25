@@ -320,3 +320,91 @@ T.test("dueledges: normal gestures are unchanged (tap, hold, release, throw, can
 	})
 	T.check(actions ~= nil and actions.pickup == ROCK and not cancel, "pickup is kept; the idle cancel is consumed")
 end)
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Pass 4 Phase 4: the cut cue and the item impact cue (pure helpers the views draw from)
+
+local function input(phase: string, kind: string?, pressTime: number, time: number, elapsed: number, duration: number): DuelEdges.CueInput
+	return { phase = phase, kind = kind, pressTime = pressTime, time = time, drawElapsed = elapsed, drawDuration = duration }
+end
+
+T.test("dueledges: swingCue reads every phase and kind from the swing state", function()
+	local committed = Tuning.Swing.Committed
+	local quick = Tuning.Swing.Quick
+	T.check(DuelEdges.swingCue(input("Idle", nil, 0, 0, 0, 0)).phase == "Idle", "idle")
+	local undecided = DuelEdges.swingCue(input("Held", nil, Tuning.Swing.HoldThreshold / 2, 0, 0.05, committed.Windup))
+	T.check(undecided.kind == nil and math.abs(undecided.progress - 0.5) < 1e-6, "an undecided press fills toward the hold threshold")
+	local full = DuelEdges.swingCue(input("Held", "Committed", 0.5, 0, committed.Windup, committed.Windup))
+	T.check(full.kind == "Committed" and full.progress == 1, "a committed draw at full is 1")
+	local half = DuelEdges.swingCue(input("Windup", "Quick", 0, 0, quick.Windup / 2, quick.Windup))
+	T.check(math.abs(half.progress - 0.5) < 1e-6, "a quick windup is half drawn")
+	local active = DuelEdges.swingCue(input("Active", "Committed", 0, committed.Active / 4, 0, 0))
+	T.check(active.phase == "Active" and math.abs(active.progress - 0.25) < 1e-6, "active progress")
+	local recovery = DuelEdges.swingCue(input("Recovery", "Quick", 0, quick.Recovery * 0.75, 0, 0))
+	T.check(recovery.phase == "Recovery" and math.abs(recovery.progress - 0.75) < 1e-6, "recovery progress")
+	local reused = DuelEdges.swingCue(input("Idle", nil, 0, 0, 0, 0), recovery)
+	T.check(reused == recovery and reused.phase == "Idle" and reused.kind == nil and reused.progress == 0, "out is reused and reset")
+end)
+
+T.test("dueledges: cueStyle tells windup, cut, recovery, quick and committed apart", function()
+	local function style(phase: string, kind: string?, progress: number): DuelEdges.Style
+		return DuelEdges.cueStyle({ phase = phase, kind = kind, progress = progress })
+	end
+	T.check(style("Idle", nil, 0).word == "" and style("Idle", nil, 0).opacity == 0, "free: no word, no overlay")
+	T.check(style("Held", "Quick", 0.5).word == "WINDUP" and style("Windup", "Committed", 1).word == "WINDUP", "windup word")
+	T.check(
+		style("Active", "Quick", 0.5).word == "CUTTING" and style("Recovery", "Quick", 0.5).word == "RECOVERING",
+		"cut and recovery words"
+	)
+	T.check(style("Active", "Quick", 0).glow and not style("Recovery", "Quick", 0.2).glow, "the edge glows only while cutting")
+	T.check(not style("Held", "Committed", 1).glow, "a draw does not glow")
+	local weak, strong = style("Held", "Committed", 0.1), style("Held", "Committed", 1)
+	T.check(
+		strong.preview > weak.preview and strong.previewWidth > weak.previewWidth and strong.opacity > weak.opacity,
+		"the telegraph grows with the draw"
+	)
+	T.check(strong.pulse and not weak.pulse, "a full committed draw pulses")
+	local q, c = style("Held", "Quick", 1), style("Held", "Committed", 1)
+	T.check(c.previewWidth > q.previewWidth and c.color[1] == 255 and c.color[2] < q.color[2], "committed: heavier and redder than quick")
+	T.check(style("Active", "Committed", 0.5).width > style("Active", "Quick", 0.5).width, "committed edge is wider")
+	local early, late = style("Recovery", "Quick", 0.2), style("Recovery", "Quick", 1)
+	T.check(early.opacity > 0.3 and late.opacity < 0.01, "the spent blade is shown, then fades out at the end of recovery")
+	T.check(early.color[1] < 130 and early.color[3] < 130, "spent is grey")
+	T.check(
+		DuelEdges.cueReady("Recovery", "Idle")
+			and not DuelEdges.cueReady("Windup", "Idle")
+			and not DuelEdges.cueReady("Recovery", "Recovery"),
+		"ready is the Recovery to Idle step"
+	)
+end)
+
+T.test("dueledges: item impacts show once per rising serial; a first sighting and a reset show nothing", function()
+	local point = Vector3.new(1, 2, 3)
+	local function impact(serial: number, target: number, region: string?): DuelEdges.ImpactInfo
+		return { serial = serial, target = target, region = region, point = point, speed = 20 }
+	end
+	local seen, shown = DuelEdges.impactStep(nil, impact(7, 1, "Head"))
+	T.check(seen == 7 and shown == nil, "a first sighting only records the serial")
+	seen, shown = DuelEdges.impactStep(seen, impact(7, 1, "Head"))
+	T.check(seen == 7 and shown == nil, "the same serial shows nothing")
+	seen, shown = DuelEdges.impactStep(seen, impact(8, 2, "Torso"))
+	T.check(seen == 8 and shown ~= nil and shown.target == 2, "a new serial shows once")
+	seen, shown = DuelEdges.impactStep(seen, nil)
+	T.check(seen == 8 and shown == nil, "no impact keeps the record")
+	seen, shown = DuelEdges.impactStep(seen, impact(1, 0, nil))
+	T.check(seen == 1 and shown == nil, "a lower serial (item reset) records without showing")
+	seen, shown = DuelEdges.impactStep(seen, impact(2, 0, nil))
+	T.check(shown ~= nil, "and the next one shows")
+	local none, nothing = DuelEdges.impactStep(nil, nil)
+	T.check(none == 0 and nothing == nil, "an item seen with no impact yet records 0")
+	local first, firstShown = DuelEdges.impactStep(none, impact(1, 2, "Head"))
+	T.check(first == 1 and firstShown ~= nil, "so its first impact shows")
+end)
+
+T.test("dueledges: impact labels and strength", function()
+	T.check(DuelEdges.impactLabel("Rock", 1, "Head") == "ROCK \u{2192} HEAD", "rock to head")
+	T.check(DuelEdges.impactLabel("Rock", 2, "LeftArm") == "ROCK \u{2192} LEFT ARM", "region words are spaced")
+	T.check(DuelEdges.impactLabel("Rock", 0, nil) == nil and DuelEdges.impactLabel("Rock", 0, "Head") == nil, "the arena has no label")
+	T.check(DuelEdges.impactStrength(0) == 0.3 and DuelEdges.impactStrength(1000) == 1, "strength is clamped 0.3..1")
+	T.check(DuelEdges.impactStrength(15) > DuelEdges.impactStrength(5), "a harder hit is stronger")
+end)

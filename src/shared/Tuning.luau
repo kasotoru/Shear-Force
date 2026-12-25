@@ -633,6 +633,10 @@ Tuning.Duel = {
 	MaxQueue = 60, -- records the server holds ahead of the next one it needs (0.5 s); later ones are dropped
 	History = 64, -- server-side positions kept per fighter, to judge late prediction checks
 	HitLog = 2048, -- sword contacts DuelSession.hits keeps (the oldest are dropped past this)
+	ImpactLog = 512, -- item impacts DuelSession.impacts keeps (the oldest are dropped past this)
+	ItemSelfIgnore = 0.25, -- seconds after release a thrown or dropped item cannot strike its own thrower
+	ArenaImpactCueSpeed = 6, -- studs/s: the first arena impact of a flight publishes a cue only at least this fast (resting 2.5)
+	DisabledResetTime = 5, -- seconds after a fighter is destroyed (head or torso broken) before the server fully restores it
 	-- Reconciling the owner's prediction.
 	CheckTolerance = 0.02, -- studs between the client's predicted and the server's position before a correction
 	CorrectionInterval = 0.1, -- seconds between corrections to one fighter at most

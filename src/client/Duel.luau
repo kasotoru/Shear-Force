@@ -38,6 +38,9 @@ local ItemFlight = require(Shared:WaitForChild("ItemFlight"))
 local DuelItems = require(Shared:WaitForChild("DuelItems"))
 local DuelEdges = require(Shared:WaitForChild("DuelEdges"))
 local Swing = require(Shared:WaitForChild("Swing"))
+local DuelInjury = require(Shared:WaitForChild("DuelInjury"))
+local PracticeTarget = require(Shared:WaitForChild("PracticeTarget"))
+local Damage = require(Shared:WaitForChild("Damage"))
 
 local Input = require(script.Parent:WaitForChild("Input"))
 local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
@@ -64,6 +67,16 @@ end
 local function slotColor(slot: number): Color3
 	local rgb = Duel.VisorColors[slot] or { 255, 255, 255 }
 	return Color3.fromRGB(rgb[1], rgb[2], rgb[3])
+end
+
+-- A pose fighter's six component damages in PracticeTarget.REGIONS order (zeros from a server that sends none).
+local function damageOf(fighter: DuelNet.PoseFighter): { number }
+	return fighter.damage or { 0, 0, 0, 0, 0, 0 }
+end
+
+-- The grip hand's name for an injury: "Right", "Left", and "Right" when no arm is left (nothing is held then).
+local function gripName(injury: DuelInjury.DuelInjury): string
+	return if injury:gripSide() == -1 then "Left" else "Right"
 end
 
 local function displayName(userId: number): string
@@ -186,7 +199,21 @@ function DuelClient.run(script: LuaSourceContainer)
 	local oppSwings: { [number]: Swing.Swing } = {} -- per opponent slot: the replicated swing state, restored for drawing
 	local cueSeen: { [number]: number } = {} -- per slot: the newest hit serial already shown (a first sighting shows nothing)
 	local cueCounter = 0
+	-- Pass 4 Phase 4: the cut cue of each fighter (own, and per opponent slot, made on first sight), and the newest item
+	-- impact serial already shown per item (a first sighting only records it; the server alone says an item hit anything).
+	local ownCue = strikeView:newCue(false)
+	local oppCues: { [number]: StrikeView.CutCue } = {}
+	local impactSeen: { [number]: number } = {}
 	local cueLine = "no hits yet"
+	-- Pass 4 Task 1: injuries. `injury` is this client's own, from the server's damage array at the newest own snapshot
+	-- (reset to intact by an assignment or a rebase until a newer snapshot arrives; `injurySkip` is the snapshot a rebase
+	-- superseded, never applied again). Opponents' are cached per pose. `damageSeen` keeps each slot's two newest
+	-- distinct damage arrays, so a hit cue can show what it did.
+	local injury = DuelInjury.new()
+	local injurySkip: DuelNet.PoseFighter? = nil
+	local destroyedAt: number? = nil -- os.clock() when this client first saw its own fighter destroyed
+	local oppInjury: { [number]: { pose: DuelNet.PoseFighter, injury: DuelInjury.DuelInjury } } = {}
+	local damageSeen: { [number]: { pose: DuelNet.PoseFighter, previous: { number }, current: { number } } } = {}
 
 	local function onFeetMode(mode: string): boolean
 		return mode == "Upright" or mode == "Stumble"
@@ -207,7 +234,7 @@ function DuelClient.run(script: LuaSourceContainer)
 	-- origin, in the body frame of `state` (the predicted state). The preview maps it back through the wire's own
 	-- quantization (DuelNet.quantizeHand), so it computes with what the server decodes.
 	local function handReport(state: Controller.State, item: Pickups.Item, ownView: RobotView.RobotView): DuelNet.HandReport
-		local pivot = PickupAssets.heldCFrame(item.def, ownView:getGrip("Right"))
+		local pivot = PickupAssets.heldCFrame(item.def, ownView:getGrip(gripName(injury)))
 		local at, facing = state.position, state.facing
 		return {
 			item = DuelNet.toBody(at, facing, pivot.Position, true),
@@ -224,12 +251,16 @@ function DuelClient.run(script: LuaSourceContainer)
 		hand = DuelItems.newHand()
 		swing = Swing.new(nil)
 		strikeView:clear()
+		StrikeView.clearCue(ownCue)
 		reconciledFrom = nil
 		handDirty = false
 		lastTick = nil
 		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
 		pendingPrimaryUp = false
 		cancelPending = false
+		injury = DuelInjury.new()
+		injurySkip = nil
+		destroyedAt = nil
 	end
 
 	-- Rebuild the hand from the newest snapshot of this fighter: its hand at lastSeq, then every own record after it.
@@ -237,6 +268,18 @@ function DuelClient.run(script: LuaSourceContainer)
 		reconciledFrom = serverSelf
 		handDirty = false
 		hand = DuelItems.copyHand(serverSelf.hand)
+		-- The injuries in force at lastSeq (a snapshot a rebase superseded is not applied): the legs and destruction go into
+		-- the predicted controller, the limits into the cut and the throw cap into every replayed record.
+		if serverSelf ~= injurySkip then
+			injury = DuelInjury.fromDamage(damageOf(serverSelf))
+			own:mirrorInjury(serverSelf.legMissing, serverSelf.destroyed or injury:destroyed(), tostring(injury.damage.downBy))
+			if injury:destroyed() then
+				destroyedAt = destroyedAt or os.clock()
+			else
+				destroyedAt = nil
+			end
+		end
+		local cap = injury:throwCap()
 		-- The cut: the server's Swing at lastSeq (a server without one leaves it Idle), then the same records on top.
 		local snapshot: any = (serverSelf :: any).swing
 		if snapshot ~= nil then
@@ -244,9 +287,11 @@ function DuelClient.run(script: LuaSourceContainer)
 		else
 			swing:cancel("no server swing")
 		end
+		swing:setLimits(injury:gripSide() or 1, injury:canCommit(), injury:canSwing())
 		for seq = serverSelf.lastSeq + 1, own.seq do
 			local record = ring[seq]
 			if record ~= nil then
+				record.cap = cap
 				stepFighterWith(hand, swing, record)
 			end
 		end
@@ -310,6 +355,10 @@ function DuelClient.run(script: LuaSourceContainer)
 					setTag(views[mySlot], nil, slotColor(mySlot))
 				end
 				mySlot = slot
+				injurySkip = poses:latest(slot) -- a snapshot from before this assignment never feeds its injuries
+				-- The slot's previous occupant's cue serial and damage history never carry over (a first sighting shows nothing).
+				cueSeen[slot], damageSeen[slot], oppInjury[slot] = nil, nil, nil
+				table.clear(impactSeen)
 				myAssignment = if type(message.assignment) == "number" then message.assignment else nil
 				fixed:reset()
 				cameraRig:snap(facing)
@@ -324,6 +373,23 @@ function DuelClient.run(script: LuaSourceContainer)
 						-- The correction renumbered or dropped records: keep the ring in step with Prediction.ticks (a rebase drops
 						-- every unconfirmed record; a replay keeps those up to own.seq).
 						if own.rebases > rebasedBefore then
+							-- A rebase carries the server's state. When it holds fewer losses than the snapshot in force (the
+							-- 5 s restore), that snapshot must not re-apply them: start intact until a newer one arrives.
+							local newest = if mySlot then poses:latest(mySlot) else nil
+							if newest ~= nil then
+								local cs = own.controller:getState()
+								local poseValues = DuelInjury.fromDamage(damageOf(newest)):values()
+								if
+									DuelEdges.supersededBy(
+										DuelEdges.rebaseValues(poseValues, cs.destroyed ~= nil, cs.legMissing),
+										poseValues
+									)
+								then
+									injury = DuelInjury.new()
+									injurySkip = newest
+									destroyedAt = nil
+								end
+							end
 							table.clear(ring)
 							table.clear(throwSamples)
 						else
@@ -449,6 +515,62 @@ function DuelClient.run(script: LuaSourceContainer)
 		end)
 	)
 
+	-- A fighter's injuries: this client's own, or an opponent's built once per snapshot from its damage array.
+	local function injuryOf(slot: number, fighter: DuelNet.PoseFighter): DuelInjury.DuelInjury
+		if slot == mySlot then
+			return injury
+		end
+		local cached = oppInjury[slot]
+		if cached == nil or cached.pose ~= fighter then
+			cached = { pose = fighter, injury = DuelInjury.fromDamage(damageOf(fighter)) }
+			oppInjury[slot] = cached
+		end
+		return cached.injury
+	end
+
+	-- Keep each slot's two newest distinct damage arrays (a hit cue's outcome is the change between them).
+	local function trackDamage(slot: number, fighter: DuelNet.PoseFighter)
+		local seen = damageSeen[slot]
+		local current = damageOf(fighter)
+		if seen == nil then
+			damageSeen[slot] = { pose = fighter, previous = current, current = current }
+		elseif seen.pose ~= fighter then
+			seen.pose, seen.previous, seen.current = fighter, seen.current, current
+		end
+	end
+
+	-- What a hit by `attacker` on `region` did, from the other fighter's damage arrays before and after (nil when unknown).
+	local function outcomeOf(attacker: number, cue: any): Damage.Event?
+		for slot, seen in damageSeen do
+			if slot ~= attacker then
+				local event = DuelEdges.cueDamage(seen.previous, seen.current, cue.region)
+				if event ~= nil then
+					event.result, event.cut = cue.result, cue.cut
+					return event
+				end
+			end
+		end
+		return nil
+	end
+
+	-- One short phrase for F3: what a fighter has lost.
+	local function describeInjury(fighterInjury: DuelInjury.DuelInjury): string
+		local lost = {}
+		for _, id in PracticeTarget.REGIONS do
+			if fighterInjury:isBroken(id) then
+				table.insert(lost, id)
+			end
+		end
+		return if #lost == 0 then "intact" else "lost " .. table.concat(lost, "+")
+	end
+
+	-- The own fighter's HUD line: what is lost and how that plays; the destruction countdown.
+	local function injuryText(): (string, boolean)
+		local destroyed = injury:destroyed()
+		local seen = if destroyed then os.clock() - (destroyedAt or os.clock()) else nil
+		return DuelEdges.injuryNotice(injury:values(), seen), destroyed
+	end
+
 	-- A fighter's newest hit (PoseFighter.lastHit), once per new serial: the impact marker and its label, on every client.
 	-- The first snapshot of a fighter only records its serial (a hit from before this client saw it is not replayed).
 	local function showCue(slot: number, fighter: DuelNet.PoseFighter)
@@ -471,7 +593,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			point = cue.point,
 			cut = cue.cut,
 		}
-		strikeView:showHit(hit, nil)
+		strikeView:showHit(hit, outcomeOf(slot, cue))
 		cueLine = string.format(
 			"%s %s cut #%d: %s  (%s)",
 			slotName(slot),
@@ -480,6 +602,36 @@ function DuelClient.run(script: LuaSourceContainer)
 			if cue.region then cue.region .. " " .. cue.result else "stopped by " .. cue.part,
 			cue.part
 		)
+	end
+
+	-- Pass 4 Phase 4: an item's impact, from the server's cue only (PoseItem.impact), once per rising serial and on every
+	-- client alike. On a fighter: the burst, "ROCK -> HEAD" and a flash on the struck region; the arena: a dust puff. The
+	-- duel draws no local impact reaction of its own, so one physical impact gives one reaction. A first sighting only
+	-- records the serial; a lower serial (the item was reset) records without showing.
+	local function showItemImpacts(items: { [number]: DuelNet.PoseItem }?)
+		if items == nil then
+			return
+		end
+		for key, item in items do
+			local impact: DuelEdges.ImpactInfo? = item.impact
+			local seen, fresh = DuelEdges.impactStep(impactSeen[key], impact)
+			if seen ~= nil then
+				impactSeen[key] = seen
+			end
+			if fresh ~= nil then
+				local onFighter = fresh.target ~= 0
+				strikeView:showImpact(
+					fresh.point,
+					onFighter,
+					DuelEdges.impactLabel(item.id, fresh.target, fresh.region),
+					DuelEdges.impactStrength(fresh.speed)
+				)
+				local struck: RobotView.RobotView? = if onFighter then views[fresh.target] else nil
+				if struck ~= nil and fresh.region ~= nil then
+					struck:flashRegion(fresh.region, Color3.fromRGB(150, 210, 255), 0.35)
+				end
+			end
+		end
 	end
 
 	local function swingText(): string
@@ -519,10 +671,23 @@ function DuelClient.run(script: LuaSourceContainer)
 			"hand %s %s %.0f%%  (server held %d)  items %s  %s",
 			if def then def.id else "empty",
 			hand.mode,
-			(if def then DuelItems.charge(hand, def) else 0) * 100,
+			(if def then DuelItems.charge(hand, def, injury:throwCap()) else 0) * 100,
 			if serverSelf then serverSelf.hand.held else 0,
 			table.concat(itemParts, ", "),
 			handNotice
+		)
+		local oppInjuryParts = {}
+		for slot in poses.slots do
+			local latest = poses:latest(slot)
+			if slot ~= mySlot and latest then
+				table.insert(oppInjuryParts, string.format("%s %s", slotName(slot), describeInjury(injuryOf(slot, latest))))
+			end
+		end
+		local injuryLine = string.format(
+			"injury    you %s%s  opponents %s",
+			describeInjury(injury),
+			if injury:destroyed() then "" else string.format(", throw cap %d%%", math.floor(injury:throwCap() * 100 + 0.5)),
+			if #oppInjuryParts > 0 then table.concat(oppInjuryParts, ", ") else "none"
 		)
 		local behind = own.seq - own.serverSeq
 		local opponents = {}
@@ -541,6 +706,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			"duel      you %s  seq %d  server at %d (%d behind, %.0f ms)%s  sent %d\n"
 				.. "          corrections %d (gen %d, %d rebased, last %.3f studs, %d replayed)  snapshots %d (late %d)  delay %.0f ms\n"
 				.. "          opponents %s  (%s)\n"
+				.. "          %s\n"
 				.. "          %s\n"
 				.. "          %s",
 			slotName(mySlot :: number),
@@ -561,7 +727,8 @@ function DuelClient.run(script: LuaSourceContainer)
 			if #opponents > 0 then table.concat(opponents, ", ") else "none",
 			notice,
 			handLine,
-			swingText()
+			swingText(),
+			injuryLine
 		)
 	end
 
@@ -606,6 +773,7 @@ function DuelClient.run(script: LuaSourceContainer)
 					dt = dt,
 					onFeet = onFeetMode(after.mode),
 					waist = Swing.waist(after.position, after.crouch, after.stumbleBlend),
+					cap = injury:throwCap(),
 				}
 				ring[own.seq] = record
 				ring[own.seq - Duel.ReplayTicks] = nil
@@ -644,6 +812,14 @@ function DuelClient.run(script: LuaSourceContainer)
 			end
 		end
 
+		-- Each slot's damage arrays (every fighter's snapshot, own from the current assignment only), for the cue outcome.
+		for slot in poses.slots do
+			local fighter = if slot == mySlot then ownLatest() else poses:latest(slot)
+			if fighter then
+				trackDamage(slot, fighter)
+			end
+		end
+
 		-- Every fighter in a snapshot that is not this client's is drawn from the snapshots; empty slots are hidden.
 		local renderTime = poses:renderTime(os.clock())
 		for slot = 1, #Duel.SlotNames do
@@ -670,21 +846,41 @@ function DuelClient.run(script: LuaSourceContainer)
 						drawnAssignment[slot] = latest.assignment
 						cueSeen[slot] = nil
 						oppSwings[slot] = nil
+						if oppCues[slot] then
+							StrikeView.clearCue(oppCues[slot])
+						end
+						table.clear(impactSeen)
+						damageSeen[slot] = nil
+						oppInjury[slot] = nil
 					end
 					-- The opponent's cut from its replicated Swing state (phase, angle, aim), posed on the drawn body.
 					local oppPose: Swing.Pose? = nil
+					local oppWaist: Vector3? = nil
 					local replicated: any = (latest :: any).swing
 					if replicated ~= nil and onFeetMode(state.mode) then
 						local restored: Swing.Swing = oppSwings[slot] or Swing.new(nil)
 						oppSwings[slot] = restored
 						Swing.restore(restored, replicated)
-						oppPose = restored:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
+						oppWaist = Swing.waist(state.position, state.crouch, state.stumbleBlend)
+						oppPose = restored:pose(oppWaist :: Vector3)
+						local oppCue = oppCues[slot]
+						if oppCue == nil then
+							oppCue = strikeView:newCue(true)
+							oppCues[slot] = oppCue
+						end
+						StrikeView.updateCue(oppCue :: StrikeView.CutCue, restored, oppPose, oppWaist, frameTime, os.clock())
+					elseif oppCues[slot] then
+						StrikeView.clearCue(oppCues[slot])
 					end
+					view:setBroken(injuryOf(slot, latest):broken())
 					view:update(source :: RobotView.Source, frameTime, aim, oppPose)
 					showCue(slot, latest)
 					setTag(view, slotName(slot) .. " · " .. displayName(latest.userId), slotColor(slot))
 				elseif views[slot] then
 					drawnAssignment[slot] = nil
+					if oppCues[slot] then
+						StrikeView.clearCue(oppCues[slot])
+					end
 					views[slot]:setVisible(false)
 				end
 			end
@@ -692,13 +888,17 @@ function DuelClient.run(script: LuaSourceContainer)
 
 		local state = if controller then (controller :: Controller.Controller):getState() else nil
 		local standing = state ~= nil and (state.mode == "Upright" or state.mode == "Stumble")
+		local swingPose: Swing.Pose? = nil
 		if state ~= nil and mySlot ~= nil and cachedOwnSource ~= nil then
 			local view = viewFor(mySlot :: number)
 			view:setVisible(true)
 			local ownPose: Swing.Pose? = nil
+			swingPose = nil
 			if standing and swing:busy() then
 				ownPose = swing:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
+				swingPose = ownPose
 			end
+			view:setBroken(injury:broken())
 			view:update(cachedOwnSource :: RobotView.Source, frameTime, { direction = forward, pitch = pitch }, ownPose)
 			cameraRig:update(frameTime, state.position, state.facing, standing, state.velocity.Magnitude, view:getHead())
 			view:setHeadHidden(cameraRig:isFirstPerson())
@@ -715,9 +915,24 @@ function DuelClient.run(script: LuaSourceContainer)
 			showCue(mySlot :: number, ownFighter)
 		end
 		strikeView:update(swing, frameTime)
+		do
+			-- The own cut cue (the predicted swing follows the server's rule) and its HUD word while busy.
+			local ownWaist: Vector3? = nil
+			if state ~= nil and standing then
+				ownWaist = Swing.waist(state.position, state.crouch, state.stumbleBlend)
+			end
+			local word = StrikeView.updateCue(ownCue, swing, if standing then swingPose else nil, ownWaist, frameTime, os.clock())
+			local rgb = ownCue.style.color
+			throwView:setSwingState(word, Color3.fromRGB(rgb[1] :: number, rgb[2] :: number, rgb[3] :: number))
+		end
+		showItemImpacts(poses:latestItems())
 		local sampledItems = poses:sampleItems(renderTime)
 		local newestItems = poses:latestItems()
 		table.clear(heldPoses)
+		local function holderGrip(holder: number): string
+			local fighter = if holder == mySlot then ownFighter else poses:latest(holder)
+			return if fighter then gripName(injuryOf(holder, fighter)) else "Right"
+		end
 		for _, item in mirror.items do
 			local shownItem = sampledItems[item.order]
 			local newestItem = if newestItems then newestItems[item.order] else nil
@@ -737,7 +952,7 @@ function DuelClient.run(script: LuaSourceContainer)
 						local swordGrip = holderView:getSwordGrip()
 						heldPoses[item.id] = if swordGrip ~= nil
 							then swordGrip * CFrame.new(-item.def.GripPoint)
-							else PickupAssets.heldCFrame(item.def, holderView:getGrip("Right"))
+							else PickupAssets.heldCFrame(item.def, holderView:getGrip(holderGrip(shownItem.holder)))
 					end
 				else
 					item.position, item.right, item.up = shownItem.position, shownItem.right, shownItem.up
@@ -754,7 +969,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			pickupTarget = nil
 		end
 		local ownView: RobotView.RobotView? = if mySlot then views[mySlot :: number] else nil
-		pickupView:update(mirror, if ownView then ownView:getGrip("Right") else CFrame.new(), pickupTarget, false, nil, heldPoses)
+		pickupView:update(mirror, if ownView then ownView:getGrip(gripName(injury)) else CFrame.new(), pickupTarget, false, nil, heldPoses)
 
 		-- HUD: the crosshair, the meter and the throw preview from the predicted hand (the server's hand plus this client's
 		-- later records), and who is who. The preview is the launch the server will compute at a throw: the held item's pose,
@@ -778,7 +993,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			and ownView ~= nil
 			and report ~= nil
 		then
-			local charge = DuelItems.charge(hand, heldItem.def)
+			local charge = DuelItems.charge(hand, heldItem.def, injury:throwCap())
 			local _, power = ItemFlight.power(heldItem.def, charge)
 			local launch = DuelItems.throwLaunch(world, heldItem.def, state, report, lookTick, charge)
 			ItemFlight.predict(world, heldItem.def, launch, fixed.step, Tuning.Pickups.Preview.MaxTime, previewPath)
@@ -828,7 +1043,12 @@ function DuelClient.run(script: LuaSourceContainer)
 				if opponentCount > 0 then "" else "  ·  waiting for an opponent"
 			)
 		end
-		throwView:setInjury(status, false)
+		local injuryHud, injuryAlert = injuryText()
+		if injuryAlert then
+			throwView:setInjury(injuryHud, true)
+		else
+			throwView:setInjury(if injuryHud ~= "" then status .. "\n" .. injuryHud else status, false)
+		end
 		if state ~= nil then
 			debugView:update(state, math.floor(frameRate + 0.5), netLine())
 		end

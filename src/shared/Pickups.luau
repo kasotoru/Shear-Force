@@ -407,13 +407,14 @@ end
 
 -- One fixed tick: the held throw key's charge time, then every item in flight. A settled item is Grounded where it
 -- landed; a lost one returns to spawn.
-function Pickups.step(self: Pickups, dt: number)
+-- `extrasFor` (the duel) gives an in-flight item's ItemFlight.Extras (the fighters it can strike); solo passes none.
+function Pickups.step(self: Pickups, dt: number, extrasFor: ((Item) -> ItemFlight.Extras?)?)
 	if self.throwMode == "Charging" and self.held ~= nil then
 		self.throwHeld += dt
 	end
 	for _, item in self.items do
 		if item.status == "InFlight" then
-			local result = ItemFlight.step(self.world, item.def, item, dt)
+			local result = ItemFlight.step(self.world, item.def, item, dt, if extrasFor then extrasFor(item) else nil)
 			if result == "Settled" then
 				rest(item)
 			elseif result == "Lost" then

@@ -56,6 +56,12 @@ export type RobotView = typeof(setmetatable(
 		hidden: { [string]: boolean }, -- pose names hidden now
 		baseTransparency: { [string]: number },
 		brokenKey: string, -- the broken regions last applied, to change parts only when they change
+		-- Pass 4 Phase 4: a short colour flash on a struck region (RobotView.flashRegion), faded back over `flashTotal`.
+		flashParts: { string },
+		flashColor: Color3,
+		flashLeft: number,
+		flashTotal: number,
+		flashBase: { [string]: Color3 },
 	},
 	RobotView
 ))
@@ -403,6 +409,11 @@ function RobotView.new(key: string?): RobotView
 		hidden = {},
 		baseTransparency = baseTransparency,
 		brokenKey = "",
+		flashParts = {},
+		flashColor = Color3.new(1, 1, 1),
+		flashLeft = 0,
+		flashTotal = 0.4,
+		flashBase = {},
 	}, RobotView)
 end
 
@@ -433,6 +444,62 @@ function RobotView.setBroken(self: RobotView, broken: { [string]: boolean })
 	for name, part in self.parts do
 		if name ~= "BodyCollider" then
 			part.Transparency = if self.hidden[name] then 1 else self.baseTransparency[name]
+		end
+	end
+end
+
+-- Pass 4 Phase 4: the pose parts a flash tints for each region (the torso has none in REGION_PARTS, so it names its own).
+local FLASH_PARTS: { [string]: { string } } = {
+	Head = { "Head" },
+	Torso = { "Torso" },
+	LeftArm = REGION_PARTS.LeftArm,
+	RightArm = REGION_PARTS.RightArm,
+	LeftLeg = REGION_PARTS.LeftLeg,
+	RightLeg = REGION_PARTS.RightLeg,
+}
+
+local function endFlash(self: RobotView)
+	for name, color in self.flashBase do
+		local part = self.parts[name]
+		if part then
+			part.Color = color
+		end
+	end
+	table.clear(self.flashBase)
+	self.flashLeft = 0
+end
+
+-- Flash a struck region's parts in `color`, fading back over `seconds`. A new flash replaces the one in force.
+function RobotView.flashRegion(self: RobotView, region: string, color: Color3, seconds: number)
+	local names = FLASH_PARTS[region]
+	if names == nil then
+		return
+	end
+	endFlash(self)
+	self.flashParts, self.flashColor, self.flashLeft, self.flashTotal = names, color, seconds, seconds
+	for _, name in names do
+		local part = self.parts[name]
+		if part then
+			self.flashBase[name] = part.Color
+		end
+	end
+end
+
+-- Fade the flash toward the parts' own colours (called once a frame).
+local function stepFlash(self: RobotView, dt: number)
+	if self.flashLeft <= 0 then
+		return
+	end
+	self.flashLeft -= dt
+	if self.flashLeft <= 0 then
+		endFlash(self)
+		return
+	end
+	local u = self.flashLeft / self.flashTotal
+	for name, base in self.flashBase do
+		local part = self.parts[name]
+		if part then
+			part.Color = base:Lerp(self.flashColor, u)
 		end
 	end
 end
@@ -903,6 +970,7 @@ function RobotView.update(self: RobotView, source: Source | Controller.Controlle
 		cframes[index] = if posed then posed * (self.frames[name] or CFrame.identity) else self.order[index].CFrame
 	end
 	workspace:BulkMoveTo(self.order, cframes, Enum.BulkMoveMode.FireCFrameChanged)
+	stepFlash(self, dt)
 	self.root.CFrame = pose.Pelvis * RobotR15.ROOT_FROM_PELVIS
 end
 

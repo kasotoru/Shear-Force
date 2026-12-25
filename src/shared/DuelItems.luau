@@ -21,8 +21,10 @@ local Controller = require(script.Parent.Controller)
 local Pickups = require(script.Parent.Pickups)
 local ItemFlight = require(script.Parent.ItemFlight)
 local DuelNet = require(script.Parent.DuelNet)
+local Strike = require(script.Parent.Strike)
 
 local Settings = Tuning.Duel.Items
+local Duel = Tuning.Duel
 
 local DuelItems = {}
 DuelItems.__index = DuelItems
@@ -31,6 +33,26 @@ export type HandMode = DuelNet.HandMode
 export type Hand = DuelNet.Hand
 export type Hold = DuelNet.HandReport
 export type Item = Pickups.Item
+
+-- One item flight's impact bookkeeping (reset by every release): who released it, the fighters it has struck, how many
+-- impacts it has had, and the ItemFlight extras it is stepped with.
+type Flight = {
+	owner: number, -- the thrower or dropper's slot (0 unknown)
+	struck: { [number]: boolean },
+	impacts: number,
+	extras: ItemFlight.Extras,
+}
+
+-- One impact as DuelItems.step reports it (DuelSession adds the time and files it in Session.impacts).
+export type ImpactEvent = {
+	item: string,
+	serial: number,
+	target: number,
+	region: string?,
+	point: Vector3,
+	speed: number,
+	thrower: number,
+}
 
 export type Pool = typeof(setmetatable(
 	{} :: {
@@ -42,6 +64,11 @@ export type Pool = typeof(setmetatable(
 		refused: number,
 		thrown: number,
 		dropped: number,
+		lastRefusal: string, -- why the newest pickup was refused
+		flights: { [string]: Flight },
+		serials: { [string]: number }, -- impacts so far per item for the whole session (never reset)
+		latest: { [string]: DuelNet.ItemImpact }, -- each item's newest impact
+		events: { ImpactEvent }, -- impacts of the current DuelItems.step
 	},
 	DuelItems
 ))
@@ -68,15 +95,16 @@ local function cancel(hand: Hand)
 	hand.setCharge = 0
 end
 
--- The pending throw's charge, 0..1: rising with the held time while Charging, the kept value while Set, 0 when Idle.
-function DuelItems.charge(hand: Hand, def: Pickups.ItemDef?): number
+-- The pending throw's charge, 0..`cap` (default 1): rising with the held time while Charging, the kept value while Set,
+-- 0 when Idle. `cap` is the injured fighter's throw cap (DuelInjury.throwCap), as Pickups.chargeCap.
+function DuelItems.charge(hand: Hand, def: Pickups.ItemDef?, cap: number?): number
 	if def == nil or hand.mode == "Idle" then
 		return 0
 	end
 	if hand.mode == "Set" then
-		return math.min(hand.setCharge, 1)
+		return math.min(hand.setCharge, 1, cap or 1)
 	end
-	return math.min(ItemFlight.chargeOf(def, hand.throwHeld), 1)
+	return math.min(ItemFlight.chargeOf(def, hand.throwHeld), 1, cap or 1)
 end
 
 -- One fixed step of a hand. `tick` carries the step's edges; `holding` is whether an item is in the hand (`def` its
@@ -91,7 +119,8 @@ function DuelItems.stepHand(
 	holding: boolean,
 	onFeet: boolean,
 	def: Pickups.ItemDef?,
-	powerBlocked: boolean?
+	powerBlocked: boolean?,
+	cap: number?
 ): (string, number)
 	local pending = hand.mode ~= "Idle"
 	if not onFeet or (pending and not holding) then
@@ -111,7 +140,7 @@ function DuelItems.stepHand(
 		end
 	end
 	if DuelNet.powerUp(tick) and hand.mode == "Charging" then
-		hand.setCharge = DuelItems.charge(hand, def)
+		hand.setCharge = DuelItems.charge(hand, def, cap)
 		hand.mode = "Set"
 		result = "set"
 	end
@@ -119,7 +148,7 @@ function DuelItems.stepHand(
 		hand.throwHeld += dt
 	end
 	if DuelNet.throws(tick) and hand.mode ~= "Idle" and holding then
-		local charge = DuelItems.charge(hand, def)
+		local charge = DuelItems.charge(hand, def, cap)
 		hand.held = 0
 		cancel(hand)
 		return "throw", charge
@@ -188,6 +217,11 @@ function DuelItems.new(world: World.World, available: { string }?): Pool
 		refused = 0,
 		thrown = 0,
 		dropped = 0,
+		lastRefusal = "",
+		flights = {},
+		serials = {},
+		latest = {},
+		events = {},
 	}, DuelItems)
 end
 
@@ -206,15 +240,18 @@ function DuelItems.pickUp(self: Pool, slot: number, hand: Hand, index: number, b
 	local item = self:itemAt(index)
 	if item == nil then
 		self.refused += 1
+		self.lastRefusal = "no such item"
 		return false, "no such item"
 	end
 	if hand.held ~= 0 then
 		self.refused += 1
+		self.lastRefusal = "hand full"
 		return false, "hand full"
 	end
 	local point, _, why = self.pickups:reachable(item, body)
 	if point == nil then
 		self.refused += 1
+		self.lastRefusal = why
 		return false, why
 	end
 	item.status = "Held"
@@ -224,15 +261,69 @@ function DuelItems.pickUp(self: Pool, slot: number, hand: Hand, index: number, b
 	return true, ""
 end
 
-local function release(self: Pool, item: Item, launch: ItemFlight.Launch)
+local function recordImpact(self: Pool, item: Item, flight: Flight, target: number, region: string?, point: Vector3, speed: number)
+	local serial = (self.serials[item.id] or 0) + 1
+	self.serials[item.id] = serial
+	self.latest[item.id] = { serial = serial, target = target, region = region, point = point, speed = speed }
+	table.insert(
+		self.events,
+		{ item = item.id, serial = serial, target = target, region = region, point = point, speed = speed, thrower = flight.owner }
+	)
+end
+
+-- A new flight's bookkeeping. The same record (and its closures) is reused by every flight of the item.
+local function newFlight(self: Pool, item: Item, owner: number): Flight
+	local flight = self.flights[item.id]
+	if flight == nil then
+		local made: Flight
+		made = {
+			owner = owner,
+			struck = {},
+			impacts = 0,
+			extras = {
+				colliders = {},
+				struck = {},
+				onFighter = function(slot: number, box: Strike.Box, point: Vector3, speed: number)
+					made.impacts += 1
+					recordImpact(self, item, made, slot, box.region, point, speed)
+				end,
+				onWorld = function(_name: string, point: Vector3, speed: number)
+					made.impacts += 1
+					-- Only the flight's first impact of all is published for the arena, and only a hard one.
+					if made.impacts == 1 and speed >= Duel.ArenaImpactCueSpeed then
+						recordImpact(self, item, made, 0, nil, point, speed)
+					end
+				end,
+			},
+		}
+		made.struck = made.extras.struck
+		self.flights[item.id] = made
+		flight = made
+	end
+	local current = flight :: Flight
+	current.owner = owner
+	current.impacts = 0
+	table.clear(current.struck)
+	return current
+end
+
+local function release(self: Pool, item: Item, launch: ItemFlight.Launch, owner: number)
 	ItemFlight.start(item, launch)
 	item.status = "InFlight"
 	self.holders[item.id] = nil
+	newFlight(self, item, owner)
 end
 
 -- The hand's item leaves it on a drop (a fall, a disconnect): from the held pose with the fighter's velocity, nothing
 -- added. The pending throw is cleared. A drop is not a throw (`throws` does not count it). Returns the item, or nil.
-function DuelItems.drop(self: Pool, hand: Hand, state: { position: Vector3, facing: Vector3, velocity: Vector3 }, hold: Hold?): Item?
+-- `slot` (optional) is the dropper, whom the item cannot strike for Duel.ItemSelfIgnore.
+function DuelItems.drop(
+	self: Pool,
+	hand: Hand,
+	state: { position: Vector3, facing: Vector3, velocity: Vector3 },
+	hold: Hold?,
+	slot: number?
+): Item?
 	local item = self:itemAt(hand.held)
 	cancel(hand)
 	if item == nil or item.status ~= "Held" then
@@ -240,7 +331,7 @@ function DuelItems.drop(self: Pool, hand: Hand, state: { position: Vector3, faci
 		return nil
 	end
 	local from, right, up = DuelItems.heldPose(state, hold)
-	release(self, item, ItemFlight.dropLaunch(item.def, from, right, up, state.velocity))
+	release(self, item, ItemFlight.dropLaunch(item.def, from, right, up, state.velocity), slot or 0)
 	hand.held = 0
 	self.dropped += 1
 	return item
@@ -250,6 +341,8 @@ end
 -- held item once and clears the charge (from `hold`, the last movement report); a throw launches from `throwHold`, the
 -- throw record's own sample (nil: the default hold); otherwise a pickup press is decided, then the hand steps and a throw launches.
 -- `swingBusy` (Phase 3: the fighter's sword swing is not Idle) refuses a power press.
+-- Pass 4 Task 1: `cap` is the throw cap (charge limit); `canPickUp` false (no arm left, or destroyed) refuses a pickup
+-- press with reason "no hand" (lastRefusal).
 -- Returns what happened: "", "picked", "refused", "thrown" or "dropped".
 function DuelItems.applyRecord(
 	self: Pool,
@@ -260,25 +353,33 @@ function DuelItems.applyRecord(
 	hold: Hold?,
 	dt: number,
 	throwHold: Hold?,
-	swingBusy: boolean?
+	swingBusy: boolean?,
+	cap: number?,
+	canPickUp: boolean?
 ): string
 	if not DuelItems.onFeet(state.mode) then
-		local item = self:drop(hand, state :: any, hold)
+		local item = self:drop(hand, state :: any, hold, slot)
 		cancel(hand)
 		return if item then "dropped" else ""
 	end
 	local event = ""
 	local index = DuelNet.pickupOf(tick)
 	if index ~= 0 then
-		local ok = self:pickUp(slot, hand, index, state.position)
-		event = if ok then "picked" else "refused"
+		if canPickUp == false then
+			self.refused += 1
+			self.lastRefusal = "no hand"
+			event = "refused"
+		else
+			local ok = self:pickUp(slot, hand, index, state.position)
+			event = if ok then "picked" else "refused"
+		end
 	end
 	local heldIndex = hand.held
 	local item = if heldIndex ~= 0 then self:itemAt(heldIndex) else nil
-	local result, charge = DuelItems.stepHand(hand, tick, dt, heldIndex ~= 0, true, if item then item.def else nil, swingBusy)
+	local result, charge = DuelItems.stepHand(hand, tick, dt, heldIndex ~= 0, true, if item then item.def else nil, swingBusy, cap)
 	if result == "throw" and item ~= nil and item.status == "Held" then
 		local launch = DuelItems.throwLaunch(self.world, item.def, state :: any, throwHold, tick, charge)
-		release(self, item, launch)
+		release(self, item, launch, slot)
 		self.launches[item.id] = launch
 		item.throws += 1
 		self.thrown += 1
@@ -288,9 +389,43 @@ function DuelItems.applyRecord(
 end
 
 -- One fixed step of every item in flight: a settled item rests where it landed (pickable), a lost one returns to its
--- spawn.
-function DuelItems.step(self: Pool, dt: number)
-	self.pickups:step(dt)
+-- spawn. `bodies` (the session passes DuelSession.bodyBoxes) gives a slot's body boxes, `slots` lists the fighters present:
+-- a flying item then also strikes them.
+-- Approximation: the boxes are the fighters' CURRENT ones (no per-tick box history, no deferral to a later verdict, unlike
+-- sword sweeps); the item's swept motion this step is tested against them (ItemFlight.step, nearest contact against the
+-- World's too). A fighter struck once is skipped for the rest of the flight, and the thrower or dropper for ItemSelfIgnore
+-- after release. Returns this step's impacts (also in `events` until the next step).
+function DuelItems.step(self: Pool, dt: number, bodies: ((slot: number) -> { Strike.Box })?, slots: { number }?): { ImpactEvent }
+	table.clear(self.events)
+	if bodies == nil then
+		self.pickups:step(dt)
+		return self.events
+	end
+	local boxes: { [number]: { Strike.Box } } = {}
+	self.pickups:step(dt, function(item: Item): ItemFlight.Extras?
+		local flight = self.flights[item.id]
+		if flight == nil then
+			flight = newFlight(self, item, 0)
+		end
+		local current = flight :: Flight
+		local extras = current.extras
+		table.clear(extras.colliders)
+		for _, slot in (slots or {}) :: { number } do
+			if current.struck[slot] or (slot == current.owner and item.flightTime < Duel.ItemSelfIgnore) then
+				continue
+			end
+			local list = boxes[slot]
+			if list == nil then
+				list = bodies(slot)
+				boxes[slot] = list
+			end
+			for _, box in list do
+				table.insert(extras.colliders, { slot = slot, box = box })
+			end
+		end
+		return extras
+	end)
+	return self.events
 end
 
 -- Every item as the pose snapshot carries it.
@@ -306,6 +441,7 @@ function DuelItems.poseItems(self: Pool): { DuelNet.PoseItem }
 			position = item.position,
 			right = item.right,
 			up = item.up,
+			impact = self.latest[item.id],
 		})
 	end
 	return out

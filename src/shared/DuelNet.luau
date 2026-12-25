@@ -20,7 +20,7 @@ local Duel = Tuning.Duel
 
 local DuelNet = {}
 
-DuelNet.VERSION = 3
+DuelNet.VERSION = 5
 DuelNet.MODES = { "Upright", "Stumble", "Fallen", "GettingUp" } :: { Controller.Mode }
 local MODE_CODE: { [string]: number } = {}
 for code, mode in DuelNet.MODES do
@@ -86,6 +86,10 @@ export type HandMode = "Idle" | "Charging" | "Set"
 export type Hand = { held: number, mode: HandMode, throwHeld: number, setCharge: number }
 
 export type ItemStatus = "Grounded" | "Held" | "InFlight"
+-- A flying item struck a fighter or the arena (Pass 4 Task 2 Phase 4). `serial` rises per item for the whole session and
+-- never resets on a throw: a client shows the cue when the serial changes (a first snapshot only records it). `target` is
+-- the slot struck (0: the arena), `region` the FighterBody region (nil for the arena), `speed` the speed into the surface.
+export type ItemImpact = { serial: number, target: number, region: string?, point: Vector3, speed: number }
 export type PoseItem = {
 	index: number,
 	id: string,
@@ -95,6 +99,7 @@ export type PoseItem = {
 	position: Vector3,
 	right: Vector3,
 	up: Vector3,
+	impact: ItemImpact?, -- the item's newest impact (nil before its first)
 }
 
 export type ThrowSample = { seq: number, hand: HandReport }
@@ -531,6 +536,7 @@ export type PoseFighter = {
 	crouch: number,
 	legMissing: { boolean },
 	destroyed: boolean,
+	damage: { number }, -- Pass 4 Task 1: component damage in PracticeTarget.REGIONS order (u8 each, 0 = intact)
 	fall: PoseFall?,
 	getUp: PoseGetUp?,
 	hand: Hand, -- the server's item hand after `lastSeq`
@@ -553,13 +559,19 @@ export type PoseSource = {
 	hand: Hand?, -- the fighter's item hand (empty when omitted)
 	swing: SwingState?, -- the fighter's swing (idle when omitted)
 	lastHit: HitCue?,
+	damage: { number }?, -- six component damages (zeros when omitted)
 }
 
 -- slot, userId, lastSeq, mode, flags, u16 aim yaw, i8 aim pitch, u32 assignment, u8 held, u8 hand mode, f32 throwHeld,
 -- f32 setCharge, 9 vectors, 4 numbers
-local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 4 + 1 + 1 + 4 + 4 + 9 * 12 + 4 * 4
+local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 4 + 1 + 1 + 4 + 4 + 9 * 12 + 4 * 4 + 6 -- + 6 u8 component damages
 -- After the fighters: u8 count, then per item u8 index, u8 status, u8 holder slot, u16 throws, position, right, up.
 local ITEM_BYTES = 1 + 1 + 1 + 2 + 3 * 12
+-- Version 5: status byte bit 7 says an impact follows the item: u32 serial, u8 target slot, u8 region code (0 none, else
+-- PracticeTarget.REGIONS), u16 speed in 1/8 stud/s, point 3 x f32. 20 bytes (41 per item without, 61 with).
+local IMPACT_BIT = 128
+local IMPACT_BYTES = 4 + 1 + 1 + 2 + 12
+local SPEED_UNIT = 8
 local HAND_MODES = { "Idle", "Charging", "Set" } :: { HandMode }
 local STATUSES = { "Grounded", "Held", "InFlight" } :: { ItemStatus }
 local FALL_BYTES = 5 * 12 + 2 * 4
@@ -667,6 +679,11 @@ end
 function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { PoseItem }?): buffer
 	local itemList: { PoseItem } = items or {}
 	local size = 1 + 8 + 1 + 1 + ITEM_BYTES * #itemList
+	for _, item in itemList do
+		if item.impact ~= nil then
+			size += IMPACT_BYTES
+		end
+	end
 	for _, source in sources do
 		size += FIGHTER_BASE
 		local swing = source.swing
@@ -724,6 +741,11 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { Pose
 		for _, x in { state.stumbleBlend, state.turnRate, state.bank, state.crouch } do
 			at = writeNumber(b, at, x)
 		end
+		local damage = source.damage
+		for index = 1, 6 do
+			buffer.writeu8(b, at, if damage then math.clamp(math.floor((damage[index] or 0) + 0.5), 0, 255) else 0)
+			at += 1
+		end
 		if fall then
 			for _, v in { fall.pivot, fall.direction, fall.footOffsets[1], fall.footOffsets[2], fall.angularVelocity } do
 				at = writeVector(b, at, v)
@@ -747,13 +769,22 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { Pose
 	at += 1
 	for _, item in itemList do
 		buffer.writeu8(b, at, item.index)
-		buffer.writeu8(b, at + 1, (table.find(STATUSES, item.status) or 1) - 1)
+		local impact = item.impact
+		buffer.writeu8(b, at + 1, (table.find(STATUSES, item.status) or 1) - 1 + (if impact then IMPACT_BIT else 0))
 		buffer.writeu8(b, at + 2, item.holder)
 		buffer.writeu16(b, at + 3, item.throws % 65536)
 		at += 5
 		at = writeVector(b, at, item.position)
 		at = writeVector(b, at, item.right)
 		at = writeVector(b, at, item.up)
+		if impact then
+			buffer.writeu32(b, at, impact.serial % 4294967296)
+			buffer.writeu8(b, at + 4, impact.target)
+			buffer.writeu8(b, at + 5, if impact.region then (table.find(PracticeTarget.REGIONS, impact.region) or 0) else 0)
+			buffer.writeu16(b, at + 6, math.clamp(math.floor(impact.speed * SPEED_UNIT + 0.5), 0, 65535))
+			writeVector(b, at + 8, impact.point)
+			at += IMPACT_BYTES
+		end
 	end
 	return b
 end
@@ -803,6 +834,11 @@ function DuelNet.decodePose(data: any): Pose?
 			n[index] = buffer.readf32(b, at)
 			at += 4
 		end
+		local damage = {}
+		for index = 1, 6 do
+			damage[index] = buffer.readu8(b, at)
+			at += 1
+		end
 		local fighter: PoseFighter = {
 			slot = slot,
 			assignment = assignment,
@@ -824,6 +860,7 @@ function DuelNet.decodePose(data: any): Pose?
 			crouch = n[4],
 			legMissing = { bit32.band(flags, LEFT_BIT) ~= 0, bit32.band(flags, RIGHT_BIT) ~= 0 },
 			destroyed = bit32.band(flags, DESTROYED_BIT) ~= 0,
+			damage = damage,
 			fall = nil,
 			getUp = nil,
 			hand = { held = held, mode = handMode :: HandMode, throwHeld = throwHeld, setCharge = setCharge },
@@ -926,14 +963,16 @@ function DuelNet.decodePose(data: any): Pose?
 	end
 	local itemCount = buffer.readu8(b, at)
 	at += 1
-	if at + ITEM_BYTES * itemCount ~= length then
-		return nil
-	end
 	local items: { PoseItem } = {}
 	for _ = 1, itemCount do
+		if at + ITEM_BYTES > length then
+			return nil
+		end
 		local index = buffer.readu8(b, at)
 		local def = Tuning.Pickups.Items[index]
-		local status: ItemStatus? = STATUSES[buffer.readu8(b, at + 1) + 1]
+		local statusByte = buffer.readu8(b, at + 1)
+		local hasImpact = statusByte >= IMPACT_BIT
+		local status: ItemStatus? = STATUSES[(statusByte % IMPACT_BIT) + 1]
 		if def == nil or status == nil then
 			return nil
 		end
@@ -943,6 +982,25 @@ function DuelNet.decodePose(data: any): Pose?
 		position, at = readVector(b, at)
 		right, at = readVector(b, at)
 		up, at = readVector(b, at)
+		local impact: ItemImpact? = nil
+		if hasImpact then
+			if at + IMPACT_BYTES > length then
+				return nil
+			end
+			local regionCode = buffer.readu8(b, at + 5)
+			if regionCode > #PracticeTarget.REGIONS then
+				return nil
+			end
+			local region: string? = if regionCode == 0 then nil else PracticeTarget.REGIONS[regionCode]
+			impact = {
+				serial = buffer.readu32(b, at),
+				target = buffer.readu8(b, at + 4),
+				region = region,
+				speed = buffer.readu16(b, at + 6) / SPEED_UNIT,
+				point = (readVector(b, at + 8)),
+			}
+			at += IMPACT_BYTES
+		end
 		table.insert(items, {
 			index = index,
 			id = def.id,
@@ -952,7 +1010,11 @@ function DuelNet.decodePose(data: any): Pose?
 			position = position,
 			right = right,
 			up = up,
+			impact = impact,
 		})
+	end
+	if at ~= length then
+		return nil
 	end
 	return { time = time, fighters = fighters, items = items }
 end

@@ -5,6 +5,8 @@
 -- the visible robot: the stance frame (Legs), torso tilt, bank, twist and waist/neck posture, the relaxed or swinging
 -- arms (ArmChain, Swing.Pose) and the kinematic fall (a rotation about the fall pivot). Pure Luau plus Vector3.
 --
+-- A broken region's boxes are omitted (Options.broken), so they stop intercepting cuts.
+--
 -- Approximations against what a client draws (it smooths and animates; the server must not):
 --   * the lean the torso tilts to is the simulation's lean plus the push-off lean computed straight from acceleration and
 --     velocity (RobotView low-passes both);
@@ -13,7 +15,6 @@
 --     normalized-linear in the hand's axes (RobotView slerps);
 --   * a fallen fighter is the kinematic fall pose (RobotView drives the visible body with a ragdoll while Fallen) and a
 --     getting-up fighter is the kinematic get-up pose (no blend from where the ragdoll lay);
---   * a broken region is not removed here (Phase B).
 
 local Tuning = require(script.Parent.Tuning)
 local ArmChain = require(script.Parent.ArmChain)
@@ -34,6 +35,7 @@ export type Box = PracticeTarget.Box
 export type Options = {
 	posture: Posture.State?, -- the head and torso posture (a fresh, neutral one when omitted)
 	swing: Swing.Pose?, -- the attack pose while swinging (Swing.pose), else nil
+	broken: { [string]: boolean }?, -- Pass 4 Task 1: broken regions (DuelInjury.broken); their boxes are omitted
 }
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -274,7 +276,7 @@ end
 
 -- The six regions' boxes for a fighter in `state` (a Controller.State, or a replicated pose's fields): upright and
 -- stumbling bodies as RobotView.uprightPose, fallen and getting-up bodies as its kinematic fall.
-function FighterBody.boxes(state: Controller.State, options: Options?): { Box }
+local function allBoxes(state: Controller.State, options: Options?): { Box }
 	local posture = if options and options.posture then options.posture else Posture.new()
 	if (state.mode == "Fallen" or state.mode == "GettingUp") and state.fall ~= nil and (state.mode == "Fallen" or state.getUp ~= nil) then
 		return fallBoxes(state, posture)
@@ -289,6 +291,22 @@ function FighterBody.boxes(state: Controller.State, options: Options?): { Box }
 		banking = true,
 		swing = if options then options.swing else nil,
 	})
+end
+
+function FighterBody.boxes(state: Controller.State, options: Options?): { Box }
+	local boxes = allBoxes(state, options)
+	local broken = if options then options.broken else nil
+	if broken == nil or next(broken) == nil then
+		return boxes
+	end
+	local kept: { Box } = {}
+	for _, box in boxes do
+		local region = box.region
+		if region == nil or not broken[region] then
+			table.insert(kept, box)
+		end
+	end
+	return kept
 end
 
 return FighterBody

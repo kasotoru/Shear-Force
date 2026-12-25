@@ -84,6 +84,7 @@ local Swing = require(script.Parent.Swing)
 local Strike = require(script.Parent.Strike)
 local Posture = require(script.Parent.Posture)
 local FighterBody = require(script.Parent.FighterBody)
+local DuelInjury = require(script.Parent.DuelInjury)
 
 local Duel = Tuning.Duel
 local RATE = Tuning.Simulation.StepRate
@@ -101,6 +102,16 @@ export type HistoryEntry = { seq: number, position: Vector3, mode: number }
 
 -- One stepped record, planned before it is simulated (see DuelSession.step).
 type Planned = { seq: number, stamp: number, tick: DuelNet.Tick, hold: DuelItems.Hold?, throwHold: DuelItems.Hold?, stale: boolean }
+
+export type HitDamage = {
+	dealt: number,
+	after: number,
+	threshold: number,
+	broke: boolean,
+	down: boolean,
+	ignored: string?,
+	dropped: string?,
+}
 
 -- One sword contact, appended to Session.hits (Phase 3): the HitCue fields plus who and when. `time` is the simulation
 -- timestamp of the contact's step, `seq` the attacker's record, `update` the DuelSession.step call.
@@ -121,6 +132,22 @@ export type HitEvent = {
 	poseSeq: number?, -- the record seq of that snapshot (nil: target 0; diagnostic)
 	verdict: string, -- "immediate" | "deferred" | "deadline" | "departed" | "rebase" | "overflow"
 	resolved: number, -- session time the verdict was made
+	-- Pass 4 Task 1: what the contact did to the target's components (nil for an arena contact, or no damage applied:
+	-- the target left or was replaced before the verdict).
+	damage: HitDamage?,
+}
+
+-- One item impact, appended to Session.impacts (Pass 4 Task 2 Phase 4): the DuelItems event plus when. No damage or stagger
+-- (Task 3); `thrower` is the slot that released the item.
+export type ImpactLogEvent = {
+	item: string,
+	serial: number,
+	target: number,
+	region: string?,
+	point: Vector3,
+	speed: number,
+	time: number,
+	thrower: number,
 }
 
 -- A sweep waiting for its verdict (see the header): the captured sweep, the swing it belongs to, and the occupant of each
@@ -166,6 +193,10 @@ export type Fighter = {
 	swing: Swing.Swing, -- the fighter's sword swing (no scene: the session sweeps it, see DuelSession.step)
 	posture: Posture.State, -- head and torso posture from the aim, as the view computes it (shapes the hit boxes)
 	lastHit: DuelNet.HitCue?, -- the fighter's newest sword contact
+	injury: DuelInjury.DuelInjury, -- component damage and its limits (fresh at a new assignment, kept across a resync)
+	throwCap: number, -- the injury's throw cap, passed to DuelItems.stepHand
+	destroyedAt: number?, -- session time the fighter was destroyed (head or torso broken); it is restored Duel.DisabledResetTime later
+	damagedSerial: number, -- the newest of its own contacts (Swing.Hit.serial, strictly increasing) already applied as damage
 	pending: { Pending }, -- sweeps awaiting a verdict, oldest first (bounded by DuelSession.MaxPending)
 	plan: { Planned },
 	bodyBoxes: { Strike.Box }?, -- cached hit boxes, cleared whenever the fighter steps
@@ -216,6 +247,7 @@ export type Session = typeof(setmetatable(
 		arena: { Strike.Box }, -- the arena's boxes (Strike.worldBoxes), built once
 		contactDeadline: number, -- seconds after a sweep's time at which an unresolved verdict is forced
 		hits: { HitEvent }, -- every sword contact in order (the oldest are dropped past Tuning.Duel.HitLog)
+		impacts: { ImpactLogEvent }, -- every item impact on a fighter or (first, hard) the arena (the oldest dropped past Tuning.Duel.ImpactLog)
 		itemTime: number, -- fixed steps owed to the items in flight
 		stepCount: number,
 		timelineBreaks: number, -- re-anchors forced by a non-contiguous stamp (diagnostic; expected 0)
@@ -249,6 +281,7 @@ function DuelSession.new(world: World.World, spawns: { Spawn }, available: { str
 		arena = Strike.worldBoxes(world),
 		contactDeadline = Duel.StaleTime + 2 * STEP,
 		hits = {},
+		impacts = {},
 		itemTime = 0,
 		stepCount = 0,
 		timelineBreaks = 0, -- steps that broke the contiguous stamp rule and were re-anchored (diagnostic; expected 0)
@@ -313,7 +346,73 @@ local function covered(targets: { { slot: number, fighter: Fighter } }, t: numbe
 	return true
 end
 
--- Publish one final sword contact: the attacker's newest cue and the session's hit log.
+-- Sync the fighter's swing and throw to its injuries (arm, leg and destroyed limits).
+local function syncLimits(fighter: Fighter)
+	local injury = fighter.injury
+	fighter.swing:setLimits(injury:gripSide() or 1, injury:canCommit(), injury:canSwing())
+	fighter.throwCap = injury:throwCap()
+end
+
+-- Feed one final contact to the Pass 3 Damage rules, once, and apply what the break does to the target fighter
+-- (PlayerInjury.apply's consequences). `victim` is the fighter that owned the hit box AND still holds its slot with the
+-- same assignment (nil: it left or was replaced: no damage). Arena contacts (target 0) deal none. Every verdict (immediate,
+-- deferred, deadline, departed, rebase, overflow) ends in publishHit, which calls this exactly once per contact; the
+-- attacker's Swing.Hit.serial only ever rises, so `damagedSerial` also refuses a repeated contact.
+local function applyDamage(self: Session, attacker: Fighter, hit: Swing.Hit, target: number, victim: Fighter?, time: number): HitDamage?
+	if target == 0 or victim == nil or hit.region == nil or self.slots[target] ~= victim then
+		return nil
+	end
+	if hit.serial <= attacker.damagedSerial then
+		return nil
+	end
+	attacker.damagedSerial = hit.serial
+	local injury = victim.injury
+	local gripBefore = injury:gripSide()
+	local event = injury.damage:apply(hit.region, hit.result, hit.cut)
+	local dropped: string? = nil
+	if event.broke then
+		local region = hit.region
+		if region == "LeftArm" or region == "RightArm" then
+			local lostSide = if region == "RightArm" then 1 else -1
+			if lostSide == gripBefore then
+				-- The holding arm: the swing and any throw end, and the held item falls once, as a disconnect drops it.
+				victim.swing:cancel("arm lost")
+				-- Sweeps of the severed swing that land after this contact never publish; those at or before it (a
+				-- simultaneous or earlier trade) still resolve normally.
+				for index = #victim.pending, 1, -1 do
+					if victim.pending[index].t > time + 1e-9 then
+						table.remove(victim.pending, index)
+					end
+				end
+				local item = self.items:drop(victim.hand, victim.controller:getState() :: any, victim.hold, victim.slot)
+				if item ~= nil then
+					dropped = item.id
+				end
+			end
+		elseif region == "LeftLeg" or region == "RightLeg" then
+			victim.controller:setLegs(not injury:isBroken("LeftLeg"), not injury:isBroken("RightLeg"))
+		end
+		if event.down then
+			victim.controller:destroy(region .. " destroyed")
+			if victim.destroyedAt == nil then
+				victim.destroyedAt = self.time
+			end
+		end
+	end
+	syncLimits(victim)
+	victim.bodyBoxes = nil
+	return {
+		dealt = event.dealt,
+		after = event.after,
+		threshold = event.threshold,
+		broke = event.broke,
+		down = event.down,
+		ignored = event.ignored,
+		dropped = dropped,
+	}
+end
+
+-- Publish one final sword contact: the attacker's newest cue and the session's hit log (and its damage).
 local function publishHit(
 	self: Session,
 	attacker: Fighter,
@@ -323,8 +422,10 @@ local function publishHit(
 	target: number,
 	poseTime: number?,
 	verdict: string,
-	poseSeq: number?
+	poseSeq: number?,
+	victim: Fighter?
 )
+	local damage = applyDamage(self, attacker, hit, target, victim, time)
 	local cue: DuelNet.HitCue = {
 		serial = hit.serial,
 		swing = hit.swing,
@@ -353,6 +454,7 @@ local function publishHit(
 		poseSeq = if target ~= 0 then poseSeq else nil,
 		verdict = verdict,
 		resolved = self.time,
+		damage = damage,
 	})
 	if #self.hits > Duel.HitLog then
 		table.remove(self.hits, 1)
@@ -392,7 +494,13 @@ local function resolveEntry(self: Session, attacker: Fighter, entry: Pending, ve
 	Swing.settle(attacker.swing, hit, entry.swing, entry.activeTime)
 	attacker.bodyBoxes = nil
 	local target = if hit.region ~= nil then (owner[hit.box] or 0) else 0
-	publishHit(self, attacker, entry.seq, entry.t, hit, target, poses[target], verdict, poseSeqs[target])
+	local victim: Fighter? = nil
+	for _, t in entry.targets do
+		if t.slot == target and self.slots[t.slot] == t.fighter then
+			victim = t.fighter
+		end
+	end
+	publishHit(self, attacker, entry.seq, entry.t, hit, target, poses[target], verdict, poseSeqs[target], victim)
 	table.clear(attacker.pending)
 	return true
 end
@@ -590,6 +698,10 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		swing = Swing.new(nil),
 		posture = Posture.new(),
 		lastHit = nil,
+		injury = DuelInjury.new(),
+		throwCap = 1,
+		destroyedAt = nil,
+		damagedSerial = 0,
 		pending = {},
 		plan = {},
 		bodyBoxes = nil,
@@ -658,7 +770,7 @@ function DuelSession.leave(self: Session, id: number): number?
 	table.clear(fighter.pending) -- its unresolved sweeps go with it
 	resolvePending(self, true) -- sweeps aimed at it end now, on the arena only, before a newcomer takes the slot
 	-- A held item leaves the hand once, from the last valid hold pose, with the fighter's last velocity.
-	self.items:drop(fighter.hand, fighter.controller:getState(), fighter.hold)
+	self.items:drop(fighter.hand, fighter.controller:getState(), fighter.hold, fighter.slot)
 	self.generationFloor = math.max(self.generationFloor, fighter.generation + 1)
 	local nextUp = table.remove(self.waiting, 1)
 	if nextUp then
@@ -897,7 +1009,7 @@ function DuelSession.bodyBoxes(self: Session, slot: number): { Strike.Box }
 	end
 	local state = fighter.controller:getState()
 	local pose = fighter.swing:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
-	local boxes = FighterBody.boxes(state, { posture = fighter.posture, swing = pose })
+	local boxes = FighterBody.boxes(state, { posture = fighter.posture, swing = pose, broken = fighter.injury:broken() })
 	fighter.bodyBoxes = boxes
 	return boxes
 end
@@ -930,7 +1042,18 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 	local pendingBefore = hand.mode ~= "Idle"
 	-- Items: decided once, here, from the record (a fall drops the held item, a press picks up or throws). A swing under
 	-- way refuses a power press.
-	local event = self.items:applyRecord(fighter.slot, hand, record, state, fighter.hold, STEP, entry.throwHold, swing:busy())
+	local event = self.items:applyRecord(
+		fighter.slot,
+		hand,
+		record,
+		state,
+		fighter.hold,
+		STEP,
+		entry.throwHold,
+		swing:busy(),
+		fighter.throwCap,
+		fighter.injury:canPickUp()
+	)
 	if event == "picked" then
 		fighter.hold = nil
 	end
@@ -1081,7 +1204,8 @@ local function contacts(self: Session, due: { Due }, tick: number)
 					target,
 					if poses then poses[target] else nil,
 					"immediate",
-					if poseSeqs then poseSeqs[target] else nil
+					if poseSeqs then poseSeqs[target] else nil,
+					if target ~= 0 then self.slots[target] else nil
 				)
 			end
 		end
@@ -1096,6 +1220,29 @@ local function correct(self: Session, fighter: Fighter)
 		fighter.corrections += 1
 		table.insert(self.outbox, stateMessage(fighter, "correction"))
 	end
+end
+
+-- A destroyed fighter stays disabled for Duel.DisabledResetTime, then the server restores it fully: a new DuelInjury, both
+-- legs, a controller reset at its slot spawn, no item, no swing or throw. The client learns of it through a rebase
+-- (new generation + a full state message), the same path every resync takes.
+local function restoreIfDue(self: Session, fighter: Fighter)
+	local at = fighter.destroyedAt
+	if at == nil or self.time - at < Duel.DisabledResetTime - 1e-9 then
+		return
+	end
+	self.items:drop(fighter.hand, fighter.controller:getState() :: any, fighter.hold, fighter.slot)
+	fighter.hold = nil
+	fighter.controller:reset()
+	fighter.controller:setLegs(true, true)
+	fighter.injury = DuelInjury.new()
+	fighter.destroyedAt = nil
+	fighter.swing:cancel("restored")
+	syncLimits(fighter)
+	Posture.reset(fighter.posture)
+	fighter.bodyBoxes = nil
+	newGeneration(self, fighter, true)
+	fighter.corrections += 1
+	table.insert(self.outbox, stateMessage(fighter, "correction"))
 end
 
 -- Advance server time by dt (any length: each fighter steps in fixed steps as its records allow). See the header for the
@@ -1138,11 +1285,35 @@ function DuelSession.step(self: Session, dt: number)
 	for _, fighter in order do
 		table.clear(fighter.plan)
 		correct(self, fighter)
+		restoreIfDue(self, fighter)
 	end
 	-- Items in flight move after the fighters, in fixed steps.
 	self.itemTime += dt
 	while self.itemTime >= STEP - 1e-9 do
-		self.items:step(STEP)
+		local slots: { number } = {}
+		for slot in self.slots do
+			table.insert(slots, slot)
+		end
+		table.sort(slots)
+		for _, event in
+			self.items:step(STEP, function(slot: number)
+				return self:bodyBoxes(slot)
+			end, slots)
+		do
+			table.insert(self.impacts, {
+				item = event.item,
+				serial = event.serial,
+				target = event.target,
+				region = event.region,
+				point = event.point,
+				speed = event.speed,
+				time = self.time,
+				thrower = event.thrower,
+			})
+			if #self.impacts > Duel.ImpactLog then
+				table.remove(self.impacts, 1)
+			end
+		end
 		self.itemTime -= STEP
 	end
 end
@@ -1174,6 +1345,7 @@ function DuelSession.poseSources(self: Session): { DuelNet.PoseSource }
 				hand = DuelItems.copyHand(fighter.hand),
 				swing = fighter.swing:capture(),
 				lastHit = fighter.lastHit,
+				damage = fighter.injury:values(),
 			})
 		end
 	end

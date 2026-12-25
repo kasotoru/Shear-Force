@@ -7,6 +7,7 @@ local DuelNet = require(Shared.DuelNet)
 local DuelItems = require(Shared.DuelItems)
 local DuelEdges = require(Shared.DuelEdges)
 local DuelSession = require(Shared.DuelSession)
+local DuelInjury = require(Shared.DuelInjury)
 local Pickups = require(Shared.Pickups)
 local Swing = require(Shared.Swing)
 
@@ -320,6 +321,13 @@ T.test("duelcombat: one outcome per swing; a second swing is a second outcome", 
 	T.check(#rig.session.hits == 1 and fighter(rig, 1).swing.hits == 1, "still one")
 	local swingAfter = fighter(rig, 1).swing
 	T.check(swingAfter.phase == "Idle" and swingAfter.swings == 1, "back to Idle after one swing")
+	-- Pass 4 Task 1: the first clean cut broke B's head and destroyed it. This test counts outcomes, not damage: B is put
+	-- back (a fresh DuelInjury, the controller at its spawn) so the second swing meets the same body.
+	local victim = fighter(rig, 2)
+	victim.injury = DuelInjury.new()
+	victim.destroyedAt = nil
+	victim.controller:reset()
+	victim.bodyBoxes = nil
 	tap(a, a.seq + 10)
 	run(rig, 50)
 	local hits = rig.session.hits
@@ -955,6 +963,105 @@ T.test("duelcombat: a defender leaving with a verdict pending is never named by 
 	T.check(pendingOf(rig, 1) == 0, "nothing left pending")
 end)
 
+T.test("duelcombat: assignment cleanup: attacker leave, defender rebase, attacker rebase, a new swing reaching Active", function()
+	-- Attacker leaves with a verdict pending: its queue is dropped, nothing is published, nothing is left over.
+	local leaver = movingRig()
+	local seen = 0
+	runWithBurst(leaver, 70, 2, 24, 9, function(f: number)
+		if f == 27 then
+			seen = pendingOf(leaver, 1)
+			T.check(leaver.session:leave(1) == 1, "the attacker leaves")
+			leaver.pilots[1].paused = true
+		end
+	end)
+	T.check(seen > 0, "setup: a verdict was pending when the attacker left (" .. seen .. ")")
+	T.check(#leaver.session.hits == 0, "attacker leave: its queued sweeps publish nothing, got " .. #leaver.session.hits)
+	T.check(pendingOf(leaver, 1) == 0, "attacker leave: nothing left pending")
+	T.check((leaver.session :: any).timelineBreaks == 0, "attacker leave: no timeline re-anchor")
+
+	-- Defender rebase with a verdict pending: resolved at once, before its history is cleared. Scan the frame it happens at;
+	-- at least one frame must have a queued sweep that makes contact (verdict "rebase").
+	local rebaseHits = 0
+	for resyncAt = 25, 33 do
+		local rebased = movingRig()
+		local w, sample = cueWatcher(rebased)
+		local queued = 0
+		runWithBurst(rebased, 70, 2, 24, 9, function(f: number)
+			if f == resyncAt then
+				queued = pendingOf(rebased, 1)
+				rebased.session:resync(2)
+				T.check(pendingOf(rebased, 1) == 0, "defender rebase @" .. f .. ": the queue is decided before the history is cleared")
+			end
+			sample()
+		end)
+		local hit = rebased.session.hits[1]
+		T.check(#rebased.session.hits <= 1 and w.cues == #rebased.session.hits, "defender rebase @" .. resyncAt .. ": one result, one cue")
+		T.check(w.early == 0 and pendingOf(rebased, 1) == 0, "defender rebase @" .. resyncAt .. ": no provisional cue, nothing pending")
+		T.check((rebased.session :: any).timelineBreaks == 0, "defender rebase @" .. resyncAt .. ": no timeline re-anchor")
+		if hit ~= nil and verdictOf(hit) == "rebase" then
+			rebaseHits += 1
+			T.check(
+				queued > 0 and hit.target == 2,
+				"defender rebase @" .. resyncAt .. ": a queued sweep hit on the old boxes: " .. describe(hit)
+			)
+		end
+		T.note(
+			"duelcombat defender rebase @"
+				.. resyncAt
+				.. ": queued "
+				.. queued
+				.. ", "
+				.. (if hit then describe(hit) .. " verdict " .. tostring(verdictOf(hit)) else "no hit")
+		)
+	end
+	T.check(rebaseHits >= 1, "defender rebase: at least one frame decides a queued sweep as verdict rebase, got " .. rebaseHits)
+
+	-- Attacker rebase: its pending sweeps are kept and still resolve once the defender is covered.
+	local keeper = movingRig()
+	local kept, after = 0, -1
+	runWithBurst(keeper, 70, 2, 24, 9, function(f: number)
+		if f == 27 then
+			kept = pendingOf(keeper, 1)
+			keeper.session:resync(1)
+			after = pendingOf(keeper, 1)
+			keeper.pilots[1].paused = true
+		end
+	end)
+	T.check(kept > 0 and after == kept, "attacker rebase keeps its pending sweeps: " .. kept .. " -> " .. after)
+	T.check(pendingOf(keeper, 1) == 0, "attacker rebase: the kept sweeps resolved, nothing left pending")
+	T.check(#keeper.session.hits <= 1, "attacker rebase: at most one hit")
+
+	-- A new swing reaching Active first resolves the old queue (verdict "deadline"). With the shipped tuning this path is
+	-- unreachable through input: a silent defender is covered by StaleTime (0.2 s) or the MaxLead gap (0.3 s), and the
+	-- default contactDeadline (~0.217 s) fires first, all well before the next swing can reach Active (>= ~0.45 s after
+	-- the first). So the test widens StaleTime and MaxLead and disables the timed deadline, to isolate the new-swing drain.
+	local savedLead, savedStale = Tuning.Duel.MaxLead, Tuning.Duel.StaleTime
+	Tuning.Duel.MaxLead, Tuning.Duel.StaleTime = 1.0, 3
+	local rig = movingRig()
+	rig.session.contactDeadline = 1e6 -- only the new swing can force it
+	tap(rig.pilots[1], 96)
+	local pendingBefore, pendingAtSecond, hitsAtSecond = 0, -1, -1
+	runWithBurst(rig, 140, 2, 24, 80, function(_f: number)
+		local fi = fighter(rig, 1)
+		pendingBefore = math.max(pendingBefore, pendingOf(rig, 1))
+		if hitsAtSecond < 0 and (fi.swing :: any).swings == 2 and fi.swing.phase == "Active" then
+			hitsAtSecond = #rig.session.hits -- the first swing's verdict is stamped as the second reaches Active
+			pendingAtSecond = pendingOf(rig, 1)
+		end
+	end)
+	Tuning.Duel.MaxLead, Tuning.Duel.StaleTime = savedLead, savedStale
+	T.check(pendingBefore >= 10, "setup: the first swing's sweeps waited on the silent defender, got " .. pendingBefore)
+	T.check(hitsAtSecond == 1 and pendingAtSecond == 0, "new swing: the old queue resolved as the second reached Active")
+	T.check(#rig.session.hits == 2, "new swing: exactly one result per swing, got " .. #rig.session.hits)
+	T.check(
+		verdictOf(rig.session.hits[1]) == "deadline",
+		"new swing: old swing's verdict is deadline, got " .. tostring(verdictOf(rig.session.hits[1]))
+	)
+	T.check(rig.session.hits[1].time < rig.session.hits[2].time, "new swing: results in swing order")
+	T.check(pendingOf(rig, 1) == 0, "new swing: nothing left pending")
+	T.check((rig.session :: any).timelineBreaks == 0, "new swing: no timeline re-anchor")
+end)
+
 T.test("duelcombat: the attacker keeps stepping, and moving, while a verdict is pending", function()
 	local rig = movingRig()
 	rig.pilots[1].move = function(seq: number): Vector3
@@ -1362,4 +1469,29 @@ T.test("duelcombat: the pose codec carries the swing and the last hit", function
 		stop ~= nil and stop.region == nil and stop.part == "Crate" and stop.target == 0,
 		"a crate stop: " .. tostring(stop and stop.part)
 	)
+end)
+
+T.test("duelcombat: smoke: a clean committed torso cut deals 3 and destroys; the break is replicated and restored", function()
+	local rig = faceToFace(3.5)
+	local a = rig.pilots[1]
+	a.pitch = 0.1
+	hold(a, 20, 40)
+	run(rig, 80)
+	local hit = rig.session.hits[1]
+	T.check(
+		hit ~= nil and hit.region == "Torso" and hit.cut == "Committed" and hit.result == "clean",
+		"a clean committed torso cut: " .. describe(hit)
+	)
+	local damage = (hit :: DuelSession.HitEvent).damage
+	T.check(damage ~= nil and damage.dealt == 3 and damage.after == 3 and damage.broke and damage.down, "it deals 3 and destroys")
+	local victim = fighter(rig, 2)
+	T.check(victim.injury:destroyed() and victim.controller:getState().destroyed ~= nil, "B is destroyed")
+	T.check(#rig.session.hits == 1 and fighter(rig, 1).damagedSerial == 1, "one contact, one application")
+	local sources = rig.session:poseSources()
+	local decoded = DuelNet.decodePose(DuelNet.encodePose(1, sources, rig.session:poseItems())) :: DuelNet.Pose
+	T.check(decoded.fighters[2].damage[2] == 3 and decoded.fighters[2].destroyed, "the pose carries the damage")
+	T.check(DuelInjury.fromDamage(decoded.fighters[2].damage):destroyed(), "a client rebuilds the injury")
+	rig.session.time += Tuning.Duel.DisabledResetTime
+	run(rig, 2)
+	T.check(not victim.injury:destroyed() and victim.controller:getState().destroyed == nil, "restored after the disabled time")
 end)

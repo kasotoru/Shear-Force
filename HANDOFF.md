@@ -4,7 +4,114 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact) is checked offline; the Founder two-client check is pending.** Phases B (damage) and C (shove and dodge) have not started. Phases 3-4 have not started.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is checked offline; its Founder check is pending (see "Task 2 Phase 4" below).** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence. Phases 3-4 have not started.
+
+### Task 2 Phase 4: distinguish cuts and rock impacts (uncommitted, on `5ebe96a`)
+
+**Status: checked offline; the Founder check is pending. Rock impacts deal no damage or interruption yet (Task 3).**
+
+- **Server rules** (`ItemFlight.step` extras, `DuelItems.step`, `DuelSession.step` files `Session.impacts`):
+  - A flying item strikes a fighter once per flight, on the fighter's body boxes. The thrower or dropper is ignored for `Tuning.Duel.ItemSelfIgnore` = 0.25 s after release.
+  - The arena cue is recorded only for a flight's first impact, and only at speed >= `Tuning.Duel.ArenaImpactCueSpeed` = 6. A fighter hit first means no arena cue on that flight.
+  - `DuelItems.drop` takes the dropper's slot. `Duel.ImpactLog` = 512 events are kept.
+- **Wire v5:** `PoseItem.impact = {serial, target, region, point, speed}`. An item is 41 B, or 61 B with an impact.
+- **Approximations:** impacts test the fighters' current boxes (no per-tick deferral like sword sweeps), and a sample already inside a box is ignored.
+- **Client cues** (`DuelEdges.swingCue`, `cueStyle`, `cueReady`, `impactStep`, `impactLabel`, `impactStrength`):
+  - Windup is amber for a quick cut and red-orange for a committed one, with a growing arc and a pulse at full draw.
+  - Active is a neon edge. Recovery is grey, then a green ready flash when the swing returns to Idle.
+  - HUD words: WINDUP / CUTTING / RECOVERING.
+  - A rock impact is a burst with a "ROCK → HEAD" label plus a region flash. An arena impact is dust.
+  - No duplicate local reactions were found in the duel client; the server cue is the only source.
+  - Type-checked only: all of it is drawing.
+- **Verified** in `tests/spec/duelitemimpact.spec.luau` (13 tests), through the real codecs and `DuelSession`: one impact per throw at a standing or walking B, with a bounce and no damage; each observer shows each impact once (lossy and duplicated packets, a late joiner, a rising serial); thrower, repeat and dropper exclusions; the arena rule; pickup and throw counts unchanged; cut cue phase order and the ready edge matching `Swing` for quick, committed and replicated swings.
+- **Fixed in review:** `impactStep` seeds 0 for an item seen with no impact, so the session's first rock impact shows (it was silently recorded).
+- **Observation:** a rebounding rock can strike its thrower after the 0.25 s ignore window. The rules allow it.
+- **Checks.**
+
+| Command | Result |
+|---|---|
+| `run_tests.py` | 310 pass, 0 fail |
+| `tools/check.py` | 7 of 8; the file scan fails only on untracked `assets/` |
+| `git diff --check` | clean |
+
+- **Founder Studio check — 6 min.** Watch a quick cut, a committed cut, a crate-stopped cut, and a rock impact from each client. Identify when the attacker is committed and when they can act again.
+
+### Task 1 Phase 3: replicated injury and equipment state (uncommitted, on `5ebe96a`)
+
+**Status: checked offline; the Founder check is pending. No server rule changed.**
+
+- **Verified** in `tests/spec/duelreplication.spec.luau` (9 tests), through the real codecs and `DuelSession`:
+  - One pose broadcast serves every client. Two observers agree field for field (impact, damage, legMissing, destroyed, hand, items) through a clean cut, a grip-arm break and drop, a pickup, a leg break, a terminal hit and the restore.
+  - Movement shows in the pose: hop peak 6.00, crawl peak 3.00, destroyed shows mode Fallen.
+  - A mid-duel observer sees the current injuries and item holders on its first pose and replays no old cue (a first sighting only records the serial).
+  - Reconnect: a fighter who leaves and rejoins is fresh (zero damage, both legs, new assignment) and the held item drops exactly once. The opponent's injuries persist. Sweeps pending at the leave never damage the newcomer.
+- **Client helpers** moved to `DuelEdges`: `cueDamage`, `injuryNotice`, `supersededBy`, `rebaseValues` (`rebaseValues` has no test).
+- **Fix (Agent B):** a reassigned slot now clears its stale cue, damage and opponent-injury memory.
+- **Fix (orchestrator):** `Duel.luau:375`, a luau-lsp type error (the destroyed reason was passed as a boolean).
+- **Practice damage keys stay solo-only.** The duel client's only `Input.new` passes nil debug handlers. Checked by reading the code; there is no automated guard.
+- **Open question for the Founder:** reconnecting heals a fighter. That is the existing leave semantics, and a possible exploit to decide later.
+- **Checks.**
+
+| Command | Result |
+|---|---|
+| `run_tests.py` | 293 pass, 0 fail |
+| `tools/check.py` | 7 of 8; the file scan fails only on untracked `assets/` (an earlier run caught the `Duel.luau:375` type error, since fixed) |
+| `git diff --check` | clean |
+
+- **Founder Studio check — 8 min.** Play brief exchanges from both clients. Check that each player can explain what hit them, why the weapon dropped, and how the injury changed their options. Reconnect one client mid-duel and check its view of both fighters and the shared items.
+
+### Task 1 Phase 2: authoritative limb damage (uncommitted, on `5ebe96a`)
+
+**Status: checked offline; the Founder two-client check is pending.**
+
+- **Rules, and where they live.** The server applies the Pass 3 damage rules to duel fighters.
+  - `src/shared/DuelInjury.luau`: pure data on one `Damage`. `gripSide` (right preferred, nil with no arm), `legs`, `canCommit`, `canSwing`, `canPickUp`, `throwCap` (`Tuning.Injury.LightThrowCap` with no legs), `fromDamage`, `values`, `broken`.
+  - `DuelSession.applyDamage`, called from `publishHit` once per final contact, for every verdict. Arena contacts deal nothing. `Fighter.damagedSerial` refuses a repeated contact (`Swing.Hit.serial` only rises). `HitEvent.damage` records dealt, after, threshold, broke, down, ignored and dropped.
+  - Consequences: a lost holding arm cancels the swing and the throw, and the item drops once. A lost leg calls `Controller.setLegs`. A head or torso break destroys the controller. `syncLimits` feeds `Swing.setLimits` and `throwCap`.
+  - `FighterBody.boxes(…, { broken })` omits broken regions, so they stop intercepting cuts.
+  - Throw cap: `DuelItems.stepHand` and `charge` take `cap`. Pickup: `applyRecord` takes `canPickUp`, and a refusal sets `lastRefusal = "no hand"`.
+  - Restore: `restoreIfDue` runs after `Tuning.Duel.DisabledResetTime` (5 s) from the destroy. It builds a fresh injury, restores both legs, and drops the item. It cancels the swing and sends a rebase correction.
+  - Wire `DuelNet.VERSION` 4: six u8 component damages per fighter, +6 bytes each. A two-fighter pose is 347/483/571 B.
+- **Client.** `Prediction.mirrorInjury` applies the pose's legs and destroyed flag to the predicted controller. Limits and the throw cap are set at reconcile, `DuelEdges.Record.cap` feeds the replay, and `setBroken` hides broken parts. The grip hand is drawn, with a HUD notice and damage text on the hit cue. The `injurySkip` rebase heuristic is untested.
+- **Known limits.** The views (`src/client/Duel.luau` and the rig views) are type-checked only. Thrown rocks deal no damage. One sword exists, so the grip, windup and trade tests give the attacker a stand-in hand index on B's sword (setup only).
+- **Trade rule (fixed in review).** When a contact at sim time T breaks the victim's holding arm, `applyDamage` drops the victim's pending sweeps with t > T (from the severed swing). Sweeps at t <= T still resolve: an earlier or simultaneous trade lands. Covered by `duelinjury: a trade…` (before the fix, 6 of 18 scanned trades landed late).
+- **Checks.**
+
+| Command | Result |
+|---|---|
+| `run_tests.py --only duelinjury,duelcombat` | 49 pass, 0 fail |
+| `run_tests.py` | 284 pass, 0 fail |
+| `tools/check.py` | 7 of 8; the file scan fails only on untracked `assets/` |
+| `git diff --check` | clean |
+
+- **Founder Studio check — 6 min.** Break a grip during a charge and retrieve the weapon with the other client. Check leg loss, ordinary fall recovery, and a terminal hit.
+
+### Phase A contact closure, Task 1 Phase 1: verified contact timeline (on `5ebe96a`)
+
+**Status: checked offline. The Founder two-client check is pending. No gameplay source changed in this phase (test additions only).**
+
+- **Verified baseline.** Smooth delivery gives one Quick Torso glance on B at attacker record 62, point (-6.140, 7.149, -6.985), t 0.5167. These cases agree with it on target, region, result, cut, record and point within 1e-3, with one hit, one cue and `timelineBreaks == 0` (asserted in the split tests): attacker bursts of 3/6/9 frames, both fighters bursting, defender late 9, defender splits 2/20 and 6/16, the 2/22 overlap with records 47-48 resent, and the late-start split.
+- **Timing rules (`src/shared/DuelSession.luau`).**
+  - Stamp: record `seq` sits at tick `seq + tickOffset`. The offset is set once at the first step after join or rebase, and never from later batch sizes. A step is never stamped after the current tick. Time the MaxLead clamp discards is a declared gap, counted as filed.
+  - Coverage: a sweep at tick t resolves at once only when every opponent has `coveredTick >= t` (or is holding, unstarted or absent). Otherwise it waits in the attacker's pending queue (cap `MaxPending` = 32; overflow forces the oldest out).
+  - Deadline: `contactDeadline = StaleTime + 2*STEP` = 0.2 + 2/120, about 0.217 s, checked only after all ticks of the update are processed.
+- **Fallback.** The deadline verdict judges on the snapshots as filed, so a defender stale for 18 frames or more can differ from smooth (Head clean at record 61, 1.04 studs away). Accepted. Neutral steps stamp like real ones.
+- **Cleanup paths, in `duelcombat: assignment cleanup…` unless noted.**
+  - Target leaves or is replaced: resolves "departed", and the cue never names the newcomer (`a defender leaving with a verdict pending…`).
+  - Attacker leaves: its queue is dropped and nothing is published.
+  - Defender rebase: resolves the queue before its history is cleared. A scan of resync frames 25-33 gets verdict "rebase" at frames 31 and 32.
+  - Attacker rebase: keeps its pending sweeps, which resolve later.
+  - New swing reaching Active: drains the old queue with "deadline". With shipped tuning this is unreachable through input, because the silent defender is covered by StaleTime (0.2 s) or the MaxLead gap (0.3 s) before the next swing can reach Active (at least ~0.45 s later). The test widens `Tuning.Duel.MaxLead` to 1.0 and `StaleTime` to 3, disables the timed deadline, and restores them. Observed: swing 1 "deadline", swing 2 "deferred", one result per swing.
+- **Checks.**
+
+| Command | Result |
+|---|---|
+| `run_tests.py --only` (duelcombat, duel, duelitems, dueledges, pickups, throws, footwork, gait, steering, stride) | PASS 134/0 (before the new cleanup test; 135 with it) |
+| `run_tests.py` | PASS 259/0 (duelcombat alone 24/0) |
+| `tools/check.py` | 7 of 8; the file scan fails only on untracked `assets/` |
+| `git diff --check` | clean |
+
+- **Founder Studio check — 5 min.** In a two-client duel, land high and low cuts on a moving fighter, strike the crate, and left-click with throw power set. Both views should agree on each contact and the charged click throws exactly once.
 
 ### Phase A follow-up, Phase 1: late defender input changes the contact (on `f28af1d`)
 

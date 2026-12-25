@@ -9,6 +9,10 @@
 -- a pending power throws, otherwise a held sword starts a cut); up is sent so a tap or hold releases the cut; a cancel
 -- that finds a cut still drawing (Held or Windup) sends a swing cancel. The power key is refused while a cut is busy.
 
+local Tuning = require(script.Parent.Tuning)
+local Damage = require(script.Parent.Damage)
+local PracticeTarget = require(script.Parent.PracticeTarget)
+local DuelInjury = require(script.Parent.DuelInjury)
 local DuelNet = require(script.Parent.DuelNet)
 local DuelItems = require(script.Parent.DuelItems)
 local Pickups = require(script.Parent.Pickups)
@@ -76,7 +80,8 @@ end
 
 -- What a replayed record carries: the tick, the step, whether the fighter was on its feet, and the swing's pivot (the
 -- waist of the body after the step).
-export type Record = { tick: DuelNet.Tick, dt: number, onFeet: boolean, waist: Vector3 }
+-- `cap` is the throw cap in force (DuelInjury.throwCap: light throws only with no legs; nil is 1).
+export type Record = { tick: DuelNet.Tick, dt: number, onFeet: boolean, waist: Vector3, cap: number? }
 
 -- One record, in the server's per-record order: power down/up (refused while a cut is under way), primary down (a throw
 -- when a power is pending, otherwise a held sword starts a cut), primary up (releases the cut), a swing cancel, then
@@ -87,7 +92,7 @@ function DuelEdges.stepFighter(hand: DuelNet.Hand, cut: Swing.Swing, record: Rec
 	local def = if hand.held ~= 0 then Pickups.defs()[hand.held] else nil
 	local item = if def then { id = def.id } else nil
 	local pendingBefore = hand.mode ~= "Idle"
-	local result = DuelItems.stepHand(hand, tick, record.dt, hand.held ~= 0, record.onFeet, def, cut:busy())
+	local result = DuelItems.stepHand(hand, tick, record.dt, hand.held ~= 0, record.onFeet, def, cut:busy(), record.cap)
 	-- The aim is the record's own quantized yaw and pitch (the server's rule: no crosshair ray). A press starts a cut only
 	-- with no throw pending before or after this record's power edges, and none thrown by it.
 	cut:setAim(DuelNet.aimOf(tick), DuelNet.pitchOf(tick))
@@ -112,7 +117,256 @@ function DuelEdges.predictsThrow(hand: DuelNet.Hand, cut: Swing.Swing, record: R
 	end
 	local probe = DuelItems.copyHand(hand)
 	local def = Pickups.defs()[hand.held]
-	return DuelItems.stepHand(probe, record.tick, record.dt, true, record.onFeet, def, cut:busy()) == "throw"
+	return DuelItems.stepHand(probe, record.tick, record.dt, true, record.onFeet, def, cut:busy(), record.cap) == "throw"
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Replicated injuries as the client shows them (pure, so the offline specs cover what the client does)
+
+-- What a hit did, from the target's six damages (PracticeTarget.REGIONS order) in the previous and the current pose and the
+-- region the cue names. Nil with no previous pose (a first snapshot), no region (an arena contact), an unknown region, or
+-- no increase. `result` and `cut` are the cue's own: the caller fills them in (they are empty here).
+function DuelEdges.cueDamage(before: { number }?, after: { number }, region: string?): Damage.Event?
+	if before == nil or region == nil then
+		return nil
+	end
+	local index = table.find(PracticeTarget.REGIONS, region)
+	if index == nil then
+		return nil
+	end
+	local was, now = before[index] or 0, after[index] or 0
+	if now <= was then
+		return nil
+	end
+	local threshold = Damage.threshold(region)
+	local broke = now >= threshold and was < threshold
+	return {
+		region = region,
+		result = "",
+		cut = "",
+		amount = now - was,
+		dealt = now - was,
+		before = was,
+		after = now,
+		threshold = threshold,
+		broke = broke,
+		down = broke and Damage.isVital(region),
+		ignored = nil,
+	}
+end
+
+-- The own fighter's HUD line: "" when intact; "LOST: right arm  ·  quick cuts only" and so on; the destroyed line counts
+-- down from `destroyedFor` (seconds since the client first saw it destroyed; nil is 0).
+function DuelEdges.injuryNotice(values: { number }, destroyedFor: number?): string
+	local injury = DuelInjury.fromDamage(values)
+	if injury:destroyed() then
+		local left = Tuning.Duel.DisabledResetTime - (destroyedFor or 0)
+		return string.format("DESTROYED (%s lost)  ·  restoring in %d s", tostring(injury.damage.downBy), math.max(0, math.ceil(left)))
+	end
+	local lost = {}
+	for _, id in PracticeTarget.REGIONS do
+		if injury:isBroken(id) then
+			table.insert(lost, string.lower((string.gsub(id, "(%l)(%u)", "%1 %2"))))
+		end
+	end
+	if #lost == 0 then
+		return ""
+	end
+	local legs = injury:legs()
+	local how = if legs == 0 then "crawling, light throws only" elseif legs == 1 then "hopping" else ""
+	if injury:gripSide() == nil then
+		how = (if how ~= "" then how .. ", " else "") .. "no hands"
+	elseif not injury:canCommit() then
+		how = (if how ~= "" then how .. ", " else "") .. "quick cuts only"
+	end
+	return "LOST: " .. table.concat(lost, ", ") .. (if how ~= "" then "  ·  " .. how else "")
+end
+
+local function lossCount(values: { number }): number
+	local injury = DuelInjury.fromDamage(values)
+	local count = 0
+	for _, id in PracticeTarget.REGIONS do
+		if injury:isBroken(id) then
+			count += 1
+		end
+	end
+	return count
+end
+
+-- True when a rebase snapshot holds fewer losses than the pose in force (the 5 s restore): that pose must not re-apply them.
+function DuelEdges.supersededBy(rebaseValues: { number }, poseValues: { number }): boolean
+	return lossCount(rebaseValues) < lossCount(poseValues)
+end
+
+-- The damage array a rebase's controller state implies, on top of the pose in force: the vitals and the legs follow the
+-- rebase (destroyed, legMissing[1] left, [2] right); the arms are not part of a controller state and stay as in the pose.
+function DuelEdges.rebaseValues(poseValues: { number }, destroyed: boolean, legMissing: { boolean }): { number }
+	local out = table.clone(poseValues)
+	for index, id in PracticeTarget.REGIONS do
+		local broken = if Damage.isVital(id)
+			then destroyed
+			elseif id == "LeftLeg" then legMissing[1] == true
+			elseif id == "RightLeg" then legMissing[2] == true
+			else nil
+		if broken == true then
+			out[index] = math.max(out[index] or 0, Damage.threshold(id))
+		elseif broken == false then
+			out[index] = 0
+		end
+	end
+	return out
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Pass 4 Phase 4: reading a cut at normal speed. The cue is a pure function of a fighter's swing state (the own predicted
+-- swing, which follows the server's rule, or the opponent's replicated SwingState), so both fighters read the same.
+
+-- `phase` is Idle|Held|Windup|Active|Recovery; `kind` is Quick, Committed, or nil while a press is undecided. `progress`
+-- is 0..1 within the phase: Held and Windup the draw toward full (an undecided press: toward the committed threshold),
+-- Active and Recovery the share of that phase's time.
+export type Cue = { phase: string, kind: string?, progress: number }
+
+-- The fields of Swing.SwingState the cue reads (a Swing's own draw.elapsed and draw.duration fill drawElapsed and drawDuration).
+export type CueInput = {
+	phase: string,
+	kind: string?,
+	pressTime: number,
+	time: number,
+	drawElapsed: number,
+	drawDuration: number,
+}
+
+local function share(value: number, total: number): number
+	if total <= 1e-9 then
+		return 1
+	end
+	return math.clamp(value / total, 0, 1)
+end
+
+-- The cue for a swing state; `out` is reused when given.
+function DuelEdges.swingCue(state: CueInput, out: Cue?): Cue
+	local cue: Cue = out or { phase = "Idle", kind = nil, progress = 0 }
+	local phase = state.phase
+	cue.phase, cue.kind = phase, nil
+	if phase == "Idle" then
+		cue.progress = 0
+		return cue
+	end
+	local kind = state.kind
+	cue.kind = kind
+	if phase == "Held" or phase == "Windup" then
+		if kind == nil then
+			cue.progress = share(state.pressTime, Tuning.Swing.HoldThreshold)
+		else
+			cue.progress = share(state.drawElapsed, state.drawDuration)
+		end
+	elseif phase == "Active" then
+		cue.progress = share(state.time, Swing.timing((kind or "Quick") :: Swing.Kind).Active)
+	else
+		cue.progress = share(state.time, Swing.timing((kind or "Quick") :: Swing.Kind).Recovery)
+	end
+	return cue
+end
+
+-- How a cue is drawn. `color` is r,g,b 0-255; `opacity` (0..1) is the blade overlay, 0 hides it; `glow` is the bright
+-- cutting edge (neon) against the dull spent grey; `preview` (0..1) and `previewWidth` (studs) the cut-plane arc, 0
+-- hides it; `pulse` marks a committed draw at full; `word` is the HUD word ("" when free).
+export type Style = {
+	word: string,
+	color: { number },
+	opacity: number,
+	width: number,
+	glow: boolean,
+	preview: number,
+	previewWidth: number,
+	pulse: boolean,
+}
+
+local QUICK_DRAW = { 255, 205, 80 }
+local COMMITTED_DRAW = { 255, 60, 30 }
+local UNDECIDED = { 235, 235, 235 }
+local QUICK_EDGE = { 215, 245, 255 }
+local COMMITTED_EDGE = { 255, 232, 150 }
+local SPENT = { 105, 108, 114 }
+local SPENT_OPACITY = 0.6
+local SPENT_FADE = 0.85 -- share of recovery after which the spent blade fades back to normal
+
+-- The style for a cue. Quick draws pale amber with a thin preview; a committed draw is red-orange, heavier, grows with the
+-- draw and pulses at full. Active is a bright edge (committed wider and warmer); recovery is the spent blade, grey with no
+-- glow, fading out in the last share so the return to Idle is clear. `out` is reused when given.
+function DuelEdges.cueStyle(cue: Cue, out: Style?): Style
+	local style: Style = out
+		or { word = "", color = UNDECIDED, opacity = 0, width = 0.08, glow = false, preview = 0, previewWidth = 0, pulse = false }
+	local p = cue.progress
+	local committed = cue.kind == "Committed"
+	style.word, style.glow, style.pulse = "", false, false
+	style.opacity, style.preview, style.previewWidth = 0, 0, 0
+	style.width = if committed then 0.14 else 0.08
+	if cue.phase == "Held" or cue.phase == "Windup" then
+		style.word = "WINDUP"
+		if cue.kind == nil then
+			style.color = UNDECIDED
+			style.opacity, style.preview, style.previewWidth = 0.2 * p, 0.25 * p, 0.04
+		elseif committed then
+			style.color = COMMITTED_DRAW
+			style.opacity = 0.4 + 0.5 * p
+			style.preview, style.previewWidth = 0.5 + 0.5 * p, 0.06 + 0.07 * p
+			style.pulse = p >= 1 - 1e-6
+		else
+			style.color = QUICK_DRAW
+			style.opacity = 0.35 + 0.4 * p
+			style.preview, style.previewWidth = 0.4 + 0.3 * p, 0.045
+		end
+	elseif cue.phase == "Active" then
+		style.word = "CUTTING"
+		style.color = if committed then COMMITTED_EDGE else QUICK_EDGE
+		style.opacity, style.glow = 1, true
+	elseif cue.phase == "Recovery" then
+		style.word = "RECOVERING"
+		style.color = SPENT
+		local fade = math.clamp((p - SPENT_FADE) / (1 - SPENT_FADE), 0, 1)
+		style.opacity = SPENT_OPACITY * (1 - fade * fade * (3 - 2 * fade))
+	end
+	return style
+end
+
+-- True on the frame a fighter becomes free again after recovering (the "ready" flash).
+function DuelEdges.cueReady(before: string, after: string): boolean
+	return before == "Recovery" and after == "Idle"
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Pass 4 Phase 4: the server's item impact cue (PoseItem.impact), shown once per rising serial.
+
+export type ImpactInfo = { serial: number, target: number, region: string?, point: Vector3, speed: number }
+
+-- One item's impact record: returns the new seen serial and the impact to show (nil for none). A first sighting (seen nil)
+-- only records the serial; an unchanged serial shows nothing; a lower serial (the item was reset) records without showing.
+-- An item seen with no impact yet records 0, so its first impact (serial 1) shows, as the sword cue does.
+function DuelEdges.impactStep(seen: number?, impact: ImpactInfo?): (number?, ImpactInfo?)
+	if impact == nil then
+		return seen or 0, nil
+	end
+	if seen == nil or impact.serial <= seen then
+		return impact.serial, nil
+	end
+	return impact.serial, impact
+end
+
+-- "ROCK -> HEAD", "ROCK -> LEFT ARM" (with an arrow); nil for an arena contact (dust only) or a hit with no region.
+function DuelEdges.impactLabel(itemId: string, target: number, region: string?): string?
+	if target == 0 or region == nil then
+		return nil
+	end
+	local spaced = string.gsub(region, "(%l)(%u)", "%1 %2")
+	return string.upper(itemId) .. " \u{2192} " .. string.upper(spaced)
+end
+
+local IMPACT_FULL_SPEED = 30 -- studs/s of a hard throw: the burst at full size
+
+-- 0.3..1 burst size from the impact speed.
+function DuelEdges.impactStrength(speed: number): number
+	return 0.3 + 0.7 * math.clamp(speed / IMPACT_FULL_SPEED, 0, 1)
 end
 
 return DuelEdges

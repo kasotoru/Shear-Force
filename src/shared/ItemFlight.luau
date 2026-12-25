@@ -16,6 +16,7 @@
 
 local Tuning = require(script.Parent.Tuning)
 local World = require(script.Parent.World)
+local Strike = require(script.Parent.Strike)
 
 local Settings = Tuning.Pickups
 local UP = Vector3.new(0, 1, 0)
@@ -51,6 +52,20 @@ export type Launch = {
 }
 
 export type StepResult = "Flying" | "Settled" | "Lost"
+
+-- Pass 4 Task 2 Phase 4 (duel only): extra solid boxes (the fighters' body boxes) an item also collides with in a step. The
+-- earliest contact along the step wins, against the World's too; a fighter contact bounces the item exactly like a World
+-- one. `struck` (owned by the caller, one table per flight) holds the slots the flight has already struck: they are
+-- skipped, and a fighter struck in this step is added. Callers that pass no extras (solo practice) get the old results.
+export type Collider = { slot: number, box: Strike.Box }
+export type Extras = {
+	colliders: { Collider },
+	struck: { [number]: boolean },
+	-- A fighter was struck: slot, the box, the surface point, the speed into the surface (called once per fighter).
+	onFighter: (slot: number, box: Strike.Box, point: Vector3, speed: number) -> (),
+	-- A real World impact (speed at least Throw.RestingImpactSpeed): box name, surface point, speed.
+	onWorld: (name: string, point: Vector3, speed: number) -> (),
+}
 
 local ItemFlight = {}
 
@@ -354,7 +369,7 @@ end
 -- Advance one fixed tick. "Settled" means the body now rests (pickable); "Lost" means it left the world (fell below
 -- Throw.KillY, or flew longer than MaxFlightTime with no ground under it) and its owner should return it to spawn.
 -- Also returns the surface point and normal of the tick's first contact (a swept hit or a push out), if any.
-function ItemFlight.step(world: World.World, def: Def, body: Body, dt: number): (StepResult, Vector3?, Vector3?)
+function ItemFlight.step(world: World.World, def: Def, body: Body, dt: number, extras: Extras?): (StepResult, Vector3?, Vector3?)
 	local contact: Vector3? = nil
 	local contactNormal: Vector3? = nil
 	local throw = Settings.Throw
@@ -381,6 +396,7 @@ function ItemFlight.step(world: World.World, def: Def, body: Body, dt: number): 
 	for _ = 1, 3 do
 		local earliest: World.Hit? = nil
 		local earliestOffset = 0
+		local earliestCollider: Collider? = nil
 		for _, offset in ItemFlight.samples(def) do
 			local a = body.position + fromUp * offset
 			local b = body.position + remaining + newUp * offset
@@ -388,6 +404,21 @@ function ItemFlight.step(world: World.World, def: Def, body: Body, dt: number): 
 			if hit ~= nil and (earliest == nil or hit.t < (earliest :: World.Hit).t) then
 				earliest = hit
 				earliestOffset = offset
+				earliestCollider = nil
+			end
+			if extras ~= nil then
+				for _, collider in extras.colliders do
+					if extras.struck[collider.slot] then
+						continue
+					end
+					-- Entering from outside only: a sample already inside a body box has no entry face and is ignored.
+					local t, entry = Strike.clip(collider.box, a, b, radius)
+					if t ~= nil and entry ~= nil and (earliest == nil or t < (earliest :: World.Hit).t) then
+						earliest = { t = t, position = a:Lerp(b, t), normal = entry, box = collider.box :: any }
+						earliestOffset = offset
+						earliestCollider = collider
+					end
+				end
 			end
 		end
 		if earliest == nil then
@@ -404,6 +435,11 @@ function ItemFlight.step(world: World.World, def: Def, body: Body, dt: number): 
 		local pointVelocity = body.velocity + body.spin:Cross(newUp * earliestOffset)
 		local impactSpeed = -pointVelocity:Dot(normal)
 		local into = body.velocity:Dot(normal)
+		local struck = earliestCollider
+		if struck ~= nil and extras ~= nil then
+			extras.struck[struck.slot] = true
+			extras.onFighter(struck.slot, struck.box, hit.position - normal * radius, math.max(impactSpeed, 0))
+		end
 		if impactSpeed >= throw.RestingImpactSpeed then
 			-- Moving into the surface: bounce back a share of it. Moving away already (a spinning end struck it): keep that.
 			local away = if into < 0 then -into * def.Restitution else into
@@ -412,6 +448,9 @@ function ItemFlight.step(world: World.World, def: Def, body: Body, dt: number): 
 			body.spin *= def.SpinKeep
 			body.impacts += 1
 			body.lastImpact = string.format("%s at %.1f studs/s", hit.box.name, impactSpeed)
+			if struck == nil and extras ~= nil then
+				extras.onWorld(hit.box.name, hit.position - normal * radius, impactSpeed)
+			end
 		elseif into < 0 then
 			body.velocity -= normal * into
 		end
