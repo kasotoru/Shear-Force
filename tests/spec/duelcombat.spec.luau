@@ -435,7 +435,7 @@ end)
 
 -- Run `frames`, delaying pilot `slot`'s records for `pauseFor` frames from frame `pauseAt`: they then arrive in one burst
 -- (bounded by the 24-record batch), so the server steps them several to an update.
-local function runWithBurst(rig: Rig, frames: number, slot: number, pauseAt: number, pauseFor: number)
+local function runWithBurst(rig: Rig, frames: number, slot: number, pauseAt: number, pauseFor: number, after: ((f: number) -> ())?)
 	local p = rig.pilots[slot]
 	for f = 1, frames do
 		for _, other in rig.pilots do
@@ -451,6 +451,9 @@ local function runWithBurst(rig: Rig, frames: number, slot: number, pauseAt: num
 		rig.session:step(FRAME)
 		rig.session:drain()
 		rig.frames += 1
+		if after then
+			after(f)
+		end
 	end
 end
 
@@ -516,10 +519,7 @@ T.test("duelcombat: a fighter catching up several queued records in one update g
 	T.check(hit ~= nil and outcomeOf(hit) == outcomeOf(reference) and hit.target == reference.target, "both caught up: " .. describe(hit))
 end)
 
--- Pass 4 Phase A follow-up, Phase 1: characterise the defender-only delay (attacker smooth, defender's records held).
--- Phase 2 sets this to true so the defender-late run must match smooth delivery.
-local REQUIRE_LATE_DEFENDER_MATCH = false
-
+-- Pass 4 Phase A follow-up: the contact must not depend on when a fighter's records arrive.
 local function contactLine(label: string, hit: DuelSession.HitEvent?, reference: DuelSession.HitEvent?): string
 	if hit == nil then
 		return label .. ": hits=0"
@@ -542,38 +542,15 @@ local function contactLine(label: string, hit: DuelSession.HitEvent?, reference:
 	)
 end
 
-T.test("duelcombat: a late defender changes the contact today (characterization of the Phase A follow-up gap)", function()
-	local smooth = movingRig()
-	run(smooth, 70)
-	local reference = smooth.session.hits[1]
-	T.check(#smooth.session.hits == 1 and reference ~= nil, "setup: smooth delivery gives one hit")
-	T.note("duelcombat late-defender: hits=" .. #smooth.session.hits .. " " .. contactLine("smooth", reference, nil))
+local function verdictOf(hit: DuelSession.HitEvent?): any
+	return if hit then (hit :: any).verdict else nil
+end
 
-	local late = movingRig()
-	runWithBurst(late, 70, 2, 24, 9) -- only the defender (slot 2) is held back; A's input stays smooth
-	local hit = late.session.hits[1]
-	T.check(#late.session.hits == 1 and hit ~= nil, "the delayed defender still gives exactly one result per swing")
-	T.note("duelcombat late-defender: hits=" .. #late.session.hits .. " " .. contactLine("defender late 9", hit, reference))
+local function pendingOf(rig: Rig, slot: number): number
+	return (DuelSession :: any).pendingCount(rig.session, slot) :: number
+end
 
-	local differs = hit.target ~= reference.target
-		or tostring(hit.region) ~= tostring(reference.region)
-		or hit.result ~= reference.result
-		or hit.seq ~= reference.seq
-		or (hit.point - reference.point).Magnitude >= 1e-3
-	if REQUIRE_LATE_DEFENDER_MATCH then
-		T.check(hit.target == reference.target, "late defender: same target")
-		T.check(tostring(hit.region) == tostring(reference.region), "late defender: same region")
-		T.check(hit.result == reference.result, "late defender: same clean/glance result")
-		T.check(hit.seq == reference.seq, "late defender: same attacker record")
-		T.check((hit.point - reference.point).Magnitude < 1e-3, "late defender: same contact point")
-	else
-		T.check(
-			differs,
-			"KNOWN GAP (Pass 4 Phase A follow-up, Phase 1): late defender input changes the contact; Phase 2 flips this to require a match"
-		)
-	end
-
-	-- Baselines for Phase 2 (notes only): both fighters bursting, and the defender staying stale longer.
+local function bothBurst(): Rig
 	local both = movingRig()
 	for f = 1, 70 do
 		local burst = f == 33
@@ -585,7 +562,74 @@ T.test("duelcombat: a late defender changes the contact today (characterization 
 		both.session:step(FRAME)
 		both.session:drain()
 	end
+	return both
+end
+
+-- One whole run with a cue watcher on the attacker (slot 1): counts distinct lastHit serials, and notes any cue that shows
+-- while a verdict is still pending (a provisional cue) or before the hit log has the matching event.
+type Watched = { rig: Rig, cues: number, early: number, last: DuelNet.HitCue? }
+
+local function watched(rig: Rig, slot: number?, pauseAt: number?, pauseFor: number?): Watched
+	local w: Watched = { rig = rig, cues = 0, early = 0, last = nil }
+	local seen = 0
+	local function sample()
+		local cue = fighter(rig, 1).lastHit
+		if cue ~= nil and cue.serial ~= seen then
+			seen = cue.serial
+			w.cues += 1
+			w.last = cue
+			if #rig.session.hits < w.cues then
+				w.early += 1
+			end
+		end
+		if pendingOf(rig, 1) > 0 and #rig.session.hits == 0 and cue ~= nil then
+			w.early += 1
+		end
+	end
+	if slot then
+		runWithBurst(rig, 70, slot, pauseAt :: number, pauseFor :: number, sample)
+	else
+		for _ = 1, 70 do
+			frame(rig)
+			sample()
+		end
+	end
+	return w
+end
+
+T.test("duelcombat: a late defender gets the contact smooth delivery gives (target, region, glance, record, point)", function()
+	local smooth = movingRig()
+	run(smooth, 70)
+	local reference = smooth.session.hits[1]
+	T.check(#smooth.session.hits == 1 and reference ~= nil, "setup: smooth delivery gives one hit")
+	-- The baseline: one Quick torso glance on attacker record 62.
+	T.check(reference.target == 2 and reference.cut == "Quick", "baseline: a Quick cut on B: " .. describe(reference))
+	T.check(tostring(reference.region) == "Torso" and reference.result == "glance", "baseline: a torso glance: " .. describe(reference))
+	T.check(reference.seq == 62, "baseline: attacker record 62, got " .. reference.seq)
+	T.note("duelcombat late-defender: hits=" .. #smooth.session.hits .. " " .. contactLine("smooth", reference, nil))
+
+	local late = movingRig()
+	runWithBurst(late, 70, 2, 24, 9) -- only the defender (slot 2) is held back; A's input stays smooth
+	local hit = late.session.hits[1]
+	T.check(#late.session.hits == 1 and hit ~= nil, "the delayed defender still gives exactly one result per swing")
+	T.note("duelcombat late-defender: hits=" .. #late.session.hits .. " " .. contactLine("defender late 9", hit, reference))
+	T.check(hit.target == reference.target, "late defender: same target")
+	T.check(tostring(hit.region) == tostring(reference.region), "late defender: same region")
+	T.check(hit.result == reference.result, "late defender: same clean/glance result")
+	T.check(hit.cut == reference.cut, "late defender: same cut")
+	T.check(hit.seq == reference.seq, "late defender: same attacker record")
+	T.check((hit.point - reference.point).Magnitude < 1e-3, "late defender: same contact point")
+
+	-- Both fighters catching up together agrees too.
+	local both = bothBurst()
 	T.note("duelcombat late-defender: hits=" .. #both.session.hits .. " " .. contactLine("both burst", both.session.hits[1], reference))
+	local bh = both.session.hits[1]
+	T.check(#both.session.hits == 1 and bh ~= nil, "both burst: one hit")
+	T.check(bh.target == reference.target and tostring(bh.region) == tostring(reference.region), "both burst: same target and region")
+	T.check(bh.result == reference.result and bh.seq == reference.seq, "both burst: same result and record")
+	T.check((bh.point - reference.point).Magnitude < 1e-3, "both burst: same contact point")
+
+	-- A longer stale defender: at most one hit, never a provisional (non-final) one.
 	for _, pauseFor in { 18, 30 } do
 		local stale = movingRig()
 		runWithBurst(stale, 70, 2, 24, pauseFor)
@@ -595,7 +639,181 @@ T.test("duelcombat: a late defender changes the contact today (characterization 
 				.. " "
 				.. contactLine("defender stale " .. pauseFor, stale.session.hits[1], reference)
 		)
+		T.check(#stale.session.hits <= 1, "stale " .. pauseFor .. ": at most one hit")
+		local sh = stale.session.hits[1]
+		if sh ~= nil then
+			T.check(
+				verdictOf(sh) ~= "immediate",
+				"stale " .. pauseFor .. ": not judged as if the pose were current: " .. tostring(verdictOf(sh))
+			)
+		end
 	end
+end)
+
+T.test("duelcombat: a sweep is never judged on the defender's pose one step earlier", function()
+	local smooth = movingRig()
+	run(smooth, 70)
+	for _, hit in smooth.session.hits do
+		T.check(verdictOf(hit) == "immediate", "smooth delivery: every verdict is immediate, got " .. tostring(verdictOf(hit)))
+		if hit.target ~= 0 then
+			T.check(math.abs((hit :: any).poseTime - hit.time) < 1e-9, "smooth: judged on the pose at t")
+		end
+	end
+	for burst = 1, 12 do
+		local rig = movingRig()
+		runWithBurst(rig, 70, 2, 24, burst)
+		for _, hit in rig.session.hits do
+			local verdict = verdictOf(hit)
+			if hit.target ~= 0 and (verdict == "deferred" or verdict == "immediate") then
+				local poseTime = (hit :: any).poseTime
+				T.check(
+					poseTime ~= nil and math.abs(poseTime - hit.time) < 1e-9,
+					string.format("burst %d: judged on pose %s, sweep t %.5f (%s)", burst, tostring(poseTime), hit.time, tostring(verdict))
+				)
+			end
+		end
+		T.check(#rig.session.hits <= 1, "burst " .. burst .. ": one result at most")
+		if burst == 9 then
+			T.check(
+				verdictOf(rig.session.hits[1]) == "deferred",
+				"late 9: the verdict waited for the defender: " .. tostring(verdictOf(rig.session.hits[1]))
+			)
+		end
+	end
+end)
+
+T.test("duelcombat: a stale defender is force-resolved at the deadline, deterministically", function()
+	local function once(): Rig
+		local rig = movingRig()
+		rig.session.contactDeadline = 3 * STEP
+		runWithBurst(rig, 70, 2, 24, 9)
+		return rig
+	end
+	local a, b = once(), once()
+	T.check(#a.session.hits == 1 and #b.session.hits == 1, "one hit each run")
+	local ha, hb = a.session.hits[1], b.session.hits[1]
+	T.check(verdictOf(ha) == "deadline" and verdictOf(hb) == "deadline", "verdict deadline: " .. tostring(verdictOf(ha)))
+	T.check(
+		ha.target == hb.target and tostring(ha.region) == tostring(hb.region) and ha.result == hb.result and ha.seq == hb.seq,
+		"same outcome both runs: " .. describe(ha) .. " vs " .. describe(hb)
+	)
+	T.check((ha.point - hb.point).Magnitude < 1e-9 and ha.time == hb.time, "same point and time both runs")
+	T.check((ha :: any).poseTime ~= nil and (ha :: any).poseTime <= ha.time + 1e-9, "the fallback uses a snapshot at or before t")
+	local w = watched(once(), 2, 24, 9)
+	T.check(w.cues == 1, "deadline: exactly one cue, got " .. w.cues)
+end)
+
+T.test("duelcombat: exactly one final cue per cut, equal to the hit event, never a provisional one", function()
+	local function check(label: string, w: Watched)
+		local hits = w.rig.session.hits
+		T.check(#hits == 1, label .. ": one hit event, got " .. #hits)
+		T.check(w.cues == 1, label .. ": exactly one cue, got " .. w.cues)
+		T.check(w.early == 0, label .. ": no cue before the verdict (" .. w.early .. ")")
+		local cue, hit = w.last, hits[1]
+		T.check(cue ~= nil and hit ~= nil, label .. ": cue and hit exist")
+		T.check(
+			cue.region == hit.region
+				and cue.result == hit.result
+				and cue.target == hit.target
+				and cue.part == hit.part
+				and cue.cut == hit.cut
+				and cue.serial == hit.serial
+				and (cue.point - hit.point).Magnitude < 1e-9,
+			label .. ": the cue is the final hit event"
+		)
+	end
+	check("smooth", watched(movingRig()))
+	check("late 9", watched(movingRig(), 2, 24, 9))
+	local deadline = movingRig()
+	deadline.session.contactDeadline = 3 * STEP
+	check("deadline", watched(deadline, 2, 24, 9))
+	-- Both fighters bursting: sample the cue after every update.
+	local rig = movingRig()
+	local w: Watched = { rig = rig, cues = 0, early = 0, last = nil }
+	local seen = 0
+	for f = 1, 70 do
+		for _, p in rig.pilots do
+			if not (f >= 24 and f < 33) then
+				sendRecords(rig, p, if f == 33 then 20 else 2)
+			end
+		end
+		rig.session:step(FRAME)
+		rig.session:drain()
+		local cue = fighter(rig, 1).lastHit
+		if cue ~= nil and cue.serial ~= seen then
+			seen = cue.serial
+			w.cues += 1
+			w.last = cue
+			if #rig.session.hits < w.cues then
+				w.early += 1
+			end
+		end
+	end
+	check("both burst", w)
+end)
+
+T.test("duelcombat: a defender leaving with a verdict pending is never named by the cue, even when the slot is refilled", function()
+	local rig = movingRig()
+	local pendingSeen = 0
+	local joinTime = math.huge
+	local namedNewcomer = false
+	runWithBurst(rig, 70, 2, 24, 9, function(f: number)
+		if f == 27 then
+			pendingSeen = pendingOf(rig, 1)
+			T.check(rig.session:leave(2) == 2, "the defender leaves")
+			rig.pilots[2].paused = true
+			rig.pilots[2].limit = rig.pilots[2].seq
+		end
+		if f == 29 then
+			T.check(rig.session:join(3, "c") == 2, "the slot is refilled")
+			joinTime = rig.session.time
+		end
+	end)
+	T.check(pendingSeen > 0, "setup: a verdict was pending when the defender left (" .. pendingSeen .. ")")
+	for _, hit in rig.session.hits do
+		T.note(
+			string.format(
+				"duelcombat departure: %s verdict %s time %.4f resolved %.4f",
+				describe(hit),
+				tostring(verdictOf(hit)),
+				hit.time,
+				hit.resolved
+			)
+		)
+		if hit.time < joinTime then
+			-- A sweep queued against the departed defender resolves against the arena only.
+			T.check(hit.target ~= 2, "no queued sweep names slot 2: " .. describe(hit))
+			T.check(verdictOf(hit) == "departed", "a queued sweep resolves as departed, got " .. tostring(verdictOf(hit)))
+		elseif hit.target == 2 then
+			-- A fresh sweep after the join may hit the newcomer, but only on the newcomer's own pose.
+			namedNewcomer = (hit.poseTime :: number) < joinTime - 1e-9
+		end
+	end
+	T.check(not namedNewcomer, "no queued sweep or pre-join pose names the newcomer")
+	T.check(#rig.session.hits <= 1, "at most one hit")
+	T.check(pendingOf(rig, 1) == 0, "nothing left pending")
+end)
+
+T.test("duelcombat: the attacker keeps stepping, and moving, while a verdict is pending", function()
+	local rig = movingRig()
+	rig.pilots[1].move = function(seq: number): Vector3
+		return if seq >= 80 then Vector3.new(1, 0, 0) else NONE
+	end
+	local pendingFrames, steppedWhilePending = 0, 0
+	local previous = fighter(rig, 1).nextSeq
+	runWithBurst(rig, 70, 2, 24, 18, function(_f: number)
+		local now = fighter(rig, 1).nextSeq
+		if pendingOf(rig, 1) > 0 then
+			pendingFrames += 1
+			if now > previous then
+				steppedWhilePending += 1
+			end
+		end
+		previous = now
+	end)
+	T.check(pendingFrames > 0, "setup: verdicts were pending for a while")
+	T.check(steppedWhilePending == pendingFrames, "the attacker's records stepped every frame while pending")
+	T.check(fighter(rig, 1).nextSeq > 100, "the attacker's records kept stepping")
 end)
 
 T.test("duelcombat: mirrored setups in swapped slots give equivalent outcomes", function()

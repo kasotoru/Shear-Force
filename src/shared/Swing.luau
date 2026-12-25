@@ -366,12 +366,40 @@ local function startRecovery(self: Swing, from: number)
 	self.recoverFrom = from
 end
 
--- Sweep the blade from the last swept pose to (angle, waist) through sub-steps of at most MaxSubAngle along the arc.
--- Returns the hit, or nil. `scene` is what the blade can hit (the duel builds one per simulation time).
-function Swing.sweep(self: Swing, scene: Strike.Scene?, angle: number, waist: Vector3): Hit?
-	local fromWaist = self.prevWaist or waist
-	local fromAngle = self.prevAngle
-	local roll = self:roll()
+-- Everything a contact test needs about one swept interval, captured when the sweep happens (Swing.request), so the
+-- same interval can be judged later against other boxes (the duel's deferred verdict) and give what an immediate sweep
+-- against them would have given.
+export type Sweep = {
+	fromAngle: number,
+	fromWaist: Vector3,
+	angle: number,
+	waist: Vector3,
+	aim: Aim,
+	roll: number,
+	kind: Kind,
+	swing: number,
+}
+
+-- Capture the sweep to (angle, waist) and make it the swept pose: the next sweep starts here. No contact is tested.
+function Swing.request(self: Swing, angle: number, waist: Vector3): Sweep
+	local request: Sweep = {
+		fromAngle = self.prevAngle,
+		fromWaist = self.prevWaist or waist,
+		angle = angle,
+		waist = waist,
+		aim = { forward = self.aim.forward, pitch = self.aim.pitch, side = self.aim.side },
+		roll = self:roll(),
+		kind = self.kind :: Kind,
+		swing = self.swings,
+	}
+	self.prevAngle, self.prevWaist = angle, waist
+	return request
+end
+
+-- The pure half of a sweep: the blade's poses through the interval, and the first contact against `scene` (nil: none).
+-- The hit's `serial` is 0 until Swing.sweep or Swing.settle counts it. Also returns the poses and the tip at the contact.
+local function probe(request: Sweep, scene: Strike.Scene?): (Hit?, { Pose }, Vector3?)
+	local fromAngle, angle, aim, roll = request.fromAngle, request.angle, request.aim, request.roll
 	local steps = math.max(1, math.ceil(math.abs(angle - fromAngle) / Tuning.Strike.MaxSubAngle))
 	local poses: { Pose } = table.create(steps + 1)
 	local angles = table.create(steps + 1)
@@ -379,17 +407,13 @@ function Swing.sweep(self: Swing, scene: Strike.Scene?, angle: number, waist: Ve
 	for i = 0, steps do
 		local s = i / steps
 		local a = fromAngle + (angle - fromAngle) * s
-		local w = fromWaist:Lerp(waist, s)
+		local w = request.fromWaist:Lerp(request.waist, s)
 		table.insert(angles, a)
 		table.insert(waists, w)
-		table.insert(poses, Swing.poseAt(w, self.aim, roll, a, 1))
+		table.insert(poses, Swing.poseAt(w, aim, roll, a, 1))
 	end
-	self.prevAngle, self.prevWaist = angle, waist
 	if scene == nil then
-		for i = 2, #poses do
-			table.insert(self.trail, poses[i].tip)
-		end
-		return nil
+		return nil, poses, nil
 	end
 	local blades: { Strike.BladePose } = table.create(#poses)
 	for _, pose in poses do
@@ -397,32 +421,27 @@ function Swing.sweep(self: Swing, scene: Strike.Scene?, angle: number, waist: Ve
 	end
 	local contact = Strike.firstContact(scene, blades)
 	if contact == nil then
-		for i = 2, #poses do
-			table.insert(self.trail, poses[i].tip)
-		end
-		return nil
+		return nil, poses, nil
 	end
 	local k = contact.interval
 	local contactAngle = angles[k] + (angles[k + 1] - angles[k]) * contact.t
 	local contactWaist = waists[k]:Lerp(waists[k + 1], contact.t)
-	local atContact = Swing.poseAt(contactWaist, self.aim, roll, contactAngle, 1)
-	table.insert(self.trail, atContact.tip)
+	local atContact = Swing.poseAt(contactWaist, aim, roll, contactAngle, 1)
 	-- The bite: the same arc carried on BiteDistance at the contact point.
 	local direction = if angle >= fromAngle then 1 else -1
 	local ahead = Swing.poseAt(
 		contactWaist,
-		self.aim,
+		aim,
 		roll,
 		contactAngle + direction * Tuning.Strike.BiteDistance / (Settings.GripRadius + contact.along),
 		1
 	)
 	local bite = Strike.bite(scene, contact.box, ahead)
 	local edge = Strike.edgeAlignment(contact, poses[k])
-	self.hits += 1
 	return {
-		serial = self.hits,
-		swing = self.swings,
-		cut = self.kind :: Kind,
+		serial = 0,
+		swing = request.swing,
+		cut = request.kind,
 		region = contact.box.region :: string?,
 		part = contact.box.name,
 		box = contact.box,
@@ -433,7 +452,72 @@ function Swing.sweep(self: Swing, scene: Strike.Scene?, angle: number, waist: Ve
 		edge = edge,
 		bite = bite,
 		angle = contactAngle,
-	}
+	},
+		poses,
+		atContact.tip
+end
+
+-- The first contact of a captured sweep against `scene`. Pure: nothing in any swing changes.
+function Swing.contact(request: Sweep, scene: Strike.Scene?): Hit?
+	local hit = probe(request, scene)
+	return hit
+end
+
+-- Sweep the blade from the last swept pose to (angle, waist) through sub-steps of at most MaxSubAngle along the arc.
+-- Returns the hit, or nil. `scene` is what the blade can hit (the duel builds one per simulation time).
+function Swing.sweep(self: Swing, scene: Strike.Scene?, angle: number, waist: Vector3): Hit?
+	local request = Swing.request(self, angle, waist)
+	local hit, poses, contactTip = probe(request, scene)
+	if hit == nil then
+		for i = 2, #poses do
+			table.insert(self.trail, poses[i].tip)
+		end
+		return nil
+	end
+	table.insert(self.trail, contactTip :: Vector3)
+	self.hits += 1
+	hit.serial = self.hits
+	return hit
+end
+
+-- A sweep whose verdict waits (the duel's pending queue): the swept pose advances and the tip path is drawn, but no
+-- contact is tested or counted. Returns the captured sweep for Swing.contact and Swing.settle.
+function Swing.defer(self: Swing, angle: number, waist: Vector3): Sweep
+	local request = Swing.request(self, angle, waist)
+	local _, poses = probe(request, nil)
+	for i = 2, #poses do
+		table.insert(self.trail, poses[i].tip)
+	end
+	return request
+end
+
+-- A decided contact for an earlier sweep of this swing (`swingNo`, made when the swing was `activeTime` seconds into
+-- Active). Counts the hit (serial, hits) as an immediate one would. The swing has kept advancing provisionally: when it
+-- is still the same swing and still Active or Recovery, it takes the state an immediate hit would have left by now:
+-- Recovery from the hit angle, advanced by the steps since (no rewind). Otherwise (it ended, was cancelled, or a newer
+-- swing runs) it is left alone. Returns whether the swing state was set.
+function Swing.settle(self: Swing, hit: Hit, swingNo: number, activeTime: number): boolean
+	self.hits += 1
+	hit.serial = self.hits
+	if self.swings ~= swingNo or (self.phase ~= "Active" and self.phase ~= "Recovery") then
+		return false
+	end
+	local timing = Swing.timing(self.kind :: Kind)
+	local elapsed = if self.phase == "Active" then self.time - activeTime else (timing.Active - activeTime) + self.time
+	elapsed = math.max(elapsed, 0)
+	self.hit = hit
+	self.outcome = if hit.region then string.format("%s %s", hit.region, hit.result) else "stopped by " .. hit.part
+	self.lastEvent = string.format("%s cut: %s", hit.cut, self.outcome)
+	startRecovery(self, hit.angle)
+	self.time = elapsed
+	if elapsed >= timing.Recovery - 1e-9 then
+		self.phase = "Idle"
+		self.kind = nil
+		self.itemId = nil
+		self.locked = false
+		self.lastEvent = "recovered"
+	end
+	return true
 end
 
 -- Left button up. Only a swing still Held responds: a tap becomes the quick cut, a hold lets the committed cut go.

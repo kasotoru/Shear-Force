@@ -48,11 +48,23 @@
 -- processed in timestamp order, and for each timestamp:
 --   (a) every fighter due at that time steps movement, items and swing timing (no sweep);
 --   (b) one snapshot of every fighter's six hit regions (FighterBody) is taken, and each fighter due now files its snapshot
---       under this timestamp (a bounded ring per fighter, cleared on a rebase);
+--       under this timestamp (a bounded ring per fighter, cleared on a rebase); then pending sweeps are resolved (below);
 --   (c) each due swing in its active window sweeps its blade from the previous pose to the new one against the arena
---       boxes and the OTHER fighters' boxes as they were at this timestamp (the latest snapshot at or before it) (Strike.firstContact: the nearest contact in time wins, so an arm in
---       front of the torso or a crate edge intercepts it);
+--       boxes and the OTHER fighters' boxes as they were at this timestamp (the latest snapshot at or before it)
+--       (Strike.firstContact: the nearest contact in time wins, so an arm in front of the torso or a crate edge
+--       intercepts it);
 --   (d) every sweep's contact is applied after all sweeps (a swing ends with its first contact), then logged.
+-- A sweep at time t is judged at once only when every opponent is covered at t: its newest filed snapshot is at t or later
+-- (a snapshot at t - STEP never counts: the opponent may be catching up and file t later in the same update), or it is
+-- holding, not started, or absent. Otherwise the sweep waits in the attacker's pending queue (at most DuelSession.MaxPending;
+-- the oldest is forced out on overflow) and the swing keeps advancing provisionally with no cue and no hit counted. Pending
+-- sweeps resolve oldest first, each against the arena and the opponents' snapshots for ITS time, once every opponent is
+-- covered at it, or at the deadline (`contactDeadline`, default StaleTime + 2 steps; then against the snapshots as filed).
+-- The first sweep with a contact is the swing's one final result: its cue and `hits` event are published (HitEvent.verdict
+-- says how it was decided), the swing is set as an immediate hit would have left it by now, and the swing's other pending
+-- sweeps are dropped. A target that left or was replaced is dropped from the test (a cue never names a newcomer); a target's
+-- rebase resolves everything aimed at it before its snapshots are cleared; an attacker that leaves loses its queue; a new
+-- swing reaching Active first resolves the old queue. Movement, items and throws never wait on a verdict.
 -- Nothing in (c) depends on which fighter was stepped first, so mirroring the inputs across the slots mirrors the
 -- outcome. (Only the pickup race of two presses in one step still uses the alternating order of the Phase 2 rule.)
 
@@ -72,6 +84,9 @@ local STEP = 1 / RATE
 
 local DuelSession = {}
 DuelSession.__index = DuelSession
+
+-- Most unresolved sweeps one attacker may queue; the oldest is forced out past this.
+DuelSession.MaxPending = 32
 
 export type Spawn = { position: Vector3, facing: Vector3 }
 
@@ -95,6 +110,20 @@ export type HitEvent = {
 	result: string,
 	cut: string,
 	point: Vector3,
+	poseTime: number?, -- the timestamp of the target's box snapshot used (nil: target 0)
+	verdict: string, -- "immediate" | "deferred" | "deadline" | "departed" | "rebase" | "overflow"
+	resolved: number, -- session time the verdict was made
+}
+
+-- A sweep waiting for its verdict (see the header): the captured sweep, the swing it belongs to, and the occupant of each
+-- opponent slot when it was made.
+export type Pending = {
+	seq: number,
+	t: number,
+	request: Swing.Sweep,
+	swing: number,
+	activeTime: number, -- the swing's Active time at the sweep
+	targets: { { slot: number, fighter: Fighter } },
 }
 
 export type Fighter = {
@@ -128,6 +157,7 @@ export type Fighter = {
 	swing: Swing.Swing, -- the fighter's sword swing (no scene: the session sweeps it, see DuelSession.step)
 	posture: Posture.State, -- head and torso posture from the aim, as the view computes it (shapes the hit boxes)
 	lastHit: DuelNet.HitCue?, -- the fighter's newest sword contact
+	pending: { Pending }, -- sweeps awaiting a verdict, oldest first (bounded by DuelSession.MaxPending)
 	plan: { Planned },
 	bodyBoxes: { Strike.Box }?, -- cached hit boxes, cleared whenever the fighter steps
 	boxHistory: { { time: number, boxes: { Strike.Box } } }, -- the boxes after each step by simulation timestamp (bounded; cleared on a rebase)
@@ -170,6 +200,7 @@ export type Session = typeof(setmetatable(
 		time: number,
 		items: DuelItems.Pool,
 		arena: { Strike.Box }, -- the arena's boxes (Strike.worldBoxes), built once
+		contactDeadline: number, -- seconds after a sweep's time at which an unresolved verdict is forced
 		hits: { HitEvent }, -- every sword contact in order (the oldest are dropped past Tuning.Duel.HitLog)
 		itemTime: number, -- fixed steps owed to the items in flight
 		stepCount: number,
@@ -201,6 +232,7 @@ function DuelSession.new(world: World.World, spawns: { Spawn }, available: { str
 		time = 0,
 		items = DuelItems.new(world, available),
 		arena = Strike.worldBoxes(world),
+		contactDeadline = Duel.StaleTime + 2 * STEP,
 		hits = {},
 		itemTime = 0,
 		stepCount = 0,
@@ -226,6 +258,216 @@ local function clearQueue(fighter: Fighter)
 	fighter.checkCount = 0
 end
 
+-- The boxes of `slot`'s fighter as they were at time t: its latest snapshot at or before t, else its oldest, else
+-- `fallback` (or its boxes now). Also returns the snapshot's timestamp.
+local function boxesAt(self: Session, slot: number, t: number, fallback: { Strike.Box }?): ({ Strike.Box }, number)
+	local history = self.slots[slot].boxHistory
+	local best: { Strike.Box }? = nil
+	local bestTime = -math.huge
+	for _, entry in history do
+		if entry.time <= t + 1e-9 and entry.time >= bestTime then
+			best, bestTime = entry.boxes, entry.time
+		end
+	end
+	if best == nil and #history > 0 then
+		local oldest = history[1]
+		for _, entry in history do
+			if entry.time < oldest.time then
+				oldest = entry
+			end
+		end
+		best, bestTime = oldest.boxes, oldest.time
+	end
+	if best ~= nil then
+		return best, bestTime
+	end
+	return fallback or self:bodyBoxes(slot), t
+end
+
+-- Whether every recorded opponent is covered at time t: it is holding or not started (it files nothing), or its newest
+-- snapshot is at t or later. A snapshot before t never covers it, however close: its pose for t may still be coming.
+local function covered(targets: { { slot: number, fighter: Fighter } }, t: number): boolean
+	for _, target in targets do
+		local fighter = target.fighter
+		if fighter.started and not fighter.holding then
+			local history = fighter.boxHistory
+			local newest = history[#history]
+			if newest == nil or newest.time < t - 1e-9 then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+-- Publish one final sword contact: the attacker's newest cue and the session's hit log.
+local function publishHit(
+	self: Session,
+	attacker: Fighter,
+	seq: number,
+	time: number,
+	hit: Swing.Hit,
+	target: number,
+	poseTime: number?,
+	verdict: string
+)
+	local cue: DuelNet.HitCue = {
+		serial = hit.serial,
+		swing = hit.swing,
+		target = target,
+		region = hit.region,
+		part = hit.part,
+		result = hit.result,
+		cut = hit.cut,
+		point = hit.point,
+	}
+	attacker.lastHit = cue
+	table.insert(self.hits, {
+		attacker = attacker.slot,
+		seq = seq,
+		update = self.stepCount,
+		time = time,
+		serial = cue.serial,
+		swing = cue.swing,
+		target = cue.target,
+		region = cue.region,
+		part = cue.part,
+		result = cue.result,
+		cut = cue.cut,
+		point = cue.point,
+		poseTime = if target ~= 0 then poseTime else nil,
+		verdict = verdict,
+		resolved = self.time,
+	})
+	if #self.hits > Duel.HitLog then
+		table.remove(self.hits, 1)
+	end
+end
+
+-- Judge one queued sweep (already removed from the queue) against the arena and the snapshots of the opponents it
+-- recorded, for ITS time. A contact is the swing's final result: published, the swing settled, the rest of the queue
+-- dropped. Returns whether it decided the swing.
+local function resolveEntry(self: Session, attacker: Fighter, entry: Pending, verdict: string): boolean
+	local boxes: { Strike.Box } = table.clone(self.arena)
+	local owner: { [Strike.Box]: number } = {}
+	local poses: { [number]: number } = {}
+	local departed = false
+	for _, target in entry.targets do
+		if self.slots[target.slot] ~= target.fighter then
+			departed = true -- left, or the slot has a new occupant: never test against (or name) a newcomer
+		else
+			local list, poseTime = boxesAt(self, target.slot, entry.t, nil)
+			poses[target.slot] = poseTime
+			for _, box in list do
+				table.insert(boxes, box)
+				owner[box] = target.slot
+			end
+		end
+	end
+	if departed and verdict == "deferred" then
+		verdict = "departed"
+	end
+	local scene: Strike.Scene = { boxes = boxes, target = nil, removed = {} }
+	local hit = Swing.contact(entry.request, scene)
+	if hit == nil then
+		return false
+	end
+	Swing.settle(attacker.swing, hit, entry.swing, entry.activeTime)
+	attacker.bodyBoxes = nil
+	local target = if hit.region ~= nil then (owner[hit.box] or 0) else 0
+	publishHit(self, attacker, entry.seq, entry.t, hit, target, poses[target], verdict)
+	table.clear(attacker.pending)
+	return true
+end
+
+-- Resolve the attacker's queue oldest first until it is empty, `stop` says to wait, or a contact decides the swing.
+-- `forceVerdict` resolves everything regardless ("departed" still wins when a target left).
+local function drain(self: Session, attacker: Fighter, forceVerdict: string?)
+	local queue = attacker.pending
+	while #queue > 0 do
+		local entry = queue[1]
+		local verdict: string? = nil
+		local departed = false
+		for _, target in entry.targets do
+			if self.slots[target.slot] ~= target.fighter then
+				departed = true
+			end
+		end
+		if departed then
+			verdict = "departed"
+		elseif forceVerdict ~= nil then
+			verdict = forceVerdict
+		elseif covered(entry.targets, entry.t) then
+			verdict = "deferred"
+		elseif self.time >= entry.t + self.contactDeadline - 1e-9 then
+			verdict = "deadline"
+		else
+			return
+		end
+		table.remove(queue, 1)
+		if resolveEntry(self, attacker, entry, verdict :: string) then
+			return
+		end
+	end
+end
+
+-- Resolve every attacker's ready queue (covered, past its deadline, or aimed at a departed target).
+local function resolvePending(self: Session)
+	for slot = 1, #self.spawns do
+		local attacker = self.slots[slot]
+		if attacker and #attacker.pending > 0 then
+			drain(self, attacker, nil)
+		end
+	end
+end
+
+-- A target's snapshots are about to go (rebase): decide every sweep aimed at it first, from all attackers.
+local function resolveAimedAt(self: Session, target: Fighter)
+	for slot = 1, #self.spawns do
+		local attacker = self.slots[slot]
+		if attacker and attacker ~= target and #attacker.pending > 0 then
+			-- Entries ahead of an aimed one stay ordered: force the oldest-first prefix up to the last aimed entry.
+			local last = 0
+			for index, entry in attacker.pending do
+				for _, t in entry.targets do
+					if t.fighter == target then
+						last = index
+					end
+				end
+			end
+			for _ = 1, last do
+				local queue = attacker.pending
+				if #queue == 0 then
+					break
+				end
+				local entry = table.remove(queue, 1) :: Pending
+				local departed = false
+				for _, t in entry.targets do
+					if self.slots[t.slot] ~= t.fighter then
+						departed = true
+					end
+				end
+				if resolveEntry(self, attacker, entry, if departed then "departed" else "rebase") then
+					break
+				end
+			end
+		end
+	end
+end
+
+-- Queue a sweep; past the cap the oldest is forced out first. When that decides the swing, the new sweep belongs to a
+-- swing already over and is dropped.
+local function enqueue(self: Session, attacker: Fighter, entry: Pending)
+	local queue = attacker.pending
+	if #queue >= DuelSession.MaxPending then
+		local oldest = table.remove(queue, 1) :: Pending
+		if resolveEntry(self, attacker, oldest, "overflow") then
+			return
+		end
+	end
+	table.insert(queue, entry)
+end
+
 -- A new generation starting after the newest stepped record. `rebase` renumbers the client from there (and holds the
 -- fighter until it answers); otherwise the client keeps its numbering and replays its later records.
 local function newGeneration(self: Session, fighter: Fighter, rebase: boolean)
@@ -243,6 +485,7 @@ local function newGeneration(self: Session, fighter: Fighter, rebase: boolean)
 			fighter.swing:cancel("rebase")
 		end
 		clearQueue(fighter)
+		resolveAimedAt(self, fighter) -- sweeps aimed at it are decided on the boxes it had, before they are cleared
 		table.clear(fighter.boxHistory) -- boxes from before the correction are never used after it
 		fighter.maxReceived = fighter.correctionSeq
 	end
@@ -325,6 +568,7 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		swing = Swing.new(nil),
 		posture = Posture.new(),
 		lastHit = nil,
+		pending = {},
 		plan = {},
 		bodyBoxes = nil,
 		boxHistory = {},
@@ -384,6 +628,8 @@ function DuelSession.leave(self: Session, id: number): number?
 	local slot = fighter.slot
 	self.slots[slot] = nil
 	clearQueue(fighter)
+	table.clear(fighter.pending) -- its unresolved sweeps go with it
+	resolvePending(self) -- sweeps aimed at it end now, on the arena only, before a newcomer takes the slot
 	-- A held item leaves the hand once, from the last valid hold pose, with the fighter's last velocity.
 	self.items:drop(fighter.hand, fighter.controller:getState(), fighter.hold)
 	self.generationFloor = math.max(self.generationFloor, fighter.generation + 1)
@@ -587,7 +833,16 @@ function DuelSession.bodyBoxes(self: Session, slot: number): { Strike.Box }
 	return boxes
 end
 
-type Due = { fighter: Fighter, entry: Planned, angle: number?, waist: Vector3, hit: Swing.Hit?, owner: { [Strike.Box]: number }? }
+type Due = {
+	fighter: Fighter,
+	entry: Planned,
+	angle: number?,
+	waist: Vector3,
+	hit: Swing.Hit?,
+	owner: { [Strike.Box]: number }?,
+	poses: { [number]: number }?, -- snapshot time used per opponent slot
+	deferred: boolean, -- the sweep went to the pending queue
+}
 
 -- (a) One fighter's step at one timestamp: movement, items and swing timing. No sweep.
 local function advance(self: Session, fighter: Fighter, entry: Planned): Due
@@ -628,6 +883,9 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 		swing:cancel("input lost") -- the release may never come: a neutral step stands in for a missing record
 	end
 	local angle = Swing.advance(swing, STEP, heldId, onFeet)
+	if swing.phase == "Active" and #fighter.pending > 0 and fighter.pending[1].swing ~= swing.swings then
+		drain(self, fighter, "deadline") -- a new swing starts: the old one's verdicts come first
+	end
 	-- The posture follows the aim while on its feet and resets when the body is getting up (frozen while fallen).
 	if onFeet then
 		local aim = DuelNet.aimOf(record)
@@ -652,6 +910,8 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 		waist = Swing.waist(state.position, state.crouch, state.stumbleBlend),
 		hit = nil,
 		owner = nil,
+		poses = nil,
+		deferred = false,
 	}
 end
 
@@ -673,42 +933,55 @@ local function contacts(self: Session, due: { Due }, time: number)
 			table.remove(history, 1)
 		end
 	end
-	local function boxesAt(slot: number): { Strike.Box }
-		local history = self.slots[slot].boxHistory
-		local best: { Strike.Box }? = nil
-		local bestTime = -math.huge
-		for _, entry in history do
-			if entry.time <= time + 1e-9 and entry.time >= bestTime then
-				best, bestTime = entry.boxes, entry.time
-			end
+	resolvePending(self)
+	-- A swing settled by a verdict resolved just above (a pending sweep with a contact) is already in Recovery: this step's
+	-- sweep lies after its contact, so it is not made.
+	for _, entry in due do
+		if entry.angle ~= nil and entry.fighter.swing.phase ~= "Active" then
+			entry.angle = nil
 		end
-		if best == nil and #history > 0 then
-			local oldest = history[1]
-			for _, entry in history do
-				if entry.time < oldest.time then
-					oldest = entry
-				end
-			end
-			best = oldest.boxes
-		end
-		return best or snapshot[slot]
 	end
 	for _, entry in due do
 		local angle = entry.angle
 		if angle ~= nil then
-			local boxes: { Strike.Box } = table.clone(self.arena)
-			local owner: { [Strike.Box]: number } = {}
-			for slot in snapshot do
-				if slot ~= entry.fighter.slot then
-					for _, box in boxesAt(slot) do
-						table.insert(boxes, box)
-						owner[box] = slot
-					end
+			local fighter = entry.fighter
+			local targets: { { slot: number, fighter: Fighter } } = {}
+			for slot = 1, #self.spawns do
+				if slot ~= fighter.slot and snapshot[slot] ~= nil then
+					table.insert(targets, { slot = slot, fighter = self.slots[slot] })
 				end
 			end
-			local scene: Strike.Scene = { boxes = boxes, target = nil, removed = {} }
-			entry.owner = owner
-			entry.hit = Swing.sweep(entry.fighter.swing, scene, angle, entry.waist)
+			if #fighter.pending == 0 and covered(targets, time) then
+				-- Every opponent has filed this timestamp (or cannot): judge now, from each opponent's snapshot at it.
+				local boxes: { Strike.Box } = table.clone(self.arena)
+				local owner: { [Strike.Box]: number } = {}
+				local poses: { [number]: number } = {}
+				for _, target in targets do
+					local list, poseTime = boxesAt(self, target.slot, time, snapshot[target.slot])
+					poses[target.slot] = poseTime
+					for _, box in list do
+						table.insert(boxes, box)
+						owner[box] = target.slot
+					end
+				end
+				local scene: Strike.Scene = { boxes = boxes, target = nil, removed = {} }
+				entry.owner = owner
+				entry.poses = poses
+				entry.hit = Swing.sweep(fighter.swing, scene, angle, entry.waist)
+			else
+				-- An opponent's pose for this timestamp is not filed yet (or an earlier sweep waits): wait, in order.
+				local swing = fighter.swing
+				local request = Swing.defer(swing, angle, entry.waist)
+				entry.deferred = true
+				enqueue(self, fighter, {
+					seq = entry.entry.seq,
+					t = time,
+					request = request,
+					swing = request.swing,
+					activeTime = swing.time,
+					targets = targets,
+				})
+			end
 		end
 	end
 	for _, entry in due do
@@ -720,34 +993,8 @@ local function contacts(self: Session, due: { Due }, time: number)
 			fighter.bodyBoxes = nil
 			if hit ~= nil then
 				local target = if hit.region ~= nil and entry.owner ~= nil then (entry.owner[hit.box] or 0) else 0
-				local cue: DuelNet.HitCue = {
-					serial = hit.serial,
-					swing = hit.swing,
-					target = target,
-					region = hit.region,
-					part = hit.part,
-					result = hit.result,
-					cut = hit.cut,
-					point = hit.point,
-				}
-				fighter.lastHit = cue
-				table.insert(self.hits, {
-					attacker = fighter.slot,
-					seq = entry.entry.seq,
-					update = self.stepCount,
-					time = time,
-					serial = cue.serial,
-					swing = cue.swing,
-					target = cue.target,
-					region = cue.region,
-					part = cue.part,
-					result = cue.result,
-					cut = cue.cut,
-					point = cue.point,
-				})
-				if #self.hits > Duel.HitLog then
-					table.remove(self.hits, 1)
-				end
+				local poses = entry.poses
+				publishHit(self, fighter, entry.entry.seq, time, hit, target, if poses then poses[target] else nil, "immediate")
 			end
 		end
 	end
@@ -794,6 +1041,7 @@ function DuelSession.step(self: Session, dt: number)
 			contacts(self, due, self.time + offset * STEP)
 		end
 	end
+	resolvePending(self) -- deadlines
 	for _, fighter in order do
 		table.clear(fighter.plan)
 		correct(self, fighter)
@@ -842,6 +1090,12 @@ end
 -- Every item as the pose snapshot carries it, for DuelNet.encodePose.
 function DuelSession.poseItems(self: Session): { DuelNet.PoseItem }
 	return self.items:poseItems()
+end
+
+-- Sweeps the slot's attacker has waiting for a verdict.
+function DuelSession.pendingCount(self: Session, slot: number): number
+	local fighter = self.slots[slot]
+	return if fighter then #fighter.pending else 0
 end
 
 function DuelSession.count(self: Session): number
