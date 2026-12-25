@@ -1,0 +1,9 @@
+# roblox.yml is generated locally by `selene generate-roblox-std` (tools/check.py does this when missing).
+# shear.yml adds the globals the offline test bundle injects into specs.
+std = "roblox+shear"
+
+exclude = ["tmp/**", "tools/luau/**"]
+
+[lints]
+# StyLua owns statement layout.
+multiple_statements = "allow"

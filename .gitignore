@@ -1,0 +1,10 @@
+# Generated locally; never committed
+/tmp/
+/build/
+/roblox.yml
+/sourcemap.json
+*.rbxl
+*.rbxlx
+*.rbxl.lock
+*.rbxlx.lock
+__pycache__/
