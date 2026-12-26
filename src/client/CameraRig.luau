@@ -9,7 +9,8 @@
 -- While the robot is down (fall, get-up) the camera eases to the aim instead. The camera follows a smoothed focus
 -- point with time-based easing and owns the camera exclusively by keeping it Scriptable.
 -- Aim sampling: a caller that records the aim (the duel) calls sampleInput once at the start of the frame; update then
--- renders that same sample instead of reading the mouse again. Without sampleInput (practice) update reads the mouse itself.
+-- renders that same sample instead of reading the mouse again. Touch aim joins the same path: addAimDelta accumulates the
+-- right-thumb drag and sampleInput consumes it with the mouse delta. Without sampleInput (practice) update reads the mouse itself.
 
 local UserInputService = game:GetService("UserInputService")
 
@@ -43,6 +44,8 @@ export type CameraRig = typeof(setmetatable(
 		world: any?, -- arena collision World; the boom shortens against it only when set (the duel, not practice)
 		boom: number, -- 0..1 share of the shoulder offset in use
 		sampled: boolean, -- sampleInput already consumed this frame's mouse delta
+		touchDx: number, -- right-thumb drag pixels since the last sample (addAimDelta; the duel's touch layout)
+		touchDy: number,
 	},
 	CameraRig
 ))
@@ -65,6 +68,8 @@ function CameraRig.new(facing: Vector3, override: { [string]: any }?): CameraRig
 		world = nil,
 		boom = 1,
 		sampled = false,
+		touchDx = 0,
+		touchDy = 0,
 		focus = nil,
 		fovBoost = 0,
 		fovVelocity = 0,
@@ -132,8 +137,14 @@ local function wrapAngle(a: number): number
 	return (a + math.pi) % (2 * math.pi) - math.pi
 end
 
--- Consume this frame's mouse delta into the aim (once, at the start of the frame, before the aim is read). update then
--- skips its own read for this frame.
+-- Touch aim: pixels of right-thumb drag (x right, y down), consumed by the next sampleInput exactly like a mouse delta.
+function CameraRig.addAimDelta(self: CameraRig, dx: number, dy: number)
+	self.touchDx += dx
+	self.touchDy += dy
+end
+
+-- Consume this frame's mouse delta (and any touch drag) into the aim (once, at the start of the frame, before the aim is
+-- read). update then skips its own read for this frame.
 function CameraRig.sampleInput(self: CameraRig)
 	local firstPerson = self.firstPerson and self.firstPersonActive
 	local fp = Settings.FirstPerson
@@ -150,6 +161,11 @@ function CameraRig.sampleInput(self: CameraRig)
 		self.yaw -= delta.X * Settings.Sensitivity
 		self.pitch = self.pitch - delta.Y * Settings.Sensitivity
 	end
+	-- Touch drag: the same sign convention and the same clamp as the mouse (dragging right turns the view right).
+	local touch = Tuning.Touch
+	self.yaw -= self.touchDx * touch.AimSensitivity
+	self.pitch = self.pitch - self.touchDy * touch.AimSensitivity
+	self.touchDx, self.touchDy = 0, 0
 	self.pitch = math.clamp(self.pitch, minPitch, maxPitch)
 	self.sampled = true
 end

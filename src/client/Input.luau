@@ -9,6 +9,8 @@ local Players = game:GetService("Players")
 
 local Tuning = require(game:GetService("ReplicatedStorage"):WaitForChild("ShearForce"):WaitForChild("Tuning"))
 
+local TouchGestures = require(game:GetService("ReplicatedStorage"):WaitForChild("ShearForce"):WaitForChild("TouchGestures"))
+
 local CONTEXT_NAME = "ShearForcePlayContext"
 
 local Input = {}
@@ -20,6 +22,7 @@ export type Input = typeof(setmetatable(
 		move: InputAction,
 		sprint: InputAction,
 		connections: { RBXScriptConnection },
+		touch: TouchGestures.Gestures?, -- the touch stick (setTouchSource); merged into getMove and isSprinting
 	},
 	Input
 ))
@@ -130,24 +133,41 @@ function Input.new(handlers: { [string]: () -> () }, debug: DebugHandlers?): Inp
 	end
 
 	context.Parent = Players.LocalPlayer:WaitForChild("PlayerScripts")
-	return setmetatable({ context = context, move = move, sprint = sprint, connections = connections }, Input)
+	return setmetatable({ context = context, move = move, sprint = sprint, connections = connections, touch = nil }, Input)
 end
 
--- WASD as a Vector2: X right, Y forward, magnitude <= 1.
+-- Pass 4 Phase 6: the touch stick joins the keyboard (nil removes it). The larger magnitude wins; keys are unchanged.
+function Input.setTouchSource(self: Input, gestures: TouchGestures.Gestures?)
+	self.touch = gestures
+end
+
+-- WASD (and the touch stick) as a Vector2: X right, Y forward, magnitude <= 1.
 function Input.getMove(self: Input): Vector2
 	local state = self.move:GetState()
-	if typeof(state) ~= "Vector2" then
-		return Vector2.zero
+	local v = Vector2.zero
+	if typeof(state) == "Vector2" then
+		v = state :: Vector2
+		if v.Magnitude > 1 then
+			v = v.Unit
+		end
 	end
-	local v = state :: Vector2
-	if v.Magnitude > 1 then
-		return v.Unit
+	local touch = self.touch
+	if touch ~= nil then
+		local tx, ty = touch:move()
+		local stick = Vector2.new(tx, ty)
+		if stick.Magnitude > v.Magnitude then
+			return stick
+		end
 	end
 	return v
 end
 
 function Input.isSprinting(self: Input): boolean
-	return self.sprint:GetState() == true
+	if self.sprint:GetState() == true then
+		return true
+	end
+	local touch = self.touch
+	return touch ~= nil and touch:sprinting()
 end
 
 function Input.destroy(self: Input)
@@ -155,6 +175,7 @@ function Input.destroy(self: Input)
 		connection:Disconnect()
 	end
 	table.clear(self.connections)
+	self.touch = nil
 	self.context:Destroy()
 end
 

@@ -682,6 +682,29 @@ Tuning.Duel = {
 	},
 }
 
+-- Pass 4 Phase 6: the two-thumb touch layout (duel only). Sizes are fractions of the viewport HEIGHT (H) so a phone in landscape
+-- (844x390, 667x375) and a tablet share one shape; x offsets are measured from the right edge, y from the bottom. The screen
+-- centre (reticle, throw preview, meter, held label) and the top bar (injury notice) stay clear of every zone's art.
+Tuning.Touch = {
+	AimSensitivity = 0.0035, -- radians of yaw or pitch per pixel of right-thumb drag (the mouse uses Camera.Sensitivity)
+	StickRadius = 0.16, -- H: drag distance for a full stick
+	Deadzone = 0.15, -- of the radius, rescaled so the output starts at 0
+	SprintThreshold = 0.92, -- raw stick magnitude that sprints (push the thumb to the rim); above 1 would disable it
+	StickZone = { x = 0, y = 0.3, w = 0.4, h = 0.7 }, -- fractions of W and H: the lower-left
+	AimZone = { x = 0.5, y = 0.12, w = 0.5, h = 0.88 }, -- the right half below the top bar; buttons take precedence
+	-- Buttons: { right = centre from the right edge (H), bottom = centre from the bottom (H), size = diameter (H) }.
+	Buttons = {
+		Attack = { right = 0.2, bottom = 0.2, size = 0.27 },
+		ThrowPrep = { right = 0.48, bottom = 0.14, size = 0.2 },
+		Interact = { right = 0.42, bottom = 0.4, size = 0.17 },
+		Recover = { right = 0.18, bottom = 0.5, size = 0.17 },
+		Shove = { right = 0.68, bottom = 0.34, size = 0.15 }, -- reserved for the later shove; drawn disabled
+	},
+	Labels = { Attack = "CUT", ThrowPrep = "POWER", Interact = "TAKE", Recover = "STAND", Shove = "SHOVE" },
+	IdleTransparency = 0.55,
+	HeldTransparency = 0.25,
+}
+
 Tuning.Bindings = {
 	-- Keyboard and mouse only. Names are Enum.KeyCode members.
 	MoveUp = "W",

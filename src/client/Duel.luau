@@ -12,6 +12,8 @@
 -- records (DuelNet flags); the server owns the items (DuelItems). This client only predicts its own hand (a ring of its
 -- records replayed over each server snapshot), draws every item from server-confirmed state, shows a pickup cue and the
 -- throw preview. The practice robot and its debug keys do not exist here.
+-- Phase 6: on touch (UserInputService.PreferredInput) TouchControls adds a two-thumb layout whose buttons call the very same
+-- handlers as the keys and mouse buttons below, and whose aim drag joins the mouse delta in CameraRig.sampleInput.
 -- Phase 3 (Pass 4): the left button is one primary edge pair (down, up) inside the same records; the server decides a throw
 -- (a power is pending) or a sword cut, owns the blade sweep and the contacts, and replicates each fighter's Swing state and
 -- last hit. This client predicts its own cut (a Swing with no scene, stepped by the same records and rebuilt from the server's
@@ -41,6 +43,7 @@ local Swing = require(Shared:WaitForChild("Swing"))
 local DuelInjury = require(Shared:WaitForChild("DuelInjury"))
 local PracticeTarget = require(Shared:WaitForChild("PracticeTarget"))
 local Damage = require(Shared:WaitForChild("Damage"))
+local ReleaseSample = require(Shared:WaitForChild("ReleaseSample"))
 
 local Input = require(script.Parent:WaitForChild("Input"))
 local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
@@ -49,6 +52,7 @@ local DebugView = require(script.Parent:WaitForChild("DebugView"))
 local ThrowView = require(script.Parent:WaitForChild("ThrowView"))
 local PickupView = require(script.Parent:WaitForChild("PickupView"))
 local StrikeView = require(script.Parent:WaitForChild("StrikeView"))
+local TouchControls = require(script.Parent:WaitForChild("TouchControls"))
 
 local Duel = Tuning.Duel
 local RENDER_STEP_NAME = "ShearForceDuel"
@@ -187,10 +191,11 @@ function DuelClient.run(script: LuaSourceContainer)
 	local cancelPending = false -- cancel the pending power (cursor freed, focus lost): up if charging, then down if set
 	local powerKeyDown = false
 	local handNotice = ""
-	-- The launch sample of each throw record, captured once when the record is created and resent unchanged with every
-	-- batch that carries it (keyed by the record's seq; bounded like `ring`). `previewReport` is the newest quantized
-	-- body-frame report the throw preview used, so the captured release matches what the player saw.
+	-- The launch sample of each throw record, filled once (ReleaseSample) and resent unchanged with every batch that carries
+	-- it (keyed by the record's seq; bounded like `ring`). A step only marks the throw; the frame fills it after the camera
+	-- update from that same camera. `previewReport` is the quantized body-frame report the throw preview used.
 	local throwSamples: { [number]: DuelNet.HandReport } = {}
+	local releaseSamples = ReleaseSample.new()
 	local previewReport: DuelNet.HandReport? = nil
 	-- Phase 3. The own predicted cut (no scene: the server owns contacts) and the left button's release edge.
 	local swing = Swing.new(nil)
@@ -233,7 +238,11 @@ function DuelClient.run(script: LuaSourceContainer)
 	-- The hand report: the held item's pivot pose (PickupAssets.heldCFrame at the own robot's right grip) and the camera
 	-- origin, in the body frame of `state` (the predicted state). The preview maps it back through the wire's own
 	-- quantization (DuelNet.quantizeHand), so it computes with what the server decodes.
-	local function handReport(state: Controller.State, item: Pickups.Item, ownView: RobotView.RobotView): DuelNet.HandReport
+	local function handReport(
+		state: { position: Vector3, facing: Vector3 },
+		item: Pickups.Item,
+		ownView: RobotView.RobotView
+	): DuelNet.HandReport
 		local pivot = PickupAssets.heldCFrame(item.def, ownView:getGrip(gripName(injury)))
 		local at, facing = state.position, state.facing
 		return {
@@ -247,6 +256,7 @@ function DuelClient.run(script: LuaSourceContainer)
 	local function resetHandPrediction()
 		table.clear(ring)
 		table.clear(throwSamples)
+		releaseSamples:clear()
 		previewReport = nil
 		hand = DuelItems.newHand()
 		swing = Swing.new(nil)
@@ -331,6 +341,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		end)
 	end
 	local cachedOwnSource: RobotView.Source? = nil
+	local touchControls: TouchControls.TouchControls? = nil -- made after the input handlers below
 
 	local connections: { RBXScriptConnection } = {}
 
@@ -350,6 +361,9 @@ function DuelClient.run(script: LuaSourceContainer)
 				prediction = Prediction.new(fresh, message.seq :: number, message.generation :: number)
 				cachedOwnSource = ownSource()
 				resetHandPrediction()
+				if touchControls ~= nil then
+					touchControls:cancelAll() -- after the reset: held buttons' releases reach the new fighter's handlers once
+				end
 				if mySlot ~= nil and mySlot ~= slot and views[mySlot] then
 					setTag(views[mySlot], nil, slotColor(mySlot))
 					views[mySlot]:clearFlash()
@@ -441,7 +455,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		viewFor(slot):setVisible(false)
 	end
 
-	local input = Input.new({
+	local handlers: { [string]: () -> () } = {
 		onRecover = function()
 			pendingRecover = true
 		end,
@@ -507,15 +521,25 @@ function DuelClient.run(script: LuaSourceContainer)
 		onThrowReleased = function()
 			pendingPrimaryUp = true
 		end,
-	}, nil)
+	}
+	local input = Input.new(handlers, nil)
+	-- Focus loss: drop every queued edge and cancel a pending power. Touch fingers follow (the reset first, then their releases).
+	local function focusReset()
+		pendingRecover = false
+		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
+		pendingPrimaryUp = false
+		powerKeyDown = false
+		cancelPending = true
+	end
+	-- The touch layout calls the same functions as the InputActions above (one press or release each).
+	local touch = TouchControls.new(handlers, focusReset)
+	touchControls = touch
+	input:setTouchSource(touch.gestures)
 	table.insert(
 		connections,
 		UserInputService.WindowFocusReleased:Connect(function()
-			pendingRecover = false
-			pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
-			pendingPrimaryUp = false
-			powerKeyDown = false
-			cancelPending = true
+			focusReset()
+			touch:cancelAll()
 		end)
 	)
 
@@ -744,10 +768,12 @@ function DuelClient.run(script: LuaSourceContainer)
 		if frameTime > 0 then
 			frameRate += (1 / frameTime - frameRate) * 0.05
 		end
-		-- Aim sampling rule: the mouse is sampled ONCE, here at the start of the frame. Every record made this frame (zero,
-		-- one or many fixed steps) carries this same aim, the camera renders it (CameraRig.update does not re-read the
-		-- mouse), and the preview uses it. A release is the throw record's own tick; its launch origin is the captured
-		-- previewReport view (the post-update camera, including a shortened boom).
+		-- Aim sampling rule: the mouse (and the touch aim drag) is sampled ONCE, here at the start of the frame. Every record
+		-- made this frame (zero, one or many fixed steps) carries this same aim, the camera renders it (CameraRig.update does
+		-- not re-read the mouse), and the preview uses it. A release is the throw record's own tick; its launch origin is the
+		-- camera that rendered that same sample (post-update, including a shortened boom or the first-person eye): a step
+		-- only marks the throw, and releaseSamples:fill below builds the sample after the camera update.
+		cameraRig:addAimDelta(touch:takeAimDelta())
 		cameraRig:sampleInput()
 		local move2 = input:getMove()
 		local forward, right = cameraRig:basis()
@@ -792,19 +818,9 @@ function DuelClient.run(script: LuaSourceContainer)
 				throwSamples[own.seq] = nil -- a record number is never reused with a stale sample
 				throwSamples[own.seq - Duel.ReplayTicks] = nil
 				if predictsThrow(record) then
-					-- The launch sample for this throw, fixed now: the preview's report, else this frame's hand pose. If
-					-- neither exists nothing is stored and the server uses its default hold.
-					local sample = previewReport
-					if sample == nil then
-						local heldNow = if hand.held ~= 0 then itemByOrder[hand.held] else nil
-						local view = if mySlot then views[mySlot :: number] else nil
-						if heldNow ~= nil and view ~= nil then
-							sample = DuelNet.quantizeHand(handReport(own.controller:getState(), heldNow, view))
-						end
-					end
-					if sample ~= nil then
-						throwSamples[own.seq] = sample
-					end
+					-- Mark only: the sample is built after this frame's camera update, in the body frame of THIS record's own
+					-- post-step state (what the server decodes with), for the item held before it.
+					releaseSamples:mark(own.seq, after.position, after.facing, hand.held)
 				end
 				stepFighterWith(hand, swing, record)
 			end)
@@ -981,6 +997,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			pickupTarget = nil
 		end
 		local ownView: RobotView.RobotView? = if mySlot then views[mySlot :: number] else nil
+		touch:setContext(state ~= nil and state.mode == "Fallen" and state.destroyed == nil, pickupTarget ~= nil)
 		pickupView:update(mirror, if ownView then ownView:getGrip(gripName(injury)) else CFrame.new(), pickupTarget, false, nil, heldPoses)
 
 		-- HUD: the crosshair, the meter and the throw preview from the predicted hand (the server's hand plus this client's
@@ -997,6 +1014,14 @@ function DuelClient.run(script: LuaSourceContainer)
 		else
 			previewReport = nil
 		end
+		-- Fill every throw record marked this frame (also when no preview is drawn) from this frame's camera, once each.
+		releaseSamples:fill(throwSamples, function(entry: ReleaseSample.Entry): DuelNet.HandReport?
+			local item = itemByOrder[entry.item]
+			if item == nil or ownView == nil then
+				return nil -- the server uses its default hold
+			end
+			return DuelNet.quantizeHand(handReport(entry, item, ownView))
+		end)
 		local report = previewReport
 		if standing and state ~= nil and heldItem ~= nil and hand.mode ~= "Idle" and own ~= nil and ownView ~= nil and report ~= nil then
 			local charge = DuelItems.charge(hand, heldItem.def, injury:throwCap())
@@ -1072,6 +1097,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		for _, connection in connections do
 			connection:Disconnect()
 		end
+		touch:destroy() -- releases held buttons through the handlers, restores the default touch controls
 		input:destroy()
 		throwView:destroy()
 		strikeView:destroy()
