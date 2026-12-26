@@ -4,6 +4,8 @@
 -- ended and apply the returned events, which the Path counters below stand in for.
 
 local TouchGestures = require(Shared.TouchGestures)
+local TouchLayout = require(Shared.TouchLayout)
+local Tuning = require(Shared.Tuning)
 
 -- Phone landscape, 844x390 points. Left thumb: stick zone. Right thumb: aim zone with the buttons on top of it.
 local function layout(): TouchGestures.Layout
@@ -387,22 +389,20 @@ T.test("touch: cancelAll releases each held button exactly once, zeroes stick an
 	T.check(path.throwReleased == 1 and path.powerReleased == 1 and #g:cancelAll() == 0, "a second cancel is empty")
 end)
 
-T.test("touch: setLayout (screen resize) keeps the held roles", function()
+T.test("touch: setLayout (screen resize) with a finger down resets, then new touches use the new layout", function()
 	local g = TouchGestures.new(layout())
 	g:began(1, ATTACK[1], ATTACK[2])
 	g:began(2, STICK[1], STICK[2])
 	local resized = layout()
 	resized.stickZone = { x = 0, y = 100, w = 380, h = 250 }
 	resized.buttons.Attack = { x = 600, y = 200, w = 80, h = 80 }
-	g:setLayout(resized)
-	T.check(g:held("Attack") == true, "still held")
-	g:moved(2, STICK[1] + 60, STICK[2])
-	T.check(near((g:move()), 1), "the stick finger kept steering")
-	g:moved(1, ATTACK[1] - 10, ATTACK[2])
-	local dx = g:takeAimDelta()
-	T.check(near(dx, -10), "the Attack finger kept aiming")
-	T.check(count(g:ended(1), "release", "Attack") == 1, "one release after the resize")
-	-- New hit areas apply to new fingers.
+	-- Phase 6 follow-up: a layout without `viewport` counts as changed geometry, so held fingers are reset (the roles are
+	-- NOT kept any more: a finger's role belongs to the geometry it began on).
+	local ev = g:setLayout(resized)
+	T.check(#ev == 1 and count(ev, "release", "Attack") == 1, "the held Attack released once by the reset")
+	T.check(g:held("Attack") == false, "not held after the reset")
+	T.check(#g:moved(1, ATTACK[1] - 10, ATTACK[2]) == 0 and #g:ended(1) == 0, "the old Attack finger is ignored")
+	T.check(near((g:move()), 0), "the stick finger was forgotten")
 	T.check(#g:began(3, ATTACK[1], ATTACK[2]) == 0, "the old Attack spot is no longer a button")
 	T.check(count(g:began(4, 640, 240), "press", "Attack") == 1, "the new spot is")
 end)
@@ -475,4 +475,141 @@ T.test("touch action path: reused touch ids after a cancel are fresh fingers", f
 	T.check(path.throw == 2 and path.throwReleased == 1, "the reused id is a new press")
 	path.apply(g:ended(1))
 	T.check(path.throw == 2 and path.throwReleased == 2, "and a new release")
+end)
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Production layouts (Phase 6 follow-up: responsive layout) and the resize reset
+
+local function center(r: TouchGestures.Rect): (number, number)
+	return r.x + r.w / 2, r.y + r.h / 2
+end
+
+local function portrait(): TouchGestures.Layout
+	return TouchLayout.compute(Tuning.Touch, 390, 844, nil)
+end
+
+local function landscape(): TouchGestures.Layout
+	return TouchLayout.compute(Tuning.Touch, 844, 390, nil)
+end
+
+-- A point in the middle of the stick zone and one in the aim zone's free strip above the arc.
+local function stickPoint(L: TouchGestures.Layout): (number, number)
+	return L.stickZone.x + L.stickZone.w / 2, L.stickZone.y + L.stickZone.h / 2
+end
+
+local function aimPoint(L: TouchGestures.Layout): (number, number)
+	return L.aimZone.x + L.aimZone.w / 2, L.aimZone.y + 20
+end
+
+T.test("touch portrait layout: movement and aim work together", function()
+	local L = portrait()
+	local g = TouchGestures.new(L)
+	local sx, sy = stickPoint(L)
+	local ax, ay = aimPoint(L)
+	T.check(#g:began(1, sx, sy) == 0 and #g:began(2, ax, ay) == 0, "stick and aim fingers emit nothing")
+	g:moved(1, sx, sy - L.stickRadius)
+	g:moved(2, ax + 25, ay + 10)
+	local mx, my = g:move()
+	local dx, dy = g:takeAimDelta()
+	T.check(near(mx, 0) and near(my, 1), "full push up is forward")
+	T.check(near(dx, 25) and near(dy, 10), "aim deltas while moving")
+end)
+
+T.test("touch portrait layout: held Attack drags to aim and releases once", function()
+	local L = portrait()
+	local g = TouchGestures.new(L)
+	local path = newPath()
+	local cx, cy = center(L.buttons.Attack)
+	path.apply(g:began(1, cx, cy))
+	g:moved(1, cx - 40, cy - 30)
+	local dx, dy = g:takeAimDelta()
+	T.check(near(dx, -40) and near(dy, -30), "drag aims")
+	path.apply(g:ended(1))
+	T.check(path.throw == 1 and path.throwReleased == 1, "one press, one release")
+end)
+
+T.test("touch portrait layout: ThrowPrep held, then Attack press throws once", function()
+	local L = portrait()
+	local g = TouchGestures.new(L)
+	local path = newPath()
+	local px, py = center(L.buttons.ThrowPrep)
+	local ax, ay = center(L.buttons.Attack)
+	path.apply(g:began(1, px, py))
+	path.apply(g:began(2, ax, ay))
+	T.check(path.powerPressed == 1 and path.throw == 1, "both pressed once while Power is held")
+	path.apply(g:ended(2))
+	path.apply(g:ended(1))
+	T.check(path.throwReleased == 1 and path.powerReleased == 1, "each released once")
+end)
+
+T.test("touch resize: portrait to landscape mid-gesture resets once, before the release, and drops old fingers", function()
+	local P, Ls = portrait(), landscape()
+	local g = TouchGestures.new(P)
+	local path = newPath()
+	local sx, sy = stickPoint(P)
+	local ax, ay = center(P.buttons.Attack)
+	g:began(1, sx, sy)
+	g:moved(1, sx + P.stickRadius, sy)
+	path.apply(g:began(2, ax, ay))
+	local order: { string } = {}
+	local beforeCalls = 0
+	local events = g:setLayout(Ls, function()
+		beforeCalls += 1
+		table.insert(order, "before:throwReleased=" .. path.throwReleased)
+	end)
+	T.check(beforeCalls == 1, "beforeReset called exactly once")
+	T.check(order[1] == "before:throwReleased=0", "beforeReset ran before the release was applied")
+	T.check(#events == 1 and count(events, "release", "Attack") == 1, "Attack releases exactly once")
+	path.apply(events)
+	T.check(path.throw == 1 and path.throwReleased == 1, "press/release balanced")
+	local mx, my = g:move()
+	T.check(mx == 0 and my == 0 and not g:sprinting() and not g:held("Attack"), "stick zeroed, nothing held")
+	T.check(#g:moved(2, ax - 30, ay) == 0 and #g:ended(2) == 0, "old Attack finger is ignored")
+	T.check(#g:moved(1, sx, sy - 80) == 0 and #g:ended(1) == 0, "old stick finger is ignored")
+	local dx, dy = g:takeAimDelta()
+	T.check(dx == 0 and dy == 0, "no aim from stale fingers")
+	T.check(path.throwReleased == 1, "no extra release later")
+	-- A new touch hits the NEW layout.
+	local nx, ny = center(Ls.buttons.Attack)
+	T.check(count(g:began(3, nx, ny), "press", "Attack") == 1, "new Attack spot presses")
+	g:ended(3)
+	local ox, oy = center(P.buttons.ThrowPrep)
+	local hits = g:began(4, ox, oy)
+	T.check(count(hits, "press", "ThrowPrep") == 0, "the portrait Power spot is no longer a button")
+end)
+
+T.test("touch resize: identical geometry while held does nothing; nothing held never calls beforeReset", function()
+	local P = portrait()
+	local g = TouchGestures.new(P)
+	local ax, ay = center(P.buttons.Attack)
+	g:began(1, ax, ay)
+	local calls = 0
+	local ev = g:setLayout(portrait(), function()
+		calls += 1
+	end)
+	T.check(#ev == 0 and calls == 0, "same geometry: no reset, no callback")
+	T.check(g:held("Attack"), "still held")
+	T.check(count(g:ended(1), "release", "Attack") == 1, "the finger still releases normally")
+	local ev2 = g:setLayout(landscape(), function()
+		calls += 1
+	end)
+	T.check(#ev2 == 0 and calls == 0, "nothing held: adopted without beforeReset")
+	local nx, ny = center(landscape().buttons.Attack)
+	T.check(count(g:began(2, nx, ny), "press", "Attack") == 1, "the new layout is live")
+end)
+
+T.test("touch resize: cancelAll after a reset produces no duplicate releases", function()
+	local P = portrait()
+	local g = TouchGestures.new(P)
+	local path = newPath()
+	local ax, ay = center(P.buttons.Attack)
+	local px, py = center(P.buttons.ThrowPrep)
+	path.apply(g:began(1, ax, ay))
+	path.apply(g:began(2, px, py))
+	path.apply(g:setLayout(landscape()))
+	T.check(path.throwReleased == 1 and path.powerReleased == 1, "reset released each once")
+	path.apply(g:cancelAll())
+	path.apply(g:ended(1))
+	path.apply(g:ended(2))
+	T.check(path.throwReleased == 1 and path.powerReleased == 1, "no duplicates after cancelAll or late lifts")
 end)

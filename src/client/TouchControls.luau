@@ -12,7 +12,9 @@
 -- state machine that owns finger roles, and its events call the SAME Duel handlers the desktop InputActions call, so each
 -- press or release reaches the existing action path once. The drawn frames are not Active, so Roblox GUI does not also act.
 -- Shown only while UserInputService.PreferredInput is Touch; hiding (or cancelAll) releases every held button once.
--- Layout numbers are Tuning.Touch (fractions of the viewport height); the screen centre and the top bar are left clear.
+-- Layout numbers are Tuning.Touch; TouchLayout.compute turns them into viewport-pixel rects from the viewport and the
+-- device safe-area insets (read from a hidden probe gui), so the controls fit portrait and landscape phones alike and the
+-- screen centre and the top bar stay clear. A resize or rotation with a finger down resets the gestures (TouchGestures.setLayout).
 
 local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
@@ -21,9 +23,11 @@ local UserInputService = game:GetService("UserInputService")
 local Shared = game:GetService("ReplicatedStorage"):WaitForChild("ShearForce")
 local Tuning = require(Shared:WaitForChild("Tuning"))
 local TouchGestures = require(Shared:WaitForChild("TouchGestures"))
+local TouchLayout = require(Shared:WaitForChild("TouchLayout"))
 
 local Settings = Tuning.Touch
 local GUI_NAME = "ShearForceTouchControls"
+local PROBE_NAME = "ShearForceTouchSafeProbe"
 local BUTTON_COLORS: { [string]: Color3 } = {
 	Attack = Color3.fromRGB(255, 90, 90),
 	ThrowPrep = Color3.fromRGB(255, 190, 70),
@@ -44,6 +48,8 @@ export type TouchControls = typeof(setmetatable(
 		handlers: { [string]: () -> () },
 		beforeCancel: () -> (),
 		gui: ScreenGui,
+		probe: ScreenGui,
+		probeFrame: Frame,
 		buttons: { [string]: Frame },
 		stickBase: Frame,
 		stickKnob: Frame,
@@ -71,44 +77,40 @@ local function circle(name: string, parent: Instance): Frame
 	return f
 end
 
--- The layout for a viewport, in pixels (origin top-left of the viewport).
-local function layoutFor(size: Vector2): TouchGestures.Layout
-	local W, H = size.X, size.Y
-	local function rectOf(z: { x: number, y: number, w: number, h: number }): TouchGestures.Rect
-		return { x = z.x * W, y = z.y * H, w = z.w * W, h = z.h * H }
-	end
-	local buttons: { [string]: TouchGestures.Rect } = {}
-	for name, entry in Settings.Buttons do
-		local spec = entry :: { right: number, bottom: number, size: number }
-		local d = spec.size * H
-		buttons[name :: string] = { x = W - spec.right * H - d / 2, y = H - spec.bottom * H - d / 2, w = d, h = d }
-	end
-	return {
-		stickZone = rectOf(Settings.StickZone),
-		aimZone = rectOf(Settings.AimZone),
-		buttons = buttons,
-		stickRadius = Settings.StickRadius * H,
-		deadzone = Settings.Deadzone,
-		sprintThreshold = Settings.SprintThreshold,
-		dragAims = { Attack = true, ThrowPrep = true },
-	}
-end
-
 function TouchControls.new(handlers: { [string]: () -> () }, beforeCancel: () -> ()): TouchControls
 	local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
-	local stale = playerGui:FindFirstChild(GUI_NAME)
-	if stale then
-		stale:Destroy()
+	for _, staleName in { GUI_NAME, PROBE_NAME } do
+		local stale = playerGui:FindFirstChild(staleName)
+		if stale then
+			stale:Destroy()
+		end
 	end
 	local gui = Instance.new("ScreenGui")
 	gui.Name = GUI_NAME
 	gui.IgnoreGuiInset = true -- layout pixels are viewport pixels
+	-- Set AFTER IgnoreGuiInset (which switches ScreenInsets to DeviceSafeInsets): no insets at all, so a frame at
+	-- (x, y) draws at viewport (x, y), the same space the touch hit tests use.
+	gui.ScreenInsets = Enum.ScreenInsets.None
 	gui.ResetOnSpawn = false
 	gui.DisplayOrder = 4 -- below the throw HUD (5): the reticle and meter draw over any art
 	gui.Enabled = false
 	gui.Parent = playerGui
 
-	local gestures = TouchGestures.new(layoutFor(Vector2.new(844, 390)))
+	-- A hidden probe: its full-size frame is exactly the device safe area, which gives the insets.
+	local probe = Instance.new("ScreenGui")
+	probe.Name = PROBE_NAME
+	probe.ResetOnSpawn = false
+	probe.ScreenInsets = Enum.ScreenInsets.DeviceSafeInsets
+	local probeFrame = Instance.new("Frame")
+	probeFrame.Name = "Safe"
+	probeFrame.Active = false
+	probeFrame.BackgroundTransparency = 1
+	probeFrame.BorderSizePixel = 0
+	probeFrame.Size = UDim2.fromScale(1, 1)
+	probeFrame.Parent = probe
+	probe.Parent = playerGui
+
+	local gestures = TouchGestures.new(TouchLayout.compute(Settings, 844, 390, nil))
 	local buttons: { [string]: Frame } = {}
 	for _, name in BUTTON_NAMES do
 		local frame = circle(name, gui)
@@ -141,6 +143,8 @@ function TouchControls.new(handlers: { [string]: () -> () }, beforeCancel: () ->
 		handlers = handlers,
 		beforeCancel = beforeCancel,
 		gui = gui,
+		probe = probe,
+		probeFrame = probeFrame,
 		buttons = buttons,
 		stickBase = stickBase,
 		stickKnob = stickKnob,
@@ -158,7 +162,23 @@ function TouchControls.new(handlers: { [string]: () -> () }, beforeCancel: () ->
 	local function relayout()
 		local size = gui.AbsoluteSize
 		if size.X > 0 and size.Y > 0 then
-			self.gestures:setLayout(layoutFor(size))
+			local inset = GuiService:GetGuiInset()
+			local pos, extent = probeFrame.AbsolutePosition, probeFrame.AbsoluteSize
+			local insets: TouchLayout.Insets = { left = 0, top = 0, right = 0, bottom = 0 }
+			if extent.X > 0 and extent.Y > 0 then
+				local sx, sy = pos.X + inset.X, pos.Y + inset.Y
+				insets = {
+					left = math.max(sx, 0),
+					top = math.max(sy, 0),
+					right = math.max(size.X - (sx + extent.X), 0),
+					bottom = math.max(size.Y - (sy + extent.Y), 0),
+				}
+			end
+			local events = self.gestures:setLayout(TouchLayout.compute(Settings, size.X, size.Y, insets), self.beforeCancel)
+			if #events > 0 then
+				self.fingerIds = {} -- the reset fingers are forgotten, so their later moves and ends map to nothing
+				self:dispatch(events)
+			end
 			self:draw()
 		end
 	end
@@ -166,6 +186,12 @@ function TouchControls.new(handlers: { [string]: () -> () }, beforeCancel: () ->
 		self:setActive(UserInputService.PreferredInput == Enum.PreferredInput.Touch)
 	end
 	table.insert(self.connections, gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(relayout))
+	table.insert(self.connections, probeFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(relayout))
+	table.insert(self.connections, probeFrame:GetPropertyChangedSignal("AbsolutePosition"):Connect(relayout))
+	local camera = workspace.CurrentCamera
+	if camera ~= nil then
+		table.insert(self.connections, camera:GetPropertyChangedSignal("ViewportSize"):Connect(relayout))
+	end
 	table.insert(self.connections, UserInputService:GetPropertyChangedSignal("PreferredInput"):Connect(refreshActive))
 	table.insert(
 		self.connections,
@@ -311,8 +337,10 @@ function TouchControls.draw(self: TouchControls)
 	local radius = layout.stickRadius
 	local gestures = self.gestures
 	local held = gestures.stickId ~= nil
-	local cx = if held then gestures.stickOrigin[1] else layout.stickZone.x + layout.stickZone.w * 0.5
-	local cy = if held then gestures.stickOrigin[2] else layout.stickZone.y + layout.stickZone.h * 0.62
+	local rest = layout.stickRest
+		or { x = layout.stickZone.x + layout.stickZone.w * 0.5, y = layout.stickZone.y + layout.stickZone.h * 0.62 }
+	local cx = if held then gestures.stickOrigin[1] else rest.x
+	local cy = if held then gestures.stickOrigin[2] else rest.y
 	self.stickBase.Position = UDim2.fromOffset(cx - radius, cy - radius)
 	self.stickBase.Size = UDim2.fromOffset(radius * 2, radius * 2)
 	self.stickBase.BackgroundTransparency = if held then 0.75 else 0.92
@@ -339,6 +367,7 @@ function TouchControls.destroy(self: TouchControls)
 		self.savedTouchControls = nil
 	end
 	self.gui:Destroy()
+	self.probe:Destroy()
 end
 
 return TouchControls

@@ -687,12 +687,13 @@ Tuning.Duel = {
 -- centre (reticle, throw preview, meter, held label) and the top bar (injury notice) stay clear of every zone's art.
 Tuning.Touch = {
 	AimSensitivity = 0.0035, -- radians of yaw or pitch per pixel of right-thumb drag (the mouse uses Camera.Sensitivity)
-	StickRadius = 0.16, -- H: drag distance for a full stick
+	StickRadius = 0.16, -- min(safe width, safe height): drag distance for a full stick
 	Deadzone = 0.15, -- of the radius, rescaled so the output starts at 0
 	SprintThreshold = 0.92, -- raw stick magnitude that sprints (push the thumb to the rim); above 1 would disable it
-	StickZone = { x = 0, y = 0.3, w = 0.4, h = 0.7 }, -- fractions of W and H: the lower-left
-	AimZone = { x = 0.5, y = 0.12, w = 0.5, h = 0.88 }, -- the right half below the top bar; buttons take precedence
-	-- Buttons: { right = centre from the right edge (H), bottom = centre from the bottom (H), size = diameter (H) }.
+	StickZone = { x = 0, y = 0.3, w = 0.4, h = 0.7 }, -- fractions of the safe rect: the lower-left
+	AimZone = { x = 0.5, y = 0.12, w = 0.5, h = 0.88 }, -- fractions of the safe rect: the right half below the top bar; buttons take precedence
+	-- Buttons, in units of u (the layout scale: the safe height on a wide screen, smaller where the arc would not fit):
+	-- { right = centre from the safe right edge, bottom = centre from the safe bottom edge, size = diameter }.
 	Buttons = {
 		Attack = { right = 0.2, bottom = 0.2, size = 0.27 },
 		ThrowPrep = { right = 0.48, bottom = 0.14, size = 0.2 },
@@ -700,6 +701,9 @@ Tuning.Touch = {
 		Recover = { right = 0.18, bottom = 0.5, size = 0.17 },
 		Shove = { right = 0.68, bottom = 0.34, size = 0.15 }, -- reserved for the later shove; drawn disabled
 	},
+	CentreClear = { halfWidth = 130, above = 56, below = 64 }, -- px around the viewport centre kept free of active buttons (the throw HUD)
+	ZoneGap = 8, -- px between the stick zone and the button arc
+	MinUnit = 160, -- px: u is not shrunk below this to clear the centre (fitting the screen wins over it)
 	Labels = { Attack = "CUT", ThrowPrep = "POWER", Interact = "TAKE", Recover = "STAND", Shove = "SHOVE" },
 	IdleTransparency = 0.55,
 	HeldTransparency = 0.25,

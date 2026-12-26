@@ -11,6 +11,8 @@
 -- A finger that began as stick, aim or none NEVER presses a button, whatever it later crosses; a button finger releases
 -- exactly once (ended or cancelAll). The aim finger, and a button finger of a `dragAims` button (Attack, Throw Prep),
 -- add their movement to the aim delta, so the right thumb can aim while it holds a cut or a charge.
+-- Resize rule (setLayout): a layout change with a finger down and different geometry cancels everything first (held
+-- buttons release once, fingers are forgotten); an unchanged geometry just adopts the layout.
 
 local TouchGestures = {}
 TouchGestures.__index = TouchGestures
@@ -24,6 +26,13 @@ export type Layout = {
 	deadzone: number, -- 0..1 of the radius
 	sprintThreshold: number, -- 0..1 raw stick magnitude that sprints; above 1 disables sprint
 	dragAims: { [string]: boolean },
+	-- Set by TouchLayout.compute (optional so hand-built layouts in specs stay valid):
+	viewport: { w: number, h: number }?,
+	safe: Rect?, -- the safe rect in viewport pixels
+	unit: number?, -- the layout scale u
+	stickRest: { x: number, y: number }?, -- centre of the resting stick ring
+	centreClear: Rect?, -- the reticle/HUD box the buttons avoid
+	minUnitMet: boolean?, -- false when u ended below Tuning.Touch.MinUnit
 }
 export type Event = { kind: "press" | "release", button: string }
 
@@ -67,9 +76,33 @@ function TouchGestures.new(layout: Layout): Gestures
 	}, TouchGestures)
 end
 
--- A screen resize: the new geometry applies to later touches; held fingers keep their roles.
-function TouchGestures.setLayout(self: Gestures, layout: Layout)
+local function sameRect(a: Rect?, b: Rect?): boolean
+	return a ~= nil and b ~= nil and a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h
+end
+
+-- Did the screen geometry (viewport size or safe rect) change? A layout without them counts as changed.
+local function geometryChanged(old: Layout, new: Layout): boolean
+	local ov, nv = old.viewport, new.viewport
+	if ov == nil or nv == nil or ov.w ~= nv.w or ov.h ~= nv.h then
+		return true
+	end
+	return not sameRect(old.safe, new.safe)
+end
+
+-- A resize or rotation. With no finger down, or the same geometry, the layout is just adopted. With a finger down and
+-- changed geometry the old finger positions mean nothing, so `beforeReset` (if any) runs, everything is cancelled (each
+-- held button releases exactly once; the events are returned) and the old fingers are forgotten; then the layout is
+-- adopted. Later touches use the new geometry.
+function TouchGestures.setLayout(self: Gestures, layout: Layout, beforeReset: (() -> ())?): { Event }
+	local events: { Event } = {}
+	if next(self.fingers) ~= nil and geometryChanged(self.layout, layout) then
+		if beforeReset ~= nil then
+			beforeReset()
+		end
+		events = self:cancelAll()
+	end
 	self.layout = layout
+	return events
 end
 
 -- A disabled button is ignored by hit tests (a touch there falls through to the zones); one already held still releases.
