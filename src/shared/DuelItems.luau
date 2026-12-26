@@ -70,6 +70,7 @@ export type Pool = typeof(setmetatable(
 		latest: { [string]: DuelNet.ItemImpact }, -- each item's newest impact
 		recent: { [string]: { DuelNet.ItemImpact } }, -- each item's last Duel.ImpactHistory impacts, oldest first
 		events: { ImpactEvent }, -- impacts of the current DuelItems.step
+		assignmentOf: ((slot: number) -> number)?, -- the current step's slot -> assignment lookup (nil outside a step)
 	},
 	DuelItems
 ))
@@ -266,7 +267,9 @@ end
 local function recordImpact(self: Pool, item: Item, flight: Flight, target: number, region: string?, point: Vector3, speed: number)
 	local serial = (self.serials[item.id] or 0) + 1
 	self.serials[item.id] = serial
-	local impact = { serial = serial, target = target, region = region, point = point, speed = speed }
+	local lookup = self.assignmentOf
+	local assignment = if target ~= 0 and lookup ~= nil then lookup(target) else 0
+	local impact = { serial = serial, target = target, assignment = assignment, region = region, point = point, speed = speed }
 	self.latest[item.id] = impact
 	local recent = self.recent[item.id]
 	if recent == nil then
@@ -407,12 +410,20 @@ end
 -- sword sweeps); the item's swept motion this step is tested against them (ItemFlight.step, nearest contact against the
 -- World's too). A fighter struck once is skipped for the rest of the flight, and the thrower or dropper for ItemSelfIgnore
 -- after release. Returns this step's impacts (also in `events` until the next step).
-function DuelItems.step(self: Pool, dt: number, bodies: ((slot: number) -> { Strike.Box })?, slots: { number }?): { ImpactEvent }
+-- `assignments` (optional) gives a slot's current assignment id, recorded on each impact (0 without it and for the arena).
+function DuelItems.step(
+	self: Pool,
+	dt: number,
+	bodies: ((slot: number) -> { Strike.Box })?,
+	slots: { number }?,
+	assignments: ((slot: number) -> number)?
+): { ImpactEvent }
 	table.clear(self.events)
 	if bodies == nil then
 		self.pickups:step(dt)
 		return self.events
 	end
+	self.assignmentOf = assignments
 	local boxes: { [number]: { Strike.Box } } = {}
 	self.pickups:step(dt, function(item: Item): ItemFlight.Extras?
 		local flight = self.flights[item.id]
@@ -437,6 +448,7 @@ function DuelItems.step(self: Pool, dt: number, bodies: ((slot: number) -> { Str
 		end
 		return extras
 	end)
+	self.assignmentOf = nil
 	return self.events
 end
 

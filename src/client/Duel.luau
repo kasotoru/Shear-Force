@@ -358,7 +358,8 @@ function DuelClient.run(script: LuaSourceContainer)
 				injurySkip = poses:latest(slot) -- a snapshot from before this assignment never feeds its injuries
 				-- The slot's previous occupant's cue serial and damage history never carry over (a first sighting shows nothing).
 				cueSeen[slot], damageSeen[slot], oppInjury[slot] = nil, nil, nil
-				table.clear(impactSeen)
+				-- impactSeen is kept: item impact serials are per item for the whole server session, so an observer that
+				-- continues across a reassignment must still draw the next fresh serials.
 				myAssignment = if type(message.assignment) == "number" then message.assignment else nil
 				fixed:reset()
 				cameraRig:snap(facing)
@@ -626,7 +627,11 @@ function DuelClient.run(script: LuaSourceContainer)
 					DuelEdges.impactLabel(item.id, fresh.target, fresh.region),
 					DuelEdges.impactStrength(fresh.speed)
 				)
-				local struck: RobotView.RobotView? = if onFighter then views[fresh.target] else nil
+				-- The region flash only for the fighter the impact hit: a replacement in a reused slot has another assignment.
+				local current: number? = if fresh.target == mySlot then myAssignment else drawnAssignment[fresh.target]
+				local struck: RobotView.RobotView? = if onFighter and DuelEdges.impactAttributed(fresh, current)
+					then views[fresh.target]
+					else nil
 				if struck ~= nil and fresh.region ~= nil then
 					struck:flashRegion(fresh.region, Color3.fromRGB(150, 210, 255), 0.35)
 				end
@@ -849,7 +854,6 @@ function DuelClient.run(script: LuaSourceContainer)
 						if oppCues[slot] then
 							StrikeView.clearCue(oppCues[slot])
 						end
-						table.clear(impactSeen)
 						damageSeen[slot] = nil
 						oppInjury[slot] = nil
 					end

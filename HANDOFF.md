@@ -4,11 +4,71 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues; Phases 1-2 Founder-approved) is checked offline and its Founder check is pending (see "Phase 4 closure" below). Phase 5, the third-person combat camera, is next and waits for Founder approval.** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues) is committed at `34c2bac` (Phases 1-3 Founder-approved 2026-12-26). A cue-handling follow-up, rock impact cues across fighter reassignment, is uncommitted on top of it (see "Phase 4 follow-up" below). Phase 5, the third-person combat camera, is next and waits for Founder approval.** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
 
-### Phase 4 closure: deferred damage after terminal hits and consecutive impact cues (uncommitted, on `2a15f6a`)
+### Phase 4 follow-up: rock impact cues across fighter reassignment (uncommitted, on `34c2bac`)
 
-**Status: Phases 1 and 2 were approved by the Founder (2026-12-25/26). Phase 3 (verification and gate closure) is checked offline; the Founder check is pending.** Prompt: [`PHASE-04-CONTACT-AND-CUE-FIX-PROMPT.md`](docs/milestones/PASS-04/PHASE-04-CONTACT-AND-CUE-FIX-PROMPT.md) on `origin/codex/pass-04-phase-04-contact-and-cue-fix-prompt` (`a64f59e`).
+**Status: Phase 1 (reproduction) was approved by the Founder. Phase 2 was auto-approved by the Founder on completion. Phase 3 verification is checked offline; the Founder check is pending.** Scoped to cue handling only. Phase 5 (third-person combat camera) waits for Founder approval.
+
+**Phase 1 — reproduce the assignment reset**
+
+- `src/client/Duel.luau` cleared the whole per-item impact cursor (`table.clear(impactSeen)`) in two places:
+  - The local "assign" message (~l.361), a remote callback outside the frame loop.
+  - An opponent slot assignment change (~l.852). It runs before `showItemImpacts(poses:latestItems())` in the same frame, and also fires on a same-player reconnect.
+- The next snapshot was therefore treated as a first sighting: record the newest serial, draw nothing.
+- Floor-then-foot fixture (`duelitemimpact.spec.luau`): a continuous observer drew 1,2. The reassigned observer drew [] and recorded seen 2. Re-delivered and newer snapshots drew nothing, so the cues were unrecoverable.
+- The clear applied to every item, not just the reassigned fighter's. The region flash was chosen by slot only, so a delayed impact could flash a replacement in a reused slot.
+
+**Phase 2 — preserve the observer's impact cursor**
+
+- **Fix:** both clears are removed. Fighter-specific resets are unchanged (sword cue serial, damage history, opponent injury, swings and cues, injurySkip, posture and ragdoll). No "new duel session" path exists within one client process, and `impactSeen` is local to the client start closure, so a fresh client still skips history on its first snapshot.
+- **Identity:** `ItemImpact.assignment` is the struck fighter's assignment id at impact time (0 for the arena). `DuelItems.step(dt, bodies, slots, assignments?)` takes an optional 5th argument (0 without it); `DuelSession` passes `self.slots[slot].assignment`.
+- **Wire v7** (`DuelNet.VERSION = 7`): the impact record is 24 B (v6 plus a u32 assignment). An item is 41 B, or 42 + 24k B with impacts, max 138 B at `ImpactHistory` 4.
+- **Client:** world effects (dust, burst, label) always draw at the recorded point. The region flash draws only when `DuelEdges.impactAttributed(impact, current)` holds: target ~= 0, assignment ~= 0, current ~= nil and equal. `current` is `myAssignment` for the local slot and `drawnAssignment[slot]` for opponents.
+  - A delayed impact never flashes a replacement.
+  - A new fighter's flash can be skipped for at most the frames until its drawn assignment catches up (conservative).
+  - `impactSteps` semantics are unchanged.
+
+**Cue counts (continuing observer across reassignment)**
+
+| | Drew | Seen after |
+|---|---|---|
+| Before | [] | 2 |
+| After | 1,2 once, in order | 2 |
+
+**Tests**
+
+- `duelitemimpact.spec.luau`:
+  - The two reassignment tests (local assign, opponent slot change) now draw 1,2 once.
+  - Older cues stay suppressed across reassignment (serial 3 draws once).
+  - A new observer skips history, then draws serial 3.
+  - Codec round trip of the assignment (0x1234 and 0).
+  - The real step records the slot's assignment, and 0 for the arena.
+  - Attribution: same, replacement, nil, arena, 0.
+  - Bounds: 1 + 24k.
+- `dueledges.spec.luau`: `impactAttributed` unit test.
+- `duelinjury.spec.luau`: wire version check now 7.
+- Duplicate, reordered, skipped-snapshot and late-join tests are unchanged and passing.
+
+**Checks**
+
+| Command | Result |
+|---|---|
+| `run_tests.py --only duelcombat,duelinjury,duelreplication,duelitemimpact,dueledges,duelitems,pickups,throws` | 140 pass, 0 fail (terminal-hit, valid-trade, split catch-up and batched-throw regressions included) |
+| Full suite (inside `check.py`) | all pass |
+| `tools/check.py` | 7 of 8; the file scan fails only on untracked `assets/` |
+| `git diff --check` | clean |
+
+- Preserved regressions: the terminal-hit and valid-trade tests (duelinjury), the two split catch-up tests (duelcombat), and the batched-throw codec test (duelitems).
+
+**Founder Studio checks**
+
+- **6 min (Phase 2).** Keep one client connected while the other leaves and rejoins. Compare fresh rock cues before and after. Old impacts must not replay, and the replacement fighter must not flash from a prior hit.
+- **8 min (Phase 3).** From both clients, watch a quick cut, a committed cut, a crate-stopped cut, a terminal hit and a rock impact. Check that the cut phases read clearly and that both clients agree on the impact cues.
+
+### Phase 4 closure: deferred damage after terminal hits and consecutive impact cues (committed at `34c2bac`)
+
+**Status: Phases 1-3 were approved by the Founder (2026-12-26).** Prompt: [`PHASE-04-CONTACT-AND-CUE-FIX-PROMPT.md`](docs/milestones/PASS-04/PHASE-04-CONTACT-AND-CUE-FIX-PROMPT.md) on `origin/codex/pass-04-phase-04-contact-and-cue-fix-prompt` (`a64f59e`).
 
 **Phase 1 — deferred cuts after a terminal hit**
 

@@ -1305,9 +1305,17 @@ function DuelSession.step(self: Session, dt: number)
 		end
 		table.sort(slots)
 		for _, event in
-			self.items:step(STEP, function(slot: number)
-				return self:bodyBoxes(slot)
-			end, slots)
+			self.items:step(
+				STEP,
+				function(slot: number)
+					return self:bodyBoxes(slot)
+				end,
+				slots,
+				function(slot: number)
+					local fighter = self.slots[slot]
+					return if fighter then fighter.assignment else 0
+				end
+			)
 		do
 			table.insert(self.impacts, {
 				item = event.item,

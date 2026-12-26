@@ -381,7 +381,7 @@ end)
 T.test("dueledges: item impacts show once per rising serial; a first sighting and a reset show nothing", function()
 	local point = Vector3.new(1, 2, 3)
 	local function impact(serial: number, target: number, region: string?): DuelEdges.ImpactInfo
-		return { serial = serial, target = target, region = region, point = point, speed = 20 }
+		return { serial = serial, target = target, assignment = target * 100, region = region, point = point, speed = 20 }
 	end
 	local seen, shown = DuelEdges.impactStep(nil, impact(7, 1, "Head"))
 	T.check(seen == 7 and shown == nil, "a first sighting only records the serial")
@@ -399,6 +399,17 @@ T.test("dueledges: item impacts show once per rising serial; a first sighting an
 	T.check(none == 0 and nothing == nil, "an item seen with no impact yet records 0")
 	local first, firstShown = DuelEdges.impactStep(none, impact(1, 2, "Head"))
 	T.check(first == 1 and firstShown ~= nil, "so its first impact shows")
+end)
+
+T.test("dueledges: a fighter flash needs the impact's assignment to match the slot's current one", function()
+	local function hit(target: number, assignment: number): DuelEdges.ImpactInfo
+		return { serial = 1, target = target, assignment = assignment, region = "Head", point = Vector3.zero, speed = 20 }
+	end
+	T.check(DuelEdges.impactAttributed(hit(2, 77), 77), "same assignment: attributed")
+	T.check(not DuelEdges.impactAttributed(hit(2, 77), 78), "a replacement in the slot: not attributed")
+	T.check(not DuelEdges.impactAttributed(hit(2, 77), nil), "no fighter in the slot: not attributed")
+	T.check(not DuelEdges.impactAttributed(hit(0, 0), 0), "an arena impact never flashes")
+	T.check(not DuelEdges.impactAttributed(hit(2, 0), 0), "assignment 0 never attributes, even against 0")
 end)
 
 T.test("dueledges: impact labels and strength", function()

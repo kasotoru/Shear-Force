@@ -338,7 +338,13 @@ end
 -- ---------------------------------------------------------------------------------------------------------
 -- Pass 4 Phase 4: the server's item impact cue (PoseItem.impact), shown once per rising serial.
 
-export type ImpactInfo = { serial: number, target: number, region: string?, point: Vector3, speed: number }
+export type ImpactInfo = { serial: number, target: number, assignment: number, region: string?, point: Vector3, speed: number }
+
+-- Whether an impact may flash the fighter now in its slot: it struck a fighter (target and assignment non-zero) and that
+-- fighter's assignment is still `current`. A replacement in a reused slot has another assignment, so never flashes.
+function DuelEdges.impactAttributed(impact: ImpactInfo, current: number?): boolean
+	return impact.target ~= 0 and impact.assignment ~= 0 and current ~= nil and impact.assignment == current
+end
 
 -- One item's impact record: returns the new seen serial and the impact to show (nil for none). A first sighting (seen nil)
 -- only records the serial; an unchanged serial shows nothing; a lower serial (the item was reset) records without showing.

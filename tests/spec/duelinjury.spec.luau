@@ -1203,7 +1203,7 @@ T.test("duelinjury: damage values round-trip in the pose; fromDamage gives the s
 	-- Out-of-range wire values are clamped to the thresholds.
 	local clamped = DuelInjury.fromDamage({ 9, 9, 9, 9, 9, 9 })
 	T.check(valuesLine(clamped:values()) == "2,3,3,3,4,4", "clamped: " .. valuesLine(clamped:values()))
-	T.check(DuelNet.VERSION == 6, "wire version 6")
+	T.check(DuelNet.VERSION == 7, "wire version 7")
 end)
 
 -- ---------------------------------------------------------------------------------------------------------

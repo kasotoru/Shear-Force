@@ -872,6 +872,193 @@ T.test("duel item impact: a late joiner draws no history, then draws the next ne
 	end
 end)
 
+-- A fresh flight: the rock is picked up again and dropped hard onto the floor, a new physical impact (serial 3).
+local function dropAgain(pool: DuelItems.Pool)
+	local rock = pool:itemAt(ROCK) :: DuelItems.Item
+	rock.status = "Held"
+	pool.holders[rock.id] = 1
+	local hand = DuelItems.newHand()
+	hand.held = rock.order
+	pool:drop(hand, { position = Vector3.new(-20, 0, -20), facing = EAST, velocity = Vector3.zero }, nil, 1)
+	rock.position = Vector3.new(4, 3, 12)
+	rock.velocity = Vector3.new(0, -10, 0)
+	rock.spin = Vector3.zero
+	for _ = 1, 120 do
+		pool:step(1 / 120, function(_: number)
+			return {}
+		end, { 2 })
+	end
+end
+
+-- Phase 2 (Pass 4 follow-up): fighter reassignment keeps the per-item impact cursor.
+-- Duel.luau no longer clears impactSeen on the local assignment message (~361) or on an opponent slot change (~852): the
+-- cursor is per item and survives reassignment within a duel session. A genuinely new observer still starts with an empty
+-- table (seen nil) and skips history on its first snapshot. Phase 1 (before the fix) the reset observer drew [] and
+-- recorded seen=2; now it draws "1,2" exactly like the continuous observer.
+local function reassignmentRun(label: string)
+	local pool = flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0))
+	local seedPose = DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose
+	local continuous, reassigned = newViewer(), newViewer()
+	view(continuous, seedPose) -- both observers are active, seeded before either impact (seen = 0)
+	view(reassigned, seedPose)
+	T.check(continuous.seen == 0 and reassigned.seen == 0, label .. ": both seeded with seen 0")
+	local boxes = { footBox(Vector3.new(0.72, 0.5, 12)) }
+	for _ = 1, 4 do
+		pool:step(1 / 120, function(slot: number)
+			return if slot == 2 then boxes else {}
+		end, { 2 })
+	end
+	-- The reassignment lands here, between the seed and the pose that carries serials 1 and 2. Nothing touches the cursor.
+	local pose = DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose
+	T.check(rockOf(pose).impacts ~= nil and #rockOf(pose).impacts == 2, label .. ": the pose carries serials 1 and 2")
+	view(continuous, pose)
+	view(reassigned, pose)
+	T.note(label .. " continuous: drew [" .. serialsOf(continuous) .. "] seen=" .. tostring(continuous.seen))
+	T.note(
+		label
+			.. " reassigned: drew ["
+			.. serialsOf(reassigned)
+			.. "] seen="
+			.. tostring(reassigned.seen)
+			.. " (Phase 1 before: drew [] seen=2)"
+	)
+	T.check(serialsOf(continuous) == "1,2" and continuous.seen == 2, label .. ": continuous observer draws 1,2")
+	T.check(serialsOf(reassigned) == "1,2" and reassigned.seen == 2, label .. ": reassigned observer draws 1,2 in order")
+	T.check(reassigned.shown[1].target == 0 and reassigned.shown[2].target == 2, label .. ": dust first, then the fighter cue")
+	-- Exactly once: the same and every later snapshot draw nothing more.
+	view(reassigned, pose)
+	view(reassigned, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	view(reassigned, seedPose) -- an older snapshot arriving after the reassignment
+	T.check(serialsOf(reassigned) == "1,2" and reassigned.seen == 2, label .. ": nothing repeats, got " .. serialsOf(reassigned))
+	return pool, pose
+end
+
+T.test("duel item impact: local reassignment (Duel.luau ~361) keeps the impact cursor: floor-then-foot cues draw 1,2 once", function()
+	reassignmentRun("local assign")
+end)
+
+T.test("duel item impact: opponent slot change (Duel.luau ~852) keeps the impact cursor: floor-then-foot cues draw 1,2 once", function()
+	reassignmentRun("opponent slot change")
+end)
+
+T.test("duel item impact: older cues stay suppressed across reassignment", function()
+	local pool = flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0))
+	local seedPose = DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose
+	local boxes = { footBox(Vector3.new(0.72, 0.5, 12)) }
+	local lost: { DuelNet.Pose } = {}
+	for _ = 1, 4 do
+		pool:step(1 / 120, function(slot: number)
+			return if slot == 2 then boxes else {}
+		end, { 2 })
+		table.insert(lost, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	end
+	local viewer = newViewer()
+	view(viewer, seedPose)
+	view(viewer, lost[#lost])
+	T.check(serialsOf(viewer) == "1,2" and viewer.seen == 2, "the observer already drew serials 1,2")
+	-- Reassignment happens (no cursor change); then snapshots still carrying 1,2, and older ones, arrive.
+	view(viewer, lost[#lost])
+	for _, pose in lost do
+		view(viewer, pose)
+	end
+	view(viewer, seedPose)
+	T.check(serialsOf(viewer) == "1,2" and viewer.seen == 2, "no old cue replays after reassignment, got " .. serialsOf(viewer))
+	-- Only a genuinely newer impact draws.
+	dropAgain(pool)
+	view(viewer, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	T.check(#viewer.shown == 3 and viewer.shown[3].serial == 3, "the next fresh impact draws once, got " .. serialsOf(viewer))
+end)
+
+T.test("duel item impact: a new observer (empty cursor) skips history on its first snapshot, then draws the next impact", function()
+	local pool, events = floorThenFoot()
+	T.check(#events == 2, "two impacts happened before the observer arrived")
+	local fresh = newViewer()
+	T.check(fresh.seen == nil, "a new observer has no cursor")
+	view(fresh, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	T.check(#fresh.shown == 0 and fresh.seen == 2, "first snapshot holds 1,2: drawn none, cursor jumps to 2")
+	dropAgain(pool)
+	view(fresh, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	T.check(#fresh.shown == 1 and fresh.shown[1].serial == 3, "then the next new impact draws, got " .. serialsOf(fresh))
+end)
+
+-- Attribution: impacts carry the struck fighter's assignment id (0 for the arena) so a delayed cue never flashes a replacement.
+local ASSIGN_A, ASSIGN_B = 0x1234, 0x1235
+
+T.test("duel item impact: the wire carries the struck fighter's assignment (0 for the arena)", function()
+	local pool = flyingRock(Vector3.new(0, 3, 12), Vector3.zero)
+	local items = pool:poseItems()
+	local posed = items[ROCK]
+	local list: { DuelNet.ItemImpact } = {
+		{ serial = 1, target = 0, assignment = 0, region = nil, point = Vector3.new(1, 0, 2), speed = 10 },
+		{ serial = 2, target = 2, assignment = ASSIGN_A, region = "LeftLeg", point = Vector3.new(1, 0.5, 2), speed = 30 },
+	}
+	posed.impacts, posed.impact = list, list[2]
+	local round = rockOf(DuelNet.decodePose(DuelNet.encodePose(0, {}, items)) :: DuelNet.Pose)
+	T.check(round.impacts ~= nil and #round.impacts == 2, "both impacts round trip")
+	local arena, foot = (round.impacts :: any)[1], (round.impacts :: any)[2]
+	T.check(arena.assignment == 0 and arena.target == 0, "the arena impact has assignment 0")
+	T.check(foot.assignment == ASSIGN_A and foot.target == 2, "the fighter impact keeps assignment 0x1234")
+	T.check(round.impact ~= nil and round.impact.assignment == ASSIGN_A, "the newest impact carries it too")
+	T.check(DuelNet.VERSION == 7, "wire version 7")
+end)
+
+T.test("duel item impact: the real step records the slot's assignment on the fighter impact and 0 on the arena one", function()
+	local pool = flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0))
+	local boxes = { footBox(Vector3.new(0.72, 0.5, 12)) }
+	local events = {}
+	for _ = 1, 4 do
+		for _, event in
+			pool:step(1 / 120, function(slot: number)
+				return if slot == 2 then boxes else {}
+			end, { 2 }, function(slot: number)
+				return if slot == 2 then ASSIGN_A else 0
+			end)
+		do
+			table.insert(events, event)
+		end
+	end
+	T.check(#events == 2, "two impacts, got " .. #events)
+	T.check(events[1].target == 0 and events[2].target == 2, "arena first, then slot 2")
+	local pose = DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose
+	local impacts = rockOf(pose).impacts :: { DuelNet.ItemImpact }
+	T.check(impacts[1].target == 0 and impacts[1].assignment == 0, "the arena impact records assignment 0")
+	T.check(impacts[2].target == 2 and impacts[2].assignment == ASSIGN_A, "the fighter impact records slot 2's assignment")
+	T.check(DuelEdges.impactAttributed(impacts[2], ASSIGN_A), "attributed to the original assignment")
+	T.check(not DuelEdges.impactAttributed(impacts[2], ASSIGN_B), "not to the replacement in the same slot")
+end)
+
+T.test("duel item impact: a flash needs the same assignment; a delayed impact never flashes a replacement", function()
+	local pool = flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0))
+	local boxes = { footBox(Vector3.new(0.72, 0.5, 12)) }
+	for _ = 1, 4 do
+		pool:step(1 / 120, function(slot: number)
+			return if slot == 2 then boxes else {}
+		end, { 2 })
+	end
+	local pose = DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose
+	local impacts = rockOf(pose).impacts :: { DuelNet.ItemImpact }
+	local viewer = newViewer()
+	view(viewer, DuelNet.decodePose(encoded(flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0)))) :: DuelNet.Pose)
+	-- Build the impact the server would have recorded for assignment A on slot 2.
+	local onA = table.clone(impacts[2])
+	onA.assignment = ASSIGN_A
+	T.check(DuelEdges.impactAttributed(onA, ASSIGN_A), "the same assignment is attributed")
+	T.check(not DuelEdges.impactAttributed(onA, ASSIGN_B), "a replacement in the same slot is not")
+	T.check(not DuelEdges.impactAttributed(onA, nil), "an empty slot is not")
+	local arena = table.clone(impacts[1])
+	T.check(arena.target == 0 and arena.assignment == 0, "the arena impact is unattributed on the wire")
+	T.check(not DuelEdges.impactAttributed(arena, ASSIGN_A) and not DuelEdges.impactAttributed(arena, 0), "never flashes a fighter")
+	local unknown = table.clone(onA)
+	unknown.assignment = 0
+	T.check(
+		not DuelEdges.impactAttributed(unknown, 0) and not DuelEdges.impactAttributed(unknown, ASSIGN_A),
+		"assignment 0 never attributes"
+	)
+	-- The cue is still drawn (the world effect is kept) even when the flash is not.
+	local seen, draw = DuelEdges.impactSteps(0, { onA })
+	T.check(seen == onA.serial and #draw == 1 and draw[1].point == onA.point, "the world effect still draws at the recorded point")
+end)
+
 T.test("duel item impact: impact history and item size stay bounded", function()
 	local pool = flyingRock(Vector3.new(0, 3, 12), Vector3.zero)
 	local none = encoded(pool)
@@ -882,7 +1069,7 @@ T.test("duel item impact: impact history and item size stay bounded", function()
 		local posed = pool:poseItems()[ROCK]
 		local list: { DuelNet.ItemImpact } = {}
 		for i = 1, count do
-			table.insert(list, { serial = 100 + i, target = 0, region = nil, point = Vector3.new(1, 0, 2), speed = 10 })
+			table.insert(list, { serial = 100 + i, target = 0, assignment = 0, region = nil, point = Vector3.new(1, 0, 2), speed = 10 })
 		end
 		posed.impacts = if count > 0 then list else nil
 		posed.impact = list[#list]
@@ -892,7 +1079,7 @@ T.test("duel item impact: impact history and item size stay bounded", function()
 		local items = pool:poseItems()
 		items[ROCK] = item(k)
 		local size = buffer.len(DuelNet.encodePose(0, {}, items))
-		T.check(size - base == 1 + 20 * k, "k=" .. k .. ": item grows by 1 + 20k bytes, got " .. (size - base))
+		T.check(size - base == 1 + 24 * k, "k=" .. k .. ": item grows by 1 + 24k bytes, got " .. (size - base))
 		local round = rockOf(DuelNet.decodePose(DuelNet.encodePose(0, {}, items)) :: DuelNet.Pose)
 		T.check(round.impacts ~= nil and #round.impacts == k, "k=" .. k .. ": round trip keeps " .. k)
 		T.check(round.impacts ~= nil and round.impacts[k].serial == 100 + k, "newest last")
@@ -915,5 +1102,5 @@ T.test("duel item impact: impact history and item size stay bounded", function()
 			end
 		end
 	end
-	T.check(History == 4, "ImpactHistory is 4 (max item 42 + 80 = 122 bytes)")
+	T.check(History == 4, "ImpactHistory is 4 (max item 42 + 96 = 138 bytes)")
 end)

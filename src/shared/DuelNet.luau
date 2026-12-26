@@ -20,7 +20,7 @@ local Duel = Tuning.Duel
 
 local DuelNet = {}
 
-DuelNet.VERSION = 6
+DuelNet.VERSION = 7
 DuelNet.MODES = { "Upright", "Stumble", "Fallen", "GettingUp" } :: { Controller.Mode }
 local MODE_CODE: { [string]: number } = {}
 for code, mode in DuelNet.MODES do
@@ -89,7 +89,8 @@ export type ItemStatus = "Grounded" | "Held" | "InFlight"
 -- A flying item struck a fighter or the arena (Pass 4 Task 2 Phase 4). `serial` rises per item for the whole session and
 -- never resets on a throw: a client shows the cue when the serial changes (a first snapshot only records it). `target` is
 -- the slot struck (0: the arena), `region` the FighterBody region (nil for the arena), `speed` the speed into the surface.
-export type ItemImpact = { serial: number, target: number, region: string?, point: Vector3, speed: number }
+-- assignment: the hit fighter's assignment id (PoseFighter.assignment), 0 for an arena impact (target 0)
+export type ItemImpact = { serial: number, target: number, assignment: number, region: string?, point: Vector3, speed: number }
 export type PoseItem = {
 	index: number,
 	id: string,
@@ -568,11 +569,12 @@ export type PoseSource = {
 local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 4 + 1 + 1 + 4 + 4 + 9 * 12 + 4 * 4 + 6 -- + 6 u8 component damages
 -- After the fighters: u8 count, then per item u8 index, u8 status, u8 holder slot, u16 throws, position, right, up.
 local ITEM_BYTES = 1 + 1 + 1 + 2 + 3 * 12
--- Version 6: status byte bit 7 says impacts follow the item: u8 count k (1..Duel.ImpactHistory), then k records, oldest
+-- Version 7: status byte bit 7 says impacts follow the item: u8 count k (1..Duel.ImpactHistory), then k records, oldest
 -- first, each u32 serial, u8 target slot, u8 region code (0 none, else PracticeTarget.REGIONS), u16 speed in 1/8 stud/s,
--- point 3 x f32 = 20 bytes. 41 per item without, 42 + 20k with (122 at most). Encoding keeps the newest k.
+-- point 3 x f32, u32 assignment of the hit fighter (0 arena) = 24 bytes. 41 per item without, 42 + 24k with (138 at most).
+-- Encoding keeps the newest k.
 local IMPACT_BIT = 128
-local IMPACT_BYTES = 4 + 1 + 1 + 2 + 12
+local IMPACT_BYTES = 4 + 1 + 1 + 2 + 12 + 4
 local SPEED_UNIT = 8
 local HAND_MODES = { "Idle", "Charging", "Set" } :: { HandMode }
 local STATUSES = { "Grounded", "Held", "InFlight" } :: { ItemStatus }
@@ -803,6 +805,7 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { Pose
 				buffer.writeu8(b, at + 5, if impact.region then (table.find(PracticeTarget.REGIONS, impact.region) or 0) else 0)
 				buffer.writeu16(b, at + 6, math.clamp(math.floor(impact.speed * SPEED_UNIT + 0.5), 0, 65535))
 				writeVector(b, at + 8, impact.point)
+				buffer.writeu32(b, at + 20, (impact.assignment or 0) % 4294967296)
 				at += IMPACT_BYTES
 			end
 		end
@@ -1023,6 +1026,7 @@ function DuelNet.decodePose(data: any): Pose?
 				table.insert(impacts :: { ItemImpact }, {
 					serial = buffer.readu32(b, at),
 					target = buffer.readu8(b, at + 4),
+					assignment = buffer.readu32(b, at + 20),
 					region = region,
 					speed = buffer.readu16(b, at + 6) / SPEED_UNIT,
 					point = (readVector(b, at + 8)),
