@@ -181,7 +181,6 @@ function DuelClient.run(script: LuaSourceContainer)
 	local ring: { [number]: HandRecord } = {}
 	local reconciledFrom: DuelNet.PoseFighter? = nil -- the snapshot `hand` was last rebuilt from
 	local handDirty = false -- a correction changed the ring: rebuild
-	local lastTick: DuelNet.Tick? = nil
 	-- Edges waiting for the next record (each goes into exactly one), and the power key's level.
 	local pendingDown, pendingUp, pendingThrow = false, false, false
 	local pendingPickup = 0 -- item index of the cue target when E was pressed
@@ -255,7 +254,6 @@ function DuelClient.run(script: LuaSourceContainer)
 		StrikeView.clearCue(ownCue)
 		reconciledFrom = nil
 		handDirty = false
-		lastTick = nil
 		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
 		pendingPrimaryUp = false
 		cancelPending = false
@@ -746,6 +744,11 @@ function DuelClient.run(script: LuaSourceContainer)
 		if frameTime > 0 then
 			frameRate += (1 / frameTime - frameRate) * 0.05
 		end
+		-- Aim sampling rule: the mouse is sampled ONCE, here at the start of the frame. Every record made this frame (zero,
+		-- one or many fixed steps) carries this same aim, the camera renders it (CameraRig.update does not re-read the
+		-- mouse), and the preview uses it. A release is the throw record's own tick; its launch origin is the captured
+		-- previewReport view (the post-update camera, including a shortened boom).
+		cameraRig:sampleInput()
 		local move2 = input:getMove()
 		local forward, right = cameraRig:basis()
 		local move = forward * move2.Y + right * move2.X
@@ -776,7 +779,6 @@ function DuelClient.run(script: LuaSourceContainer)
 				local tick = DuelNet.quantize(move, sprint, forward, pitch, pendingRecover, actions)
 				pendingRecover = false
 				own:step(tick, dt)
-				lastTick = tick
 				local after = own.controller:getState()
 				local record: HandRecord = {
 					tick = tick,
@@ -983,10 +985,12 @@ function DuelClient.run(script: LuaSourceContainer)
 
 		-- HUD: the crosshair, the meter and the throw preview from the predicted hand (the server's hand plus this client's
 		-- later records), and who is who. The preview is the launch the server will compute at a throw: the held item's pose,
-		-- the quantized look of the newest record, the predicted velocity and the local charge. It clears the moment the
+		-- the quantized aim sample of this frame, the predicted velocity and the local charge. It clears the moment the
 		-- hand goes Idle or empty (a confirmed throw, a cancel, a fall or a correction that drops the pending power).
 		local heldItem = if hand.held ~= 0 then itemByOrder[hand.held] else nil
-		local lookTick = lastTick
+		-- The preview look is this frame's aim sample (the frame-start mouse sample the camera renders): equal to the newest
+		-- record's aim when steps ran, and what the next record (so a release) carries when none ran.
+		local lookTick = DuelNet.quantize(Vector3.new(0, 0, 0), false, forward, pitch, false, nil)
 		-- The report is cached whenever a power is pending (drawn or not): a throw record captures it as its launch sample.
 		if state ~= nil and heldItem ~= nil and hand.mode ~= "Idle" and ownView ~= nil then
 			previewReport = DuelNet.quantizeHand(handReport(state, heldItem, ownView))
@@ -994,15 +998,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			previewReport = nil
 		end
 		local report = previewReport
-		if
-			standing
-			and state ~= nil
-			and heldItem ~= nil
-			and hand.mode ~= "Idle"
-			and lookTick ~= nil
-			and ownView ~= nil
-			and report ~= nil
-		then
+		if standing and state ~= nil and heldItem ~= nil and hand.mode ~= "Idle" and own ~= nil and ownView ~= nil and report ~= nil then
 			local charge = DuelItems.charge(hand, heldItem.def, injury:throwCap())
 			local _, power = ItemFlight.power(heldItem.def, charge)
 			local launch = DuelItems.throwLaunch(world, heldItem.def, state, report, lookTick, charge)

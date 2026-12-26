@@ -386,6 +386,7 @@ Tuning.Camera = {
 		StartPitch = -0.3, -- a slightly shallower look-down than practice (-0.35)
 		MinPitch = -1.2,
 		MaxPitch = 0.35,
+		ViewFollowsAim = true, -- the rendered yaw is the mouse aim (not the robot's eased facing), so reticle, preview and release agree
 		BaseFov = 72, -- two more degrees for the longer boom, keeping the opponent in frame
 		-- Boom collision against the arena boxes (crate, walls).
 		CollisionRadius = 0.8, -- lens sphere swept from the pivot to the camera

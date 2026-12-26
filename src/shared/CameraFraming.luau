@@ -27,4 +27,45 @@ function CameraFraming.ease(current: number, allowed: number, dt: number, restor
 	return math.min(eased, allowed)
 end
 
+-- Pure rendered-ray math (math only, no CFrame), so the offline specs can rebuild the camera's centre ray. The rotation
+-- is Angles(0, yaw, 0) * Angles(pitch, 0, 0): forward (-sin yaw, 0, -cos yaw), positive pitch looks up (as DuelNet.lookOf).
+
+-- Unit look direction for a yaw and pitch.
+function CameraFraming.lookOf(yaw: number, pitch: number): Vector3
+	local flat = math.cos(pitch)
+	return Vector3.new(-math.sin(yaw) * flat, math.sin(pitch), -math.cos(yaw) * flat)
+end
+
+-- The camera-space vector (right, up, distance) rotated to world space by the yaw and pitch.
+function CameraFraming.offset(yaw: number, pitch: number, right: number, up: number, distance: number): Vector3
+	local cp, sp = math.cos(pitch), math.sin(pitch)
+	-- Pitch about X first: (right, up*cp - distance*sp, up*sp + distance*cp)
+	local y1 = up * cp - distance * sp
+	local z1 = up * sp + distance * cp
+	-- Then yaw about Y.
+	local cy, sy = math.cos(yaw), math.sin(yaw)
+	return Vector3.new(cy * right + sy * z1, y1, -sy * right + cy * z1)
+end
+
+-- The yaw the hooked third-person camera renders at: the aim when the profile follows it, else the robot's eased facing.
+function CameraFraming.viewYaw(followsAim: boolean, aimYaw: number, facing: Vector3): number
+	if followsAim then
+		return aimYaw
+	end
+	return math.atan2(-facing.X, -facing.Z)
+end
+
+-- The rendered centre ray: origin focus + offset * boom, looking along (yaw, pitch).
+function CameraFraming.centerRay(
+	focus: Vector3,
+	yaw: number,
+	pitch: number,
+	right: number,
+	up: number,
+	distance: number,
+	boom: number
+): (Vector3, Vector3)
+	return focus + CameraFraming.offset(yaw, pitch, right, up, distance) * boom, CameraFraming.lookOf(yaw, pitch)
+end
+
 return CameraFraming

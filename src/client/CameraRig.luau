@@ -1,12 +1,15 @@
 --!strict
 -- The camera. The mouse is locked to the centre and its movement sets the AIM direction (M frees the cursor); the
 -- robot turns to face the aim. Two views (Q toggles):
---   third person: over the right shoulder, hooked to the robot's facing so it always looks the way the robot is
---     looking, the robot offset left of the centre reticle (Tuning.Camera ShoulderRight, ShoulderUp);
+--   third person: over the right shoulder, the robot offset left of the centre reticle (Tuning.Camera ShoulderRight,
+--     ShoulderUp). Practice hooks the view to the robot's eased facing; the duel profile (ViewFollowsAim) renders the
+--     mouse aim itself, so the reticle, the throw preview and the release share one aim;
 --   first person: from the robot's head, turning with the mouse directly (the robot follows); only while on the
 --     feet: while the robot is down the third-person view is used.
 -- While the robot is down (fall, get-up) the camera eases to the aim instead. The camera follows a smoothed focus
 -- point with time-based easing and owns the camera exclusively by keeping it Scriptable.
+-- Aim sampling: a caller that records the aim (the duel) calls sampleInput once at the start of the frame; update then
+-- renders that same sample instead of reading the mouse again. Without sampleInput (practice) update reads the mouse itself.
 
 local UserInputService = game:GetService("UserInputService")
 
@@ -18,7 +21,8 @@ local CameraFraming = require(Shared:WaitForChild("CameraFraming"))
 local Settings = Tuning.Camera
 
 -- The shoulder fields a profile may override (the duel framing); everything else stays Tuning.Camera.
-local PROFILE_FIELDS = { "Distance", "Height", "ShoulderRight", "ShoulderUp", "StartPitch", "MinPitch", "MaxPitch", "BaseFov" }
+local PROFILE_FIELDS =
+	{ "Distance", "Height", "ShoulderRight", "ShoulderUp", "StartPitch", "MinPitch", "MaxPitch", "BaseFov", "ViewFollowsAim" }
 
 local CameraRig = {}
 CameraRig.__index = CameraRig
@@ -38,6 +42,7 @@ export type CameraRig = typeof(setmetatable(
 		profile: { [string]: any }, -- the shoulder settings in use (Tuning.Camera, or the duel profile merged over it)
 		world: any?, -- arena collision World; the boom shortens against it only when set (the duel, not practice)
 		boom: number, -- 0..1 share of the shoulder offset in use
+		sampled: boolean, -- sampleInput already consumed this frame's mouse delta
 	},
 	CameraRig
 ))
@@ -59,6 +64,7 @@ function CameraRig.new(facing: Vector3, override: { [string]: any }?): CameraRig
 		profile = profile,
 		world = nil,
 		boom = 1,
+		sampled = false,
 		focus = nil,
 		fovBoost = 0,
 		fovVelocity = 0,
@@ -126,11 +132,10 @@ local function wrapAngle(a: number): number
 	return (a + math.pi) % (2 * math.pi) - math.pi
 end
 
--- `facing` is the robot's facing; `hooked` is true while the robot is on its feet (camera locked behind it). `head`
--- is the robot's head as posed this frame (the first-person eye).
-function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: Vector3, hooked: boolean, speed: number, head: CFrame?)
-	local firstPerson = self.firstPerson and hooked and head ~= nil
-	self.firstPersonActive = firstPerson
+-- Consume this frame's mouse delta into the aim (once, at the start of the frame, before the aim is read). update then
+-- skips its own read for this frame.
+function CameraRig.sampleInput(self: CameraRig)
+	local firstPerson = self.firstPerson and self.firstPersonActive
 	local fp = Settings.FirstPerson
 	local profile = self.profile
 	local minPitch = if firstPerson then fp.MinPitch else profile.MinPitch
@@ -146,11 +151,37 @@ function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: 
 		self.pitch = self.pitch - delta.Y * Settings.Sensitivity
 	end
 	self.pitch = math.clamp(self.pitch, minPitch, maxPitch)
+	self.sampled = true
+end
+
+-- `facing` is the robot's facing; `hooked` is true while the robot is on its feet (camera locked behind it). `head`
+-- is the robot's head as posed this frame (the first-person eye).
+function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: Vector3, hooked: boolean, speed: number, head: CFrame?)
+	local firstPerson = self.firstPerson and hooked and head ~= nil
+	self.firstPersonActive = firstPerson
+	local fp = Settings.FirstPerson
+	local profile = self.profile
+	local minPitch = if firstPerson then fp.MinPitch else profile.MinPitch
+	local maxPitch = if firstPerson then fp.MaxPitch else profile.MaxPitch
+	if not self.sampled then
+		if self.cursorFree then
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			UserInputService.MouseIconEnabled = true
+		else
+			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+			UserInputService.MouseIconEnabled = false
+			local delta = UserInputService:GetMouseDelta()
+			self.yaw -= delta.X * Settings.Sensitivity
+			self.pitch = self.pitch - delta.Y * Settings.Sensitivity
+		end
+	end
+	self.sampled = false
+	self.pitch = math.clamp(self.pitch, minPitch, maxPitch)
 
 	if firstPerson then
 		self.viewYaw = self.yaw -- the view turns with the mouse at once; the robot turns to follow
 	elseif hooked then
-		self.viewYaw = yawOf(facing)
+		self.viewYaw = CameraFraming.viewYaw(profile.ViewFollowsAim == true, self.yaw, facing)
 	else
 		self.viewYaw += wrapAngle(self.yaw - self.viewYaw) * (1 - math.exp(-Settings.DownFollowSharpness * dt))
 	end
