@@ -353,6 +353,10 @@ function DuelClient.run(script: LuaSourceContainer)
 				resetHandPrediction()
 				if mySlot ~= nil and mySlot ~= slot and views[mySlot] then
 					setTag(views[mySlot], nil, slotColor(mySlot))
+					views[mySlot]:clearFlash()
+				end
+				if views[slot] then
+					views[slot]:clearFlash() -- a reused view starts untinted for the new fighter
 				end
 				mySlot = slot
 				injurySkip = poses:latest(slot) -- a snapshot from before this assignment never feeds its injuries
@@ -846,6 +850,7 @@ function DuelClient.run(script: LuaSourceContainer)
 						-- saw the slot empty): never inherit the last fighter's head and torso aim, ragdoll or get-up.
 						-- endRagdoll(false), not true: freezing would keep the old body's pose for a get-up blend.
 						view:endRagdoll(false)
+						view:clearFlash() -- the old fighter's tint never carries to the new one
 						view.getUpFrom = nil
 						Posture.reset(view.posture)
 						drawnAssignment[slot] = latest.assignment

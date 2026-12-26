@@ -4,9 +4,22 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues) is committed at `34c2bac` (Phases 1-3 Founder-approved 2026-12-26). A cue-handling follow-up, rock impact cues across fighter reassignment, is uncommitted on top of it (see "Phase 4 follow-up" below). Phase 5, the third-person combat camera, is next and waits for Founder approval.** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues) is committed at `34c2bac` (Phases 1-3 Founder-approved 2026-12-26). A cue-handling follow-up, rock impact cues across fighter reassignment, is committed at `b77b49f` (Founder check pending; see "Phase 4 follow-up" below). Roadmap Phase 5 Step 1 (clear region flashes on hide and reassignment) is uncommitted on top of it, with its Founder check pending. Phase 5 Steps 2-3 (shoulder framing, aim and cover readability) have not started.** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
 
-### Phase 4 follow-up: rock impact cues across fighter reassignment (uncommitted, on `34c2bac`)
+### Roadmap Phase 5 Step 1: clear region flashes on hide and reassignment (uncommitted, on `b77b49f`)
+
+**Status: checked offline and by a Studio Edit-mode module check; the Founder 6-minute check is pending.** Phase 5 Steps 2-3 (shoulder framing, aim and cover readability) have not started.
+
+- **Problem:** a region flash (`RobotView.flashRegion`) tints parts and fades over 0.35 s. A view hidden for an empty slot, or reused for another fighter, could keep the tint.
+- **Fix:**
+  - `RobotView.clearFlash` reuses `endFlash` (restores the part colours, `flashLeft` 0). `RobotView.setVisible(false)` now always clears an active flash.
+  - `Duel.luau`: the local "assign" handler (~l.353) clears the flash on the new slot's view and on the previous own slot's view. The opponent reassignment block (`drawnAssignment` change, ~l.853) calls `view:clearFlash()` right after `endRagdoll(false)`.
+  - Unchanged: the per-item `impactSeen` cursors, world-space cue positions and the `DuelEdges.impactAttributed` check for new flashes. Within a frame the reassignment block runs before `showItemImpacts`, so a flash drawn on the old view that frame is cleared and an impact attributed to the new assignment draws on the fresh view.
+- **Evidence:** the offline harness loads only `src/shared`, so `RobotView` cannot be spec-tested. STUDIO EDIT-MODE (module only, not a playtest), against the Rojo-synced `RobotView`: flash LeftArm, simulate a mid-fade tint, `setVisible(false)`: colour restored, `flashLeft` 0. The same with `clearFlash` on a visible view (the reassignment path): restored, `flashLeft` 0. A new `flashRegion` afterwards is active with the untinted base.
+- **Checks:** see the follow-up's Checks table below (140 targeted, 326 full, `check.py` 7 of 8 with only the `assets/` file scan failing, `git diff --check` clean).
+- **Founder check (6 min):** hit a fighter with a rock, then replace or reconnect that fighter while the other client stays connected. The replacement has no lingering tint, the old cue does not replay, and a fresh hit still shows. Briefly compare quick, committed and crate-stopped cuts from both clients.
+
+### Phase 4 follow-up: rock impact cues across fighter reassignment (committed at `b77b49f`, on `34c2bac`)
 
 **Status: Phase 1 (reproduction) was approved by the Founder. Phase 2 was auto-approved by the Founder on completion. Phase 3 verification is checked offline; the Founder check is pending.** Scoped to cue handling only. Phase 5 (third-person combat camera) waits for Founder approval.
 
@@ -50,14 +63,14 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 - `duelinjury.spec.luau`: wire version check now 7.
 - Duplicate, reordered, skipped-snapshot and late-join tests are unchanged and passing.
 
-**Checks**
+**Checks** (re-run on the working tree that also holds the Phase 5 Step 1 flash cleanup)
 
 | Command | Result |
 |---|---|
-| `run_tests.py --only duelcombat,duelinjury,duelreplication,duelitemimpact,dueledges,duelitems,pickups,throws` | 140 pass, 0 fail (terminal-hit, valid-trade, split catch-up and batched-throw regressions included) |
-| Full suite (inside `check.py`) | all pass |
-| `tools/check.py` | 7 of 8; the file scan fails only on untracked `assets/` |
-| `git diff --check` | clean |
+| `run_tests.py --only duelcombat,duelinjury,duelreplication,duelitemimpact,dueledges,duelitems,pickups,throws` | 140 pass, 0 fail |
+| `run_tests.py` (full) | 326 pass, 0 fail |
+| `tools/check.py` | 7 of 8 pass; the file scan fails only on untracked `assets/` (CRLF, trailing whitespace, no final newline) |
+| `git diff --check` | clean (exit 0; only LF-to-CRLF warnings for the two client files) |
 
 - Preserved regressions: the terminal-hit and valid-trade tests (duelinjury), the two split catch-up tests (duelcombat), and the batched-throw codec test (duelitems).
 

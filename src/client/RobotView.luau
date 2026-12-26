@@ -485,6 +485,11 @@ function RobotView.flashRegion(self: RobotView, region: string, color: Color3, s
 	end
 end
 
+-- Drop any active flash and restore the parts' own colours (a hidden or reassigned view never carries a tint).
+function RobotView.clearFlash(self: RobotView)
+	endFlash(self)
+end
+
 -- Fade the flash toward the parts' own colours (called once a frame).
 local function stepFlash(self: RobotView, dt: number)
 	if self.flashLeft <= 0 then
@@ -733,6 +738,9 @@ end
 -- Pass 4: show or hide the whole robot on this client (an empty duel slot). A hidden view is not posed.
 function RobotView.setVisible(self: RobotView, visible: boolean)
 	local parent = if visible then workspace else nil
+	if not visible then
+		endFlash(self)
+	end
 	if self.model.Parent ~= parent then
 		if not visible then
 			self:endRagdoll(false)
