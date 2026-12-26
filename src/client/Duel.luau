@@ -140,7 +140,8 @@ function DuelClient.run(script: LuaSourceContainer)
 	local control = folder:WaitForChild("Control") :: RemoteEvent
 
 	local fixed = FixedStep.new()
-	local cameraRig = CameraRig.new(Tuning.Arena.SpawnFacing)
+	local cameraRig = CameraRig.new(Tuning.Arena.SpawnFacing, Tuning.Camera.Duel)
+	cameraRig:setWorld(world)
 	local debugView = DebugView.new()
 	local throwView = ThrowView.new()
 	local pickupView = PickupView.new()

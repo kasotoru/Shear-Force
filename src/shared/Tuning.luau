@@ -375,6 +375,23 @@ Tuning.Camera = {
 	SprintFovBoost = 5, -- degrees added at full sprint speed
 	FovSharpness = 3.5, -- spring stiffness (1/s): the field of view accelerates smoothly toward its target
 	DownFollowSharpness = 8, -- 1/s: how fast the view eases to the aim while the robot is down
+	-- The duel's framing (CameraRig.new profile; solo practice keeps the values above). Pulled back from practice so the
+	-- stance, injured limbs, right-hand item and a nearby opponent share the frame (fighters stand about 8 studs tall,
+	-- the crate is 5 wide, so duel range is a few body lengths).
+	Duel = {
+		Distance = 16.5, -- +2.5 over practice: room for the swing arc and a close opponent
+		Height = 6.0, -- pivot a little higher (head/shoulder line), so the limbs and legs read from above
+		ShoulderRight = 2.6, -- less lateral shift than practice (3.0): the right-hand item stays left of centre, the opponent stays on screen
+		ShoulderUp = 1.0, -- lifts the view over the body so the swing clearance and floor ahead show
+		StartPitch = -0.3, -- a slightly shallower look-down than practice (-0.35)
+		MinPitch = -1.2,
+		MaxPitch = 0.35,
+		BaseFov = 72, -- two more degrees for the longer boom, keeping the opponent in frame
+		-- Boom collision against the arena boxes (crate, walls).
+		CollisionRadius = 0.8, -- lens sphere swept from the pivot to the camera
+		MinFraction = 0.2, -- never closer than this share of the boom (the camera stays outside the body)
+		RestoreSharpness = 5, -- 1/s: the boom eases back out once clear (it comes in at once)
+	},
 	-- First person (Q toggles; only while on the feet, the view returns to third person while down): from the head,
 	-- with the head hidden locally. The view turns with the mouse directly; the robot turns to follow.
 	FirstPerson = {
@@ -655,7 +672,10 @@ Tuning.Duel = {
 	-- and launches or drops from it. With no valid report it uses the defaults, about where the right hand carries an item.
 	Items = {
 		MaxHoldOffset = 6, -- studs: the most the held item's pivot may be from the body origin in a report
-		MaxViewOffset = 24, -- studs: the most the camera may be from the body origin in a report
+		-- studs: the most the camera may be from the body origin in a report. Duel camera at MinPitch -1.2: |(2.6, 6 + 15.74,
+		-- 5.05)| = 22.5, plus the focus lag SprintSpeed / FollowSharpness = 1.8 = 24.3; 28 leaves 3.7 (still bounds a forged
+		-- view; the wire holds +-127). Recompute if Camera.Duel or the follow changes.
+		MaxViewOffset = 28,
 		DefaultHold = Vector3.new(1.2, 4.2, -1.0),
 		DefaultView = Vector3.new(3.0, 6.3, 14.0), -- over the right shoulder, behind
 	},

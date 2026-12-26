@@ -12,7 +12,13 @@ local UserInputService = game:GetService("UserInputService")
 
 local Tuning = require(game:GetService("ReplicatedStorage"):WaitForChild("ShearForce"):WaitForChild("Tuning"))
 
+local Shared = game:GetService("ReplicatedStorage"):WaitForChild("ShearForce")
+local CameraFraming = require(Shared:WaitForChild("CameraFraming"))
+
 local Settings = Tuning.Camera
+
+-- The shoulder fields a profile may override (the duel framing); everything else stays Tuning.Camera.
+local PROFILE_FIELDS = { "Distance", "Height", "ShoulderRight", "ShoulderUp", "StartPitch", "MinPitch", "MaxPitch", "BaseFov" }
 
 local CameraRig = {}
 CameraRig.__index = CameraRig
@@ -29,6 +35,9 @@ export type CameraRig = typeof(setmetatable(
 		firstPerson: boolean, -- the chosen view (Q)
 		firstPersonActive: boolean, -- the view used last frame (first person only while hooked)
 		eye: Vector3?, -- smoothed first-person eye
+		profile: { [string]: any }, -- the shoulder settings in use (Tuning.Camera, or the duel profile merged over it)
+		world: any?, -- arena collision World; the boom shortens against it only when set (the duel, not practice)
+		boom: number, -- 0..1 share of the shoulder offset in use
 	},
 	CameraRig
 ))
@@ -37,11 +46,19 @@ local function yawOf(direction: Vector3): number
 	return math.atan2(-direction.X, -direction.Z)
 end
 
-function CameraRig.new(facing: Vector3): CameraRig
+function CameraRig.new(facing: Vector3, override: { [string]: any }?): CameraRig
+	local profile: { [string]: any } = {}
+	for _, field in PROFILE_FIELDS do
+		local value = if override ~= nil then override[field] else nil
+		profile[field] = if value ~= nil then value else (Settings :: any)[field]
+	end
 	return setmetatable({
 		yaw = yawOf(facing),
 		viewYaw = yawOf(facing),
-		pitch = Settings.StartPitch,
+		pitch = profile.StartPitch,
+		profile = profile,
+		world = nil,
+		boom = 1,
 		focus = nil,
 		fovBoost = 0,
 		fovVelocity = 0,
@@ -50,6 +67,12 @@ function CameraRig.new(facing: Vector3): CameraRig
 		firstPersonActive = false,
 		eye = nil,
 	}, CameraRig)
+end
+
+-- Give the third-person view the arena to collide with (Tuning.Camera.Duel collision settings). Practice never calls this.
+function CameraRig.setWorld(self: CameraRig, world: any?)
+	self.world = world
+	self.boom = 1
 end
 
 -- Free or re-lock the cursor. Returns true when the cursor is now free.
@@ -74,7 +97,8 @@ end
 function CameraRig.snap(self: CameraRig, facing: Vector3)
 	self.yaw = yawOf(facing)
 	self.viewYaw = self.yaw
-	self.pitch = Settings.StartPitch
+	self.pitch = self.profile.StartPitch
+	self.boom = 1
 	self.focus = nil
 	self.eye = nil
 	self.fovBoost = 0
@@ -108,8 +132,9 @@ function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: 
 	local firstPerson = self.firstPerson and hooked and head ~= nil
 	self.firstPersonActive = firstPerson
 	local fp = Settings.FirstPerson
-	local minPitch = if firstPerson then fp.MinPitch else Settings.MinPitch
-	local maxPitch = if firstPerson then fp.MaxPitch else Settings.MaxPitch
+	local profile = self.profile
+	local minPitch = if firstPerson then fp.MinPitch else profile.MinPitch
+	local maxPitch = if firstPerson then fp.MaxPitch else profile.MaxPitch
 	if self.cursorFree then
 		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 		UserInputService.MouseIconEnabled = true
@@ -130,7 +155,7 @@ function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: 
 		self.viewYaw += wrapAngle(self.yaw - self.viewYaw) * (1 - math.exp(-Settings.DownFollowSharpness * dt))
 	end
 
-	local goal = target + Vector3.new(0, Settings.Height, 0)
+	local goal = target + Vector3.new(0, profile.Height, 0)
 	local focus = self.focus
 	if focus == nil then
 		focus = goal
@@ -147,7 +172,7 @@ function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: 
 	local k = Settings.FovSharpness
 	self.fovVelocity += ((goalBoost - self.fovBoost) * k * k - 2 * k * self.fovVelocity) * dt
 	self.fovBoost = math.clamp(self.fovBoost + self.fovVelocity * dt, 0, 1)
-	local baseFov = if firstPerson then fp.Fov else Settings.BaseFov
+	local baseFov = if firstPerson then fp.Fov else profile.BaseFov
 	camera.FieldOfView = baseFov + Settings.SprintFovBoost * self.fovBoost
 	local rotation = CFrame.Angles(0, self.viewYaw, 0) * CFrame.Angles(self.pitch, 0, 0)
 	if firstPerson then
@@ -162,8 +187,15 @@ function CameraRig.update(self: CameraRig, dt: number, target: Vector3, facing: 
 	end
 	self.eye = nil
 	-- Over the shoulder: orbit the focus, shifted to the robot's right and up, looking along the aim.
-	local offset = Vector3.new(Settings.ShoulderRight, Settings.ShoulderUp, Settings.Distance)
-	camera.CFrame = CFrame.new((focus :: Vector3) + rotation:VectorToWorldSpace(offset)) * rotation
+	local offset = rotation:VectorToWorldSpace(Vector3.new(profile.ShoulderRight, profile.ShoulderUp, profile.Distance))
+	local world = self.world
+	if world ~= nil then
+		-- With an arena: the boom comes in at once when the crate or a wall is in the way and eases back out when clear.
+		local duel = Settings.Duel
+		local allowed = CameraFraming.clearDistance(world, focus :: Vector3, offset, duel.CollisionRadius, duel.MinFraction)
+		self.boom = CameraFraming.ease(self.boom, allowed, dt, duel.RestoreSharpness)
+	end
+	camera.CFrame = CFrame.new((focus :: Vector3) + offset * self.boom) * rotation
 end
 
 function CameraRig.release(_self: CameraRig)
