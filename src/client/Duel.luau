@@ -604,7 +604,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		)
 	end
 
-	-- Pass 4 Phase 4: an item's impact, from the server's cue only (PoseItem.impact), once per rising serial and on every
+	-- Pass 4 Phase 4: an item's impact, from the server's cue only (PoseItem.impacts), each new serial once, in order, on every
 	-- client alike. On a fighter: the burst, "ROCK -> HEAD" and a flash on the struck region; the arena: a dust puff. The
 	-- duel draws no local impact reaction of its own, so one physical impact gives one reaction. A first sighting only
 	-- records the serial; a lower serial (the item was reset) records without showing.
@@ -613,12 +613,12 @@ function DuelClient.run(script: LuaSourceContainer)
 			return
 		end
 		for key, item in items do
-			local impact: DuelEdges.ImpactInfo? = item.impact
-			local seen, fresh = DuelEdges.impactStep(impactSeen[key], impact)
+			local impacts: { DuelEdges.ImpactInfo }? = item.impacts or (if item.impact then { item.impact } else nil)
+			local seen, list = DuelEdges.impactSteps(impactSeen[key], impacts)
 			if seen ~= nil then
 				impactSeen[key] = seen
 			end
-			if fresh ~= nil then
+			for _, fresh in list do
 				local onFighter = fresh.target ~= 0
 				strikeView:showImpact(
 					fresh.point,

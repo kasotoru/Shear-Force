@@ -68,6 +68,7 @@ export type Pool = typeof(setmetatable(
 		flights: { [string]: Flight },
 		serials: { [string]: number }, -- impacts so far per item for the whole session (never reset)
 		latest: { [string]: DuelNet.ItemImpact }, -- each item's newest impact
+		recent: { [string]: { DuelNet.ItemImpact } }, -- each item's last Duel.ImpactHistory impacts, oldest first
 		events: { ImpactEvent }, -- impacts of the current DuelItems.step
 	},
 	DuelItems
@@ -221,6 +222,7 @@ function DuelItems.new(world: World.World, available: { string }?): Pool
 		flights = {},
 		serials = {},
 		latest = {},
+		recent = {},
 		events = {},
 	}, DuelItems)
 end
@@ -264,7 +266,17 @@ end
 local function recordImpact(self: Pool, item: Item, flight: Flight, target: number, region: string?, point: Vector3, speed: number)
 	local serial = (self.serials[item.id] or 0) + 1
 	self.serials[item.id] = serial
-	self.latest[item.id] = { serial = serial, target = target, region = region, point = point, speed = speed }
+	local impact = { serial = serial, target = target, region = region, point = point, speed = speed }
+	self.latest[item.id] = impact
+	local recent = self.recent[item.id]
+	if recent == nil then
+		recent = {}
+		self.recent[item.id] = recent
+	end
+	table.insert(recent, impact)
+	if #recent > Duel.ImpactHistory then
+		table.remove(recent, 1)
+	end
 	table.insert(
 		self.events,
 		{ item = item.id, serial = serial, target = target, region = region, point = point, speed = speed, thrower = flight.owner }
@@ -442,6 +454,7 @@ function DuelItems.poseItems(self: Pool): { DuelNet.PoseItem }
 			right = item.right,
 			up = item.up,
 			impact = self.latest[item.id],
+			impacts = if self.recent[item.id] ~= nil then table.clone(self.recent[item.id]) else nil,
 		})
 	end
 	return out

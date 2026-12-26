@@ -656,3 +656,264 @@ T.test("duel item impact: the opponent's replicated swing reads the same cue ord
 	local _, committed = replicated(40)
 	T.check(quick.colors.Active ~= committed.colors.Active, "replicated quick and committed cuts look different")
 end)
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 7. Consecutive impacts survive between pose broadcasts (PoseItem.impacts, DuelEdges.impactSteps)
+-- Level: DuelItems + DuelNet codecs + DuelEdges (no DuelSession); the observer is a seen-serial table fed decoded poses.
+
+local History = Tuning.Duel.ImpactHistory
+
+type Viewer = { seen: number?, shown: { DuelEdges.ImpactInfo } }
+
+local function newViewer(): Viewer
+	return { seen = nil, shown = {} }
+end
+
+local function encoded(pool: DuelItems.Pool): buffer
+	return DuelNet.encodePose(0, {}, pool:poseItems())
+end
+
+local function rockOf(pose: DuelNet.Pose): DuelNet.PoseItem
+	for _, item in pose.items do
+		if item.index == ROCK then
+			return item
+		end
+	end
+	error("no rock in the pose")
+end
+
+-- What Duel.luau does with one decoded broadcast.
+local function view(v: Viewer, pose: DuelNet.Pose)
+	local item = rockOf(pose)
+	local seen, draw = DuelEdges.impactSteps(v.seen, item.impacts)
+	v.seen = seen
+	for _, impact in draw do
+		table.insert(v.shown, impact)
+	end
+end
+
+local function serialsOf(v: Viewer): string
+	local out = {}
+	for _, impact in v.shown do
+		table.insert(out, impact.serial)
+	end
+	return table.concat(out, ",")
+end
+
+local function flyingRock(position: Vector3, velocity: Vector3): DuelItems.Pool
+	local pool = DuelItems.new(world)
+	local rock = pool:itemAt(ROCK) :: DuelItems.Item
+	rock.status = "Held"
+	pool.holders[rock.id] = 1
+	local hand = DuelItems.newHand()
+	hand.held = rock.order
+	pool:drop(hand, { position = Vector3.new(-20, 0, -20), facing = EAST, velocity = Vector3.zero }, nil, 1)
+	rock.position = position
+	rock.velocity = velocity
+	rock.spin = Vector3.zero
+	return pool
+end
+
+local function footBox(center: Vector3): DuelItems.Box
+	return {
+		name = "TestFoot",
+		region = "LeftLeg",
+		center = center,
+		right = Vector3.new(1, 0, 0),
+		up = Vector3.new(0, 1, 0),
+		back = Vector3.new(0, 0, 1),
+		half = Vector3.new(0.1, 0.45, 0.25),
+		radius = 0.6,
+	}
+end
+
+-- Rock at (0,0.42,12), velocity (42,-20,0): floor first, then slot 2's foot box, all within four 120 Hz steps.
+local function floorThenFoot(): (DuelItems.Pool, { DuelItems.ImpactEvent })
+	local pool = flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0))
+	local boxes = { footBox(Vector3.new(0.72, 0.5, 12)) }
+	local events = {}
+	for _ = 1, 4 do
+		for _, event in
+			pool:step(1 / 120, function(slot: number)
+				return if slot == 2 then boxes else {}
+			end, { 2 })
+		do
+			table.insert(events, event)
+		end
+	end
+	return pool, events
+end
+
+T.test("duel item impact: floor then fighter between two broadcasts: both cues reach an observer, in order, once", function()
+	local pool = flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0))
+	local viewer = newViewer()
+	view(viewer, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose) -- seeded before impact: seen = 0
+	T.check(viewer.seen == 0, "the observer has seen the rock with no impact")
+	local boxes = { footBox(Vector3.new(0.72, 0.5, 12)) }
+	local events = {}
+	for _ = 1, 4 do
+		for _, event in
+			pool:step(1 / 120, function(slot: number)
+				return if slot == 2 then boxes else {}
+			end, { 2 })
+		do
+			table.insert(events, event)
+		end
+	end
+	T.check(#events == 2, "the server published two events, got " .. #events)
+	T.check(events[1] ~= nil and events[1].target == 0 and events[1].serial == 1, "first: the arena, serial 1")
+	T.check(events[2] ~= nil and events[2].target == 2 and events[2].serial == 2, "second: fighter slot 2, serial 2")
+	local latest = (pool:poseItems()[ROCK] :: DuelNet.PoseItem).impact :: DuelNet.ItemImpact
+	T.check(latest.serial == 2, "impact stays the newest event")
+	local pose = DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose
+	local item = rockOf(pose)
+	T.check(item.impacts ~= nil and #item.impacts == 2, "the pose carries both recent impacts")
+	T.check(item.impact ~= nil and item.impact.serial == 2, "decoded impact is the newest")
+	local _, legacy = DuelEdges.impactStep(0, item.impact) -- the pre-fix single-impact path: only serial 2 would be drawn
+	T.check(legacy ~= nil and legacy.serial == 2, "regression: a newest-only observer would have drawn only serial 2")
+	view(viewer, pose)
+	T.check(serialsOf(viewer) == "1,2", "the observer draws both in order, got " .. serialsOf(viewer))
+	T.check(viewer.shown[1].target == 0 and viewer.shown[1].region == nil, "the dust cue is the arena one")
+	T.check(viewer.shown[2].target == 2 and viewer.shown[2].region == "LeftLeg", "then the fighter cue with its region")
+	view(viewer, pose)
+	view(viewer, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	T.check(serialsOf(viewer) == "1,2", "nothing repeats on later broadcasts, got " .. serialsOf(viewer))
+end)
+
+T.test("duel item impact: duplicate and reordered snapshots draw nothing and never lower the seen serial", function()
+	local pool = flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0))
+	local viewer = newViewer()
+	view(viewer, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	local older = DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose
+	local boxes = { footBox(Vector3.new(0.72, 0.5, 12)) }
+	for _ = 1, 4 do
+		pool:step(1 / 120, function(slot: number)
+			return if slot == 2 then boxes else {}
+		end, { 2 })
+	end
+	local newer = DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose
+	view(viewer, newer)
+	T.check(serialsOf(viewer) == "1,2" and viewer.seen == 2, "both drawn")
+	view(viewer, newer)
+	T.check(serialsOf(viewer) == "1,2" and viewer.seen == 2, "the same snapshot again draws nothing")
+	view(viewer, older) -- reordered: an older snapshot arrives late
+	T.check(
+		serialsOf(viewer) == "1,2" and viewer.seen == 2,
+		"an older snapshot draws nothing and seen stays 2, got " .. tostring(viewer.seen)
+	)
+	view(viewer, newer)
+	T.check(serialsOf(viewer) == "1,2", "and the newer one still draws nothing after it")
+end)
+
+T.test("duel item impact: a skipped snapshot between two impacts still draws both from the next one", function()
+	local pool = flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0))
+	local viewer = newViewer()
+	view(viewer, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	local boxes = { footBox(Vector3.new(0.72, 0.5, 12)) }
+	local lost: { DuelNet.Pose } = {}
+	for _ = 1, 4 do
+		pool:step(1 / 120, function(slot: number)
+			return if slot == 2 then boxes else {}
+		end, { 2 })
+		table.insert(lost, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose) -- one broadcast per step, all but the last lost
+	end
+	local firstAt = 0
+	for i, pose in lost do
+		local impacts = rockOf(pose).impacts
+		if impacts ~= nil and firstAt == 0 then
+			firstAt = i
+		end
+	end
+	T.check(firstAt > 0, "the first impact appears in some broadcast")
+	view(viewer, lost[#lost])
+	T.check(serialsOf(viewer) == "1,2", "the observer that only got the last snapshot draws both in order, got " .. serialsOf(viewer))
+	-- An observer that saw the snapshot after impact 1 only draws serial 2 from the later one.
+	local partial = newViewer()
+	view(partial, DuelNet.decodePose(encoded(flyingRock(Vector3.new(0, 0.42, 12), Vector3.new(42, -20, 0)))) :: DuelNet.Pose)
+	for _, pose in lost do
+		local impacts = rockOf(pose).impacts
+		if impacts ~= nil and #impacts == 1 then
+			view(partial, pose)
+			break
+		end
+	end
+	view(partial, lost[#lost])
+	T.check(partial.seen == 2, "ends on serial 2")
+	local seenSerials = {}
+	for _, impact in partial.shown do
+		T.check(seenSerials[impact.serial] == nil, "serial " .. impact.serial .. " drawn once")
+		seenSerials[impact.serial] = true
+	end
+	T.check(seenSerials[1] and seenSerials[2], "an observer that saw the intermediate snapshot also draws each exactly once")
+end)
+
+T.test("duel item impact: a late joiner draws no history, then draws the next new impact", function()
+	local pool, events = floorThenFoot()
+	T.check(#events == 2, "two impacts happened before the observer joined")
+	local late = newViewer()
+	view(late, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose) -- first sighting already contains both
+	T.check(#late.shown == 0 and late.seen == 2, "late join: no historical effects, seen jumps to 2")
+	view(late, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	T.check(#late.shown == 0, "still nothing on a repeat")
+	-- A new impact: bring the rock back onto the floor.
+	local rock = pool:itemAt(ROCK) :: DuelItems.Item
+	rock.position = Vector3.new(4, 0.42, 12)
+	rock.velocity = Vector3.new(0, -30, 0)
+	rock.status = "InFlight"
+	for _ = 1, 8 do
+		pool:step(1 / 120, function(_: number)
+			return {}
+		end, { 2 })
+	end
+	view(late, DuelNet.decodePose(encoded(pool)) :: DuelNet.Pose)
+	T.check(#late.shown <= 1 and late.seen == (pool.serials.Rock or 0), "the joiner follows later impacts; seen " .. tostring(late.seen))
+	for _, impact in late.shown do
+		T.check(impact.serial > 2, "only impacts after the join are drawn")
+	end
+end)
+
+T.test("duel item impact: impact history and item size stay bounded", function()
+	local pool = flyingRock(Vector3.new(0, 3, 12), Vector3.zero)
+	local none = encoded(pool)
+	local base = buffer.len(none)
+	local rock = pool:itemAt(ROCK) :: DuelItems.Item
+	-- Build k-impact items by hand, over and above the bound.
+	local function item(count: number): DuelNet.PoseItem
+		local posed = pool:poseItems()[ROCK]
+		local list: { DuelNet.ItemImpact } = {}
+		for i = 1, count do
+			table.insert(list, { serial = 100 + i, target = 0, region = nil, point = Vector3.new(1, 0, 2), speed = 10 })
+		end
+		posed.impacts = if count > 0 then list else nil
+		posed.impact = list[#list]
+		return posed
+	end
+	for k = 1, History do
+		local items = pool:poseItems()
+		items[ROCK] = item(k)
+		local size = buffer.len(DuelNet.encodePose(0, {}, items))
+		T.check(size - base == 1 + 20 * k, "k=" .. k .. ": item grows by 1 + 20k bytes, got " .. (size - base))
+		local round = rockOf(DuelNet.decodePose(DuelNet.encodePose(0, {}, items)) :: DuelNet.Pose)
+		T.check(round.impacts ~= nil and #round.impacts == k, "k=" .. k .. ": round trip keeps " .. k)
+		T.check(round.impacts ~= nil and round.impacts[k].serial == 100 + k, "newest last")
+	end
+	-- Many real impacts: the published history never exceeds the bound and is consecutive, oldest first.
+	for n = 1, History * 3 do
+		rock.position = Vector3.new(-20, 0.42, -20)
+		rock.velocity = Vector3.new(0, -30, 0)
+		rock.status = "InFlight"
+		for _ = 1, 60 do
+			pool:step(1 / 120, function(_: number)
+				return {}
+			end, { 2 })
+		end
+		local impacts = (pool:poseItems()[ROCK] :: DuelNet.PoseItem).impacts
+		T.check(impacts == nil or #impacts <= History, "after drop " .. n .. ": at most " .. History .. " kept")
+		if impacts ~= nil then
+			for i = 2, #impacts do
+				T.check(impacts[i].serial == impacts[i - 1].serial + 1, "consecutive serials, oldest first")
+			end
+		end
+	end
+	T.check(History == 4, "ImpactHistory is 4 (max item 42 + 80 = 122 bytes)")
+end)

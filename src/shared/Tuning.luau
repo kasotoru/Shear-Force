@@ -634,6 +634,7 @@ Tuning.Duel = {
 	History = 64, -- server-side positions kept per fighter, to judge late prediction checks
 	HitLog = 2048, -- sword contacts DuelSession.hits keeps (the oldest are dropped past this)
 	ImpactLog = 512, -- item impacts DuelSession.impacts keeps (the oldest are dropped past this)
+	ImpactHistory = 4, -- recent impacts per item a pose carries (a flight makes at most 1 arena cue + 1 hit per fighter = 3)
 	ItemSelfIgnore = 0.25, -- seconds after release a thrown or dropped item cannot strike its own thrower
 	ArenaImpactCueSpeed = 6, -- studs/s: the first arena impact of a flight publishes a cue only at least this fast (resting 2.5)
 	DisabledResetTime = 5, -- seconds after a fighter is destroyed (head or torso broken) before the server fully restores it

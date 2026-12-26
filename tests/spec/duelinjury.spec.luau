@@ -1045,6 +1045,128 @@ T.test("duelinjury: a trade: B's pending sweep never lands after A's cut broke B
 	)
 end)
 
+-- Terminal trade: B's head and torso are one point short of breaking; B aims at A. A (pitch 0.30) is delayed by a burst,
+-- so B's cut waits for A's pose. Returns the rig and the hits in publication order.
+local function terminalTrade(tapB: number, pauseAt: number, pauseFor: number): Rig
+	local rig = swordRig()
+	local a, b = rig.pilots[1], rig.pilots[2]
+	a.pitch = 0.30
+	b.aim = Vector3.new(-3.2, 0, -2.4).Unit
+	b.pitch = 0.1
+	nearBreak(rig, 2, HEAD)
+	nearBreak(rig, 2, TORSO)
+	tap(a, 40)
+	tap(b, tapB)
+	runWithBurst(rig, 80, 1, pauseAt, pauseFor, nil)
+	return rig
+end
+
+local function hitLine(hit: DuelSession.HitEvent): string
+	local d = hit.damage
+	return string.format(
+		"attacker %d record %d t=%.4f %s verdict %s%s%s",
+		hit.attacker,
+		hit.seq,
+		hit.time,
+		describe(hit),
+		tostring(verdictOf(hit)),
+		if d and d.broke then " broke" else "",
+		if d and d.down then " DOWN" else ""
+	)
+end
+
+T.test("duelinjury: a terminal hit on B's head: B's deferred cut after it never publishes or damages A", function()
+	local rig = terminalTrade(44, 28, 10)
+	local fb = fighter(rig, 2)
+	local terminal: DuelSession.HitEvent? = nil
+	for _, hit in rig.session.hits do
+		T.note("duelinjury terminal: " .. hitLine(hit))
+		if hit.attacker == 1 and hit.damage ~= nil and (hit.damage :: DuelSession.HitDamage).down and terminal == nil then
+			terminal = hit
+		end
+	end
+	T.note(
+		string.format(
+			"duelinjury terminal: B swing %s cancels %d lastEvent %q; A values %s; B values %s",
+			fb.swing.phase,
+			fb.swing.cancels,
+			fb.swing.lastEvent,
+			valuesLine(valuesOf(rig, 1)),
+			valuesLine(valuesOf(rig, 2))
+		)
+	)
+	T.check(terminal ~= nil, "A's cut breaks B's head and takes B down")
+	local t = terminal :: DuelSession.HitEvent
+	T.check(t.region == "Head" and damageOf(t).broke and damageOf(t).down, "the terminal hit is a head break: " .. describe(t))
+	local late = 0
+	for _, hit in cutsOf(rig, 2) do
+		if hit.time > t.time + 1e-9 then
+			late += 1
+		end
+	end
+	T.check(late == 0, "no hit from B is published after A's terminal hit (t=" .. string.format("%.4f", t.time) .. "): " .. late)
+	T.check(valuesLine(valuesOf(rig, 1)) == "0,0,0,0,0,0", "A is undamaged: " .. valuesLine(valuesOf(rig, 1)))
+	T.check(
+		fb.swing.phase == "Idle" and string.find(fb.swing.lastEvent, "disabled", 1, true) ~= nil,
+		"B's swing ended, disabled: " .. fb.swing.phase .. " / " .. fb.swing.lastEvent
+	)
+end)
+
+T.test("duelinjury: a trade at or before A's terminal hit still publishes B's cut and damages A exactly once", function()
+	-- Scan B's tap record (an earlier tap lands B's cut at or before A's terminal contact).
+	local scanned, kept = 0, 0
+	for tapB = 30, 44, 2 do
+		for _, pause in { { 28, 10 }, { 24, 8 } } do
+			local rig = terminalTrade(tapB, pause[1], pause[2])
+			scanned += 1
+			local terminal: DuelSession.HitEvent? = nil
+			for _, hit in rig.session.hits do
+				if hit.attacker == 1 and hit.damage ~= nil and (hit.damage :: DuelSession.HitDamage).down and terminal == nil then
+					terminal = hit
+				end
+			end
+			if terminal == nil then
+				continue
+			end
+			local t = terminal :: DuelSession.HitEvent
+			local before: { DuelSession.HitEvent } = {}
+			for _, hit in cutsOf(rig, 2) do
+				if hit.time <= t.time + 1e-9 and hit.damage ~= nil and (hit.damage :: DuelSession.HitDamage).dealt > 0 then
+					table.insert(before, hit)
+				end
+			end
+			if #before == 0 then
+				continue
+			end
+			kept += 1
+			T.note(
+				string.format(
+					"duelinjury trade-kept: tapB %d pause %d/%d: A terminal t=%.4f, B %s",
+					tapB,
+					pause[1],
+					pause[2],
+					t.time,
+					hitLine(before[1])
+				)
+			)
+			T.check(#before == 1, "B's earlier contact publishes exactly once, got " .. #before)
+			T.check(valuesLine(valuesOf(rig, 1)) ~= "0,0,0,0,0,0", "A took B's earlier contact: " .. valuesLine(valuesOf(rig, 1)))
+		end
+	end
+	T.note(string.format("duelinjury trade-kept: %d runs, %d with a B contact at or before A's terminal hit", scanned, kept))
+	T.check(kept >= 1, "the scan reaches a B contact at or before A's terminal hit, got " .. kept)
+end)
+
+T.test("duelinjury: grip loss still cancels the swing as 'arm lost' (not 'disabled')", function()
+	local rig = swordGripCase(140)
+	local fb = fighter(rig, 2)
+	T.check(
+		fb.swing.phase == "Idle" and string.find(fb.swing.lastEvent, "arm lost", 1, true) ~= nil,
+		"grip path reason: " .. fb.swing.lastEvent
+	)
+	T.check(string.find(fb.swing.lastEvent, "disabled", 1, true) == nil, "not tagged disabled: " .. fb.swing.lastEvent)
+end)
+
 -- ---------------------------------------------------------------------------------------------------------
 -- 10. Pose round trip; DuelInjury.fromDamage
 
@@ -1081,7 +1203,7 @@ T.test("duelinjury: damage values round-trip in the pose; fromDamage gives the s
 	-- Out-of-range wire values are clamped to the thresholds.
 	local clamped = DuelInjury.fromDamage({ 9, 9, 9, 9, 9, 9 })
 	T.check(valuesLine(clamped:values()) == "2,3,3,3,4,4", "clamped: " .. valuesLine(clamped:values()))
-	T.check(DuelNet.VERSION == 5, "wire version 5")
+	T.check(DuelNet.VERSION == 6, "wire version 6")
 end)
 
 -- ---------------------------------------------------------------------------------------------------------

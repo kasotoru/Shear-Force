@@ -20,7 +20,7 @@ local Duel = Tuning.Duel
 
 local DuelNet = {}
 
-DuelNet.VERSION = 5
+DuelNet.VERSION = 6
 DuelNet.MODES = { "Upright", "Stumble", "Fallen", "GettingUp" } :: { Controller.Mode }
 local MODE_CODE: { [string]: number } = {}
 for code, mode in DuelNet.MODES do
@@ -99,7 +99,8 @@ export type PoseItem = {
 	position: Vector3,
 	right: Vector3,
 	up: Vector3,
-	impact: ItemImpact?, -- the item's newest impact (nil before its first)
+	impact: ItemImpact?, -- the item's newest impact (nil before its first); == impacts[#impacts]
+	impacts: { ItemImpact }?, -- its recent impacts, oldest first, consecutive serials, at most Duel.ImpactHistory (nil before the first)
 }
 
 export type ThrowSample = { seq: number, hand: HandReport }
@@ -567,8 +568,9 @@ export type PoseSource = {
 local FIGHTER_BASE = 1 + 8 + 4 + 1 + 1 + 2 + 1 + 4 + 1 + 1 + 4 + 4 + 9 * 12 + 4 * 4 + 6 -- + 6 u8 component damages
 -- After the fighters: u8 count, then per item u8 index, u8 status, u8 holder slot, u16 throws, position, right, up.
 local ITEM_BYTES = 1 + 1 + 1 + 2 + 3 * 12
--- Version 5: status byte bit 7 says an impact follows the item: u32 serial, u8 target slot, u8 region code (0 none, else
--- PracticeTarget.REGIONS), u16 speed in 1/8 stud/s, point 3 x f32. 20 bytes (41 per item without, 61 with).
+-- Version 6: status byte bit 7 says impacts follow the item: u8 count k (1..Duel.ImpactHistory), then k records, oldest
+-- first, each u32 serial, u8 target slot, u8 region code (0 none, else PracticeTarget.REGIONS), u16 speed in 1/8 stud/s,
+-- point 3 x f32 = 20 bytes. 41 per item without, 42 + 20k with (122 at most). Encoding keeps the newest k.
 local IMPACT_BIT = 128
 local IMPACT_BYTES = 4 + 1 + 1 + 2 + 12
 local SPEED_UNIT = 8
@@ -676,12 +678,27 @@ local function hasFall(state: Controller.State): boolean
 	return state.fall ~= nil and (state.mode == "Fallen" or state.mode == "GettingUp")
 end
 
+-- The impacts an item carries on the wire: its history (or just its newest impact), the newest ImpactHistory of them.
+local function impactList(item: PoseItem): { ItemImpact }
+	local source = item.impacts
+	if source == nil or #source == 0 then
+		source = if item.impact ~= nil then { item.impact } else {}
+	end
+	local count = math.min(#source :: { ItemImpact }, Duel.ImpactHistory)
+	local out: { ItemImpact } = {}
+	for index = #source :: { ItemImpact } - count + 1, #source :: { ItemImpact } do
+		table.insert(out, (source :: { ItemImpact })[index])
+	end
+	return out
+end
+
 function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { PoseItem }?): buffer
 	local itemList: { PoseItem } = items or {}
 	local size = 1 + 8 + 1 + 1 + ITEM_BYTES * #itemList
 	for _, item in itemList do
-		if item.impact ~= nil then
-			size += IMPACT_BYTES
+		local list = impactList(item)
+		if #list > 0 then
+			size += 1 + IMPACT_BYTES * #list
 		end
 	end
 	for _, source in sources do
@@ -769,21 +786,25 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { Pose
 	at += 1
 	for _, item in itemList do
 		buffer.writeu8(b, at, item.index)
-		local impact = item.impact
-		buffer.writeu8(b, at + 1, (table.find(STATUSES, item.status) or 1) - 1 + (if impact then IMPACT_BIT else 0))
+		local list = impactList(item)
+		buffer.writeu8(b, at + 1, (table.find(STATUSES, item.status) or 1) - 1 + (if #list > 0 then IMPACT_BIT else 0))
 		buffer.writeu8(b, at + 2, item.holder)
 		buffer.writeu16(b, at + 3, item.throws % 65536)
 		at += 5
 		at = writeVector(b, at, item.position)
 		at = writeVector(b, at, item.right)
 		at = writeVector(b, at, item.up)
-		if impact then
-			buffer.writeu32(b, at, impact.serial % 4294967296)
-			buffer.writeu8(b, at + 4, impact.target)
-			buffer.writeu8(b, at + 5, if impact.region then (table.find(PracticeTarget.REGIONS, impact.region) or 0) else 0)
-			buffer.writeu16(b, at + 6, math.clamp(math.floor(impact.speed * SPEED_UNIT + 0.5), 0, 65535))
-			writeVector(b, at + 8, impact.point)
-			at += IMPACT_BYTES
+		if #list > 0 then
+			buffer.writeu8(b, at, #list)
+			at += 1
+			for _, impact in list do
+				buffer.writeu32(b, at, impact.serial % 4294967296)
+				buffer.writeu8(b, at + 4, impact.target)
+				buffer.writeu8(b, at + 5, if impact.region then (table.find(PracticeTarget.REGIONS, impact.region) or 0) else 0)
+				buffer.writeu16(b, at + 6, math.clamp(math.floor(impact.speed * SPEED_UNIT + 0.5), 0, 65535))
+				writeVector(b, at + 8, impact.point)
+				at += IMPACT_BYTES
+			end
 		end
 	end
 	return b
@@ -982,25 +1003,34 @@ function DuelNet.decodePose(data: any): Pose?
 		position, at = readVector(b, at)
 		right, at = readVector(b, at)
 		up, at = readVector(b, at)
-		local impact: ItemImpact? = nil
+		local impacts: { ItemImpact }? = nil
 		if hasImpact then
-			if at + IMPACT_BYTES > length then
+			if at + 1 > length then
 				return nil
 			end
-			local regionCode = buffer.readu8(b, at + 5)
-			if regionCode > #PracticeTarget.REGIONS then
+			local impactCount = buffer.readu8(b, at)
+			at += 1
+			if impactCount < 1 or impactCount > Duel.ImpactHistory or at + IMPACT_BYTES * impactCount > length then
 				return nil
 			end
-			local region: string? = if regionCode == 0 then nil else PracticeTarget.REGIONS[regionCode]
-			impact = {
-				serial = buffer.readu32(b, at),
-				target = buffer.readu8(b, at + 4),
-				region = region,
-				speed = buffer.readu16(b, at + 6) / SPEED_UNIT,
-				point = (readVector(b, at + 8)),
-			}
-			at += IMPACT_BYTES
+			impacts = {}
+			for _ = 1, impactCount do
+				local regionCode = buffer.readu8(b, at + 5)
+				if regionCode > #PracticeTarget.REGIONS then
+					return nil
+				end
+				local region: string? = if regionCode == 0 then nil else PracticeTarget.REGIONS[regionCode]
+				table.insert(impacts :: { ItemImpact }, {
+					serial = buffer.readu32(b, at),
+					target = buffer.readu8(b, at + 4),
+					region = region,
+					speed = buffer.readu16(b, at + 6) / SPEED_UNIT,
+					point = (readVector(b, at + 8)),
+				})
+				at += IMPACT_BYTES
+			end
 		end
+		local impact: ItemImpact? = if impacts then impacts[#impacts] else nil
 		table.insert(items, {
 			index = index,
 			id = def.id,
@@ -1011,6 +1041,7 @@ function DuelNet.decodePose(data: any): Pose?
 			right = right,
 			up = up,
 			impact = impact,
+			impacts = impacts,
 		})
 	end
 	if at ~= length then

@@ -344,13 +344,32 @@ export type ImpactInfo = { serial: number, target: number, region: string?, poin
 -- only records the serial; an unchanged serial shows nothing; a lower serial (the item was reset) records without showing.
 -- An item seen with no impact yet records 0, so its first impact (serial 1) shows, as the sword cue does.
 function DuelEdges.impactStep(seen: number?, impact: ImpactInfo?): (number?, ImpactInfo?)
-	if impact == nil then
-		return seen or 0, nil
+	local newSeen, fresh = DuelEdges.impactSteps(seen, if impact then { impact } else nil)
+	return newSeen, fresh[#fresh]
+end
+
+-- One item's recent impacts (oldest first): returns the new seen serial and the impacts to draw, in order, each exactly
+-- once (serial > seen). A first sighting (seen nil) records the newest serial and draws none (a late join shows no
+-- history); an item seen with no impacts records 0, so the session's first impacts all draw. A duplicate or reordered
+-- (older) snapshot draws nothing and never lowers `seen`.
+function DuelEdges.impactSteps(seen: number?, impacts: { ImpactInfo }?): (number?, { ImpactInfo })
+	local fresh: { ImpactInfo } = {}
+	if impacts == nil or #impacts == 0 then
+		return seen or 0, fresh
 	end
-	if seen == nil or impact.serial <= seen then
-		return impact.serial, nil
+	local newest = seen
+	for _, impact in impacts do
+		if seen ~= nil and impact.serial > seen then
+			table.insert(fresh, impact)
+		end
+		if newest == nil or impact.serial > newest then
+			newest = impact.serial
+		end
 	end
-	return impact.serial, impact
+	table.sort(fresh, function(a, b)
+		return a.serial < b.serial
+	end)
+	return newest, fresh
 end
 
 -- "ROCK -> HEAD", "ROCK -> LEFT ARM" (with an arrow); nil for an arena contact (dust only) or a hit with no region.

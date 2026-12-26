@@ -353,6 +353,19 @@ local function syncLimits(fighter: Fighter)
 	fighter.throwCap = injury:throwCap()
 end
 
+-- A fighter's swing ends at simulation time `time` (its holding arm broke, or a head or torso break disabled it): cancel the
+-- swing and drop the queued sweeps after `time`, which never publish a cue or damage. Sweeps at or before `time` (an
+-- earlier or simultaneous trade) still resolve normally. Safe from inside any drain: drain, resolveAimedAt and enqueue
+-- each take an entry off a queue before resolving it and re-read #queue afterwards, and an attacker never hits itself.
+local function stopAfter(victim: Fighter, time: number, reason: string)
+	victim.swing:cancel(reason)
+	for index = #victim.pending, 1, -1 do
+		if victim.pending[index].t > time + 1e-9 then
+			table.remove(victim.pending, index)
+		end
+	end
+end
+
 -- Feed one final contact to the Pass 3 Damage rules, once, and apply what the break does to the target fighter
 -- (PlayerInjury.apply's consequences). `victim` is the fighter that owned the hit box AND still holds its slot with the
 -- same assignment (nil: it left or was replaced: no damage). Arena contacts (target 0) deal none. Every verdict (immediate,
@@ -376,14 +389,7 @@ local function applyDamage(self: Session, attacker: Fighter, hit: Swing.Hit, tar
 			local lostSide = if region == "RightArm" then 1 else -1
 			if lostSide == gripBefore then
 				-- The holding arm: the swing and any throw end, and the held item falls once, as a disconnect drops it.
-				victim.swing:cancel("arm lost")
-				-- Sweeps of the severed swing that land after this contact never publish; those at or before it (a
-				-- simultaneous or earlier trade) still resolve normally.
-				for index = #victim.pending, 1, -1 do
-					if victim.pending[index].t > time + 1e-9 then
-						table.remove(victim.pending, index)
-					end
-				end
+				stopAfter(victim, time, "arm lost")
 				local item = self.items:drop(victim.hand, victim.controller:getState() :: any, victim.hold, victim.slot)
 				if item ~= nil then
 					dropped = item.id
@@ -393,6 +399,9 @@ local function applyDamage(self: Session, attacker: Fighter, hit: Swing.Hit, tar
 			victim.controller:setLegs(not injury:isBroken("LeftLeg"), not injury:isBroken("RightLeg"))
 		end
 		if event.down then
+			-- Disabled at `time`: its queued sweeps after it never publish. The body goes down, so its later records cannot
+			-- swing or throw either (DuelItems.applyRecord drops the item and ends the hand off its feet).
+			stopAfter(victim, time, "disabled")
 			victim.controller:destroy(region .. " destroyed")
 			if victim.destroyedAt == nil then
 				victim.destroyedAt = self.time

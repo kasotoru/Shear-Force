@@ -4,9 +4,62 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is checked offline; its Founder check is pending (see "Task 2 Phase 4" below).** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence. Phases 3-4 have not started.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues; Phases 1-2 Founder-approved) is checked offline and its Founder check is pending (see "Phase 4 closure" below). Phase 5, the third-person combat camera, is next and waits for Founder approval.** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
 
-### Task 2 Phase 4: distinguish cuts and rock impacts (uncommitted, on `5ebe96a`)
+### Phase 4 closure: deferred damage after terminal hits and consecutive impact cues (uncommitted, on `2a15f6a`)
+
+**Status: Phases 1 and 2 were approved by the Founder (2026-12-25/26). Phase 3 (verification and gate closure) is checked offline; the Founder check is pending.** Prompt: [`PHASE-04-CONTACT-AND-CUE-FIX-PROMPT.md`](docs/milestones/PASS-04/PHASE-04-CONTACT-AND-CUE-FIX-PROMPT.md) on `origin/codex/pass-04-phase-04-contact-and-cue-fix-prompt` (`a64f59e`).
+
+**Phase 1 — deferred cuts after a terminal hit**
+
+- **Repro** (`swordRig()`, A pitch 0.30, B aim `(-3.2,0,-2.4).Unit` pitch 0.1, B head and torso one point short of breaking, A tap 40, B tap 44, `runWithBurst(rig, 80, 1, 28, 10, nil)`):
+  - Before: A's record 63 (t = 0.5250), a clean quick Head cut, breaks B's head and downs B (verdict immediate). B's record 65 (t = 0.5417), a Torso glance on A, was still published as `deferred`. A ended 0,1,0,0,0,0.
+- **Fix:** `DuelSession` `stopAfter(victim, time, reason)` (above `applyDamage`) cancels the victim's swing and drops its pending sweeps with t > T.
+  - Grip loss uses it ("arm lost", unchanged). A head or torso break uses it ("disabled").
+  - Sweeps at or before T still resolve.
+  - After: only A's 63 is published, B's swing is "cancelled (disabled)", and A ends 0,0,0,0,0,0.
+- A disabled fighter falls, so `DuelItems.applyRecord` drops the held item and ends any charge; no later throw. A throw released before T stays valid.
+- **Tests** (`duelinjury.spec.luau`, 3):
+  - The terminal-hit repro.
+  - An earlier/simultaneous trade scan: 16 runs, 14 with B's contact at or before A's hit, including a tie at record 63 (t = 0.5250). Each B cut publishes once and damages A.
+  - Grip loss still reports "arm lost".
+
+**Phase 2 — consecutive impact cues**
+
+- **Repro:** rock at `(0,0.42,12)`, velocity `(42,-20,0)`, zero spin; arena floor and a slot-2 foot box at `(0.72,0.5,12)` with half extents `(0.1,0.45,0.25)`; four 120 Hz steps. The server publishes arena serial 1, then fighter serial 2. `PoseItem.impact` carried only the newest, so an observer drew only serial 2.
+- **Fix:** `Tuning.Duel.ImpactHistory = 4` (one flight makes at most 1 arena cue + 1 hit per fighter = 3 with two fighters). `DuelItems` keeps a per-item `recent` ring. `PoseItem.impacts` is oldest first; `impact` stays the newest.
+- **Wire v6** (`DuelNet.VERSION = 6`, shared by input and pose packets): status bit 7 → u8 count k (1..4), then k 20-byte records (u32 serial, u8 target, u8 region, u16 speed in 1/8 stud/s, 3×f32 point).
+  - An item is 41 B, or 42 + 20k B with impacts (62 for one, max 122).
+  - Decode rejects count 0, count > 4, truncation and a bad region.
+- **Client:** `DuelEdges.impactSteps(seen, impacts)` draws each serial > seen once, oldest first.
+  - A first sighting records the newest and draws none (late join: no history). No impacts seeds 0.
+  - Duplicate or older snapshots draw nothing and never lower `seen`. `impactStep` wraps it.
+  - `Duel.luau` `showItemImpacts` draws the list in order.
+- Impact physics is unchanged. Rock damage and interruption stay deferred (Task 3).
+- **Tests** (`duelitemimpact.spec.luau`, 5):
+  - The repro through `DuelItems` + codec + `impactSteps` draws serials 1 and 2 once each; the old newest-only path gives only 2.
+  - Duplicate and reordered snapshots.
+  - A skipped snapshot that still contains both events.
+  - Late join, no historical effects.
+  - Bounds: payload grows by 1 + 20k for k = 1..4, and history is at most 4 after 12 drops.
+- **Integration edits:** the `dueledges.spec` "lower serial" check now expects no draw and an unchanged `seen` (serials never reset per session). The `duelinjury` wire-version check expects 6. A decoder's shadowed variable was renamed (`impactCount`).
+
+**Phase 3 — verification and gate**
+
+- Preserved regressions: "a defender's catch-up split across updates matches smooth delivery" and "a defender that starts sending late, then catches up in a split…" (duelcombat); "the throw sample travels with the throw record through overlapping batches (codec)" (duelitems).
+- **Phase 4 closes with this pass. Phase 5 is the third-person combat camera; it has not started and waits for Founder approval.**
+- **Checks.**
+
+| Command | Result |
+|---|---|
+| `run_tests.py --only duelcombat,duelinjury,duelreplication,duelitemimpact,dueledges,duel,duelitems,pickups,throws` | 166 pass, 0 fail (split catch-up and batched-throw regressions included) |
+| `run_tests.py` (via `check.py`) | 318 pass, 0 fail |
+| `tools/check.py` | 7 of 8; the file scan fails only on untracked `assets/` |
+| `git diff --check` | clean |
+
+- **Founder Studio check — 8 min.** From both clients, watch a quick cut, a committed cut, a crate-stopped cut, a terminal hit and a rock impact. Check that the windup, active cut and recovery read clearly, and that both clients agree on the impact cues.
+
+### Task 2 Phase 4: distinguish cuts and rock impacts (committed at `2a15f6a`)
 
 **Status: checked offline; the Founder check is pending. Rock impacts deal no damage or interruption yet (Task 3).**
 
@@ -36,7 +89,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 - **Founder Studio check — 6 min.** Watch a quick cut, a committed cut, a crate-stopped cut, and a rock impact from each client. Identify when the attacker is committed and when they can act again.
 
-### Task 1 Phase 3: replicated injury and equipment state (uncommitted, on `5ebe96a`)
+### Task 1 Phase 3: replicated injury and equipment state (committed at `2a15f6a`)
 
 **Status: checked offline; the Founder check is pending. No server rule changed.**
 
@@ -60,7 +113,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 - **Founder Studio check — 8 min.** Play brief exchanges from both clients. Check that each player can explain what hit them, why the weapon dropped, and how the injury changed their options. Reconnect one client mid-duel and check its view of both fighters and the shared items.
 
-### Task 1 Phase 2: authoritative limb damage (uncommitted, on `5ebe96a`)
+### Task 1 Phase 2: authoritative limb damage (committed at `2a15f6a`)
 
 **Status: checked offline; the Founder two-client check is pending.**
 
