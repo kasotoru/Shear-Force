@@ -511,6 +511,7 @@ end
 -- Drop any active flash and restore the parts' own colours (a hidden or reassigned view never carries a tint).
 function RobotView.clearFlash(self: RobotView)
 	endFlash(self)
+	self.joltLeft, self.pushLeft = 0, 0 -- a recoil or push never carries to a reassigned or hidden view
 end
 
 -- Fade the flash toward the parts' own colours (called once a frame).
@@ -763,6 +764,7 @@ function RobotView.setVisible(self: RobotView, visible: boolean)
 	local parent = if visible then workspace else nil
 	if not visible then
 		endFlash(self)
+		self.joltLeft, self.pushLeft = 0, 0
 	end
 	if self.model.Parent ~= parent then
 		if not visible then
@@ -1049,7 +1051,7 @@ function RobotView.update(self: RobotView, source: Source | Controller.Controlle
 		if swing ~= nil then
 			applySwing(self, pose, swing)
 		end
-		if self.pushLeft > 0 then
+		if self.pushLeft > 0 and not (swing ~= nil and swing.weight > 0) then -- a posed sword keeps the swing
 			applyPush(self, pose, state.facing)
 		end
 	end

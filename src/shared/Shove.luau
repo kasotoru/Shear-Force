@@ -49,9 +49,14 @@ function Shove.moveScale(self: Shove): number
 	return if self.recovery > 1e-9 then Settings.RecoveryMove else 1
 end
 
--- The pose carries the timers as u8 hundredths of a second (so the owner's restore matches the server's).
-function Shove.quantized(seconds: number): number
-	return math.clamp(math.floor(seconds * 100 + 0.5), 0, 255)
+-- The pose carries the timers as u8 fixed ticks (so the owner's restore matches the server's exactly): Cooldown 1.2 s is
+-- 144 of the 255 it can count.
+function Shove.toTicks(seconds: number): number
+	return math.clamp(math.floor(seconds * Tuning.Simulation.StepRate + 0.5), 0, 255)
+end
+
+function Shove.fromTicks(ticks: number): number
+	return ticks / Tuning.Simulation.StepRate
 end
 
 function Shove.restore(self: Shove, cooldown: number, recovery: number)

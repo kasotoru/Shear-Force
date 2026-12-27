@@ -543,7 +543,7 @@ Tuning.Swing = {
 	-- (Y 2.2) and is carried further out to the side (X 2.4 against 1.3), with a shorter grip radius (0.9 against 1.15)
 	-- and the cut reaching out (Extension), so the arm is nearly straight mid-cut (wrist 0.92 quick / 0.97 committed of
 	-- the arm's length, about 0.62 before). The reach grows with it: forward tip reach (along the aim, pitch 0) 6.38
-	-- against 5.75, and the 45-degree cone (planar waist-to-tip within 45 degrees of forward) 7.92 quick / 7.88 committed
+	-- against 5.75, and the 45-degree cone (planar waist-to-tip within 45 degrees of forward) 7.57 quick / 7.83 committed (swingpose.spec)
 	-- against 6.45 / 6.11.
 	Center = Vector3.new(2.4, 2.2, 0.2),
 	GripRadius = 0.9,
@@ -611,6 +611,7 @@ Tuning.Swing = {
 -- a fighter once), and Immunity seconds after one the fighter cannot be interrupted again, so rapid rocks cannot lock a
 -- fighter out; Recovery is the blade's lowering (longer than Swing.FeintRecovery: it can be punished).
 Tuning.Interrupt = {
+	Item = "Rock", -- only a thrown rock interrupts (a thrown sword does not)
 	MinSpeed = 38, -- studs/s of the item at impact
 	Regions = { "Head", "Torso", "LeftArm", "RightArm" },
 	Recovery = 0.45, -- seconds

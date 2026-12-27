@@ -370,7 +370,8 @@ end
 local function pitchFor(rise: number, ahead: number): number
 	local lo, hi = -Settings.MaxPitchDown, Settings.MaxPitchUp
 	local function height(p: number): number
-		return centerRise(p) + ahead * math.tan(planeTilt(p))
+		-- The deep aim moves the centre forward too, which shortens the distance still to cover.
+		return centerRise(p) + (ahead - Settings.DeepCenterForward * deep(p)) * math.tan(planeTilt(p))
 	end
 	if rise <= height(lo) then
 		return lo

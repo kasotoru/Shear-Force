@@ -63,7 +63,8 @@ function DebugView.removeStale()
 	end
 end
 
-function DebugView.new(): DebugView
+-- `duel`: the duel client (Duel.luau) also lists the shove key; practice mode (Main.client.luau) has no shove.
+function DebugView.new(duel: boolean?): DebugView
 	DebugView.removeStale()
 	local bindings = Tuning.Bindings
 	local gui = Instance.new("ScreenGui")
@@ -75,16 +76,17 @@ function DebugView.new(): DebugView
 	hint.Name = "Hint"
 	hint.AnchorPoint = Vector2.new(0.5, 1)
 	hint.Position = UDim2.new(0.5, 0, 1, -8)
-	hint.Size = UDim2.fromOffset(800, 22)
+	hint.Size = UDim2.fromOffset(880, 22)
 	hint.BackgroundTransparency = 0.6
 	hint.BackgroundColor3 = Color3.new(0, 0, 0)
 	hint.TextColor3 = Color3.new(1, 1, 1)
 	hint.Font = Enum.Font.Code
 	hint.TextSize = 14
 	hint.Text = string.format(
-		"WASD move | %s sprint | mouse look | %s pick up | RMB power, LMB throw | %s view | %s get up | %s reset | %s debug | %s cursor",
+		"WASD move | %s sprint | mouse look | %s pick up | RMB power, LMB throw | %s%s view | %s get up | %s reset | %s debug | %s cursor",
 		bindings.Sprint,
 		bindings.PickUp,
+		if duel then bindings.Shove .. " shove | " else "",
 		bindings.ViewToggle,
 		bindings.Recover,
 		bindings.Reset,

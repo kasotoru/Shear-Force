@@ -574,3 +574,71 @@ T.test("interrupt: a real thrown rock interrupts, and throws, pickups and a new 
 	run(rig, 90)
 	T.check(swing.swings == 1 and swing.interrupts == 1, "B's new cut is a normal one, one swing counted")
 end)
+
+-- Only a Rock interrupts (Tuning.Interrupt.Item). The sword is the only other item, and B holds it, so a thrown sword cannot be
+-- put in the way of a Held cut here; the rule is the item comparison itself, which is checked by naming another item.
+T.test("interrupt: the item named in Tuning.Interrupt decides; a rock with another item named interrupts nothing", function()
+	T.check(Rule.Item == "Rock", "only a thrown rock interrupts")
+	local original = Rule.Item
+	local rig = duel()
+	heldB(rig);
+	(Rule :: any).Item = "Sword"
+	local impact = fling(rig, "Torso", 60);
+	(Rule :: any).Item = original
+	local swing = fighter(rig, 2).swing
+	T.check(impact ~= nil and impact.speed >= Rule.MinSpeed and impact.item == "Rock", "a hard rock hit the torso")
+	T.check(swing.interrupts == 0 and swing.phase == "Held", "with the sword named, a rock does not interrupt")
+	local again = duel()
+	heldB(again)
+	fling(again, "Torso", 60)
+	T.check(fighter(again, 2).swing.interrupts == 1, "with the Rock named it does")
+end)
+
+-- The release record against the rock's impact, one server step at a time. A release strictly before the impact has
+-- committed the cut (Windup): it follows through; from the impact's step on the preparation is still Held and breaks. The
+-- boundary is monotone, and exactly one of the two outcomes happens.
+T.test("interrupt: the release record against the impact step: committed before it, interrupted from it, one outcome", function()
+	local probe = duel()
+	heldB(probe)
+	local before = #probe.session.impacts
+	fling(probe, "Torso", 60, 1)
+	local impactSeq = 0
+	for _ = 1, 20 do
+		if #probe.session.impacts > before then
+			impactSeq = fighter(probe, 2).nextSeq - 1
+			break
+		end
+		frame(probe)
+	end
+	T.check(impactSeq > 0, "set-up: the impact step is found: record " .. impactSeq)
+	local outcomes = {}
+	local firstInterrupted: number? = nil
+	for k = -8, 8 do
+		local rig = duel()
+		plan(rig.pilots[2], impactSeq + k, { primaryUp = true })
+		heldB(rig)
+		fling(rig, "Torso", 60, 12)
+		local swing = fighter(rig, 2).swing
+		local committed = swing.swings
+		local broken = swing.interrupts
+		T.check(committed + broken == 1, string.format("release %+d: exactly one outcome (swings %d, interrupts %d)", k, committed, broken))
+		outcomes[k] = broken == 1
+		if broken == 1 and firstInterrupted == nil then
+			firstInterrupted = k
+		end
+	end
+	local monotone = true
+	for k = -8, 8 do
+		if firstInterrupted ~= nil and (outcomes[k] == true) ~= (k >= firstInterrupted) then
+			monotone = false
+		end
+	end
+	T.check(firstInterrupted ~= nil and monotone, "committed before a boundary and interrupted from it, with no flip-flop")
+	T.note(
+		string.format(
+			"interrupt ordering: impact seen at B record %d; a release at record %+d or later is interrupted, earlier ones follow through",
+			impactSeq,
+			firstInterrupted or 99
+		)
+	)
+end)

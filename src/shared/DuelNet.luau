@@ -15,6 +15,7 @@ local Tuning = require(script.Parent.Tuning)
 local Controller = require(script.Parent.Controller)
 local PracticeTarget = require(script.Parent.PracticeTarget)
 local Swing = require(script.Parent.Swing)
+local Shove = require(script.Parent.Shove)
 
 local Duel = Tuning.Duel
 
@@ -528,8 +529,8 @@ export type HitCue = {
 -- Phase 10-11: a fighter's shove as its pose carries it. `shoves` counts this fighter's shove records and `shoved` the
 -- shoves that took effect on it (both u8, rising, wrapping at 256): a client cues when one changes. `result` is the newest
 -- shove this fighter made: 0 none, 1 hit, 2 blocked by cover, 3 out of range or off its facing, 4 refused (busy, cooldown,
--- not upright, or the target was down). `cooldown` and `recovery` are the attacker's Shove timers in seconds (the owner's
--- prediction restores them).
+-- not upright, or the target was down). `cooldown` and `recovery` are the attacker's Shove timers in seconds, carried on the wire as whole fixed ticks (the owner's
+-- prediction restores them exactly).
 export type PoseShove = { shoves: number, shoved: number, result: number, cooldown: number, recovery: number }
 
 export type PoseGetUp = { from: Vector3, to: Vector3, direction: Vector3, fromAngle: number, elapsed: number }
@@ -601,7 +602,7 @@ local FALL_BYTES = 5 * 12 + 2 * 4
 local GETUP_BYTES = 3 * 12 + 2 * 4
 
 local STALE_BIT, LEFT_BIT, RIGHT_BIT, FALL_BIT, GETUP_BIT, STUMBLE_BIT, DESTROYED_BIT = 1, 2, 4, 8, 16, 32, 64
-local SHOVE_BYTES = 5 -- after the swing section: u8 shoves, u8 shoved, u8 result, u8 cooldown, u8 recovery (hundredths of a s)
+local SHOVE_BYTES = 5 -- after the swing section: u8 shoves, u8 shoved, u8 result, u8 cooldown, u8 recovery (fixed ticks, 1/StepRate s)
 local HIT_BIT = 128 -- a HitCue follows the fighter's other sections
 
 -- The swing section (always present): u8 phase (bits 0-2) | kind (3-4: 0 none, 1 Quick, 2 Committed) | locked (5) | hit
@@ -818,8 +819,8 @@ function DuelNet.encodePose(time: number, sources: { PoseSource }, items: { Pose
 		buffer.writeu8(b, at, if shove then shove.shoves % 256 else 0)
 		buffer.writeu8(b, at + 1, if shove then shove.shoved % 256 else 0)
 		buffer.writeu8(b, at + 2, if shove then math.clamp(shove.result, 0, 4) else 0)
-		buffer.writeu8(b, at + 3, if shove then math.clamp(math.floor(shove.cooldown * 100 + 0.5), 0, 255) else 0)
-		buffer.writeu8(b, at + 4, if shove then math.clamp(math.floor(shove.recovery * 100 + 0.5), 0, 255) else 0)
+		buffer.writeu8(b, at + 3, if shove then Shove.toTicks(shove.cooldown) else 0)
+		buffer.writeu8(b, at + 4, if shove then Shove.toTicks(shove.recovery) else 0)
 		at += SHOVE_BYTES
 		if hit then
 			at = writeHit(b, at, hit)
@@ -1014,8 +1015,8 @@ function DuelNet.decodePose(data: any): Pose?
 			shoves = buffer.readu8(b, at),
 			shoved = buffer.readu8(b, at + 1),
 			result = shoveResult,
-			cooldown = buffer.readu8(b, at + 3) / 100,
-			recovery = buffer.readu8(b, at + 4) / 100,
+			cooldown = Shove.fromTicks(buffer.readu8(b, at + 3)),
+			recovery = Shove.fromTicks(buffer.readu8(b, at + 4)),
 		}
 		at += SHOVE_BYTES
 		if bit32.band(flags, HIT_BIT) ~= 0 then

@@ -12,6 +12,7 @@ local DuelItems = require(Shared.DuelItems)
 local DuelEdges = require(Shared.DuelEdges)
 local DuelSession = require(Shared.DuelSession)
 local Controller = require(Shared.Controller)
+local DuelInjury = require(Shared.DuelInjury)
 local Pickups = require(Shared.Pickups)
 local Shove = require(Shared.Shove)
 local Swing = require(Shared.Swing)
@@ -55,11 +56,37 @@ T.test("shove: the timers start once, run out, and scale movement during the rec
 		Shove.step(s, STEP)
 	end
 	T.check(Shove.tryStart(s, true), "a new shove after the cooldown")
-	-- The pose's u8 hundredths restore the timers to within 0.005 s.
+	-- The pose carries the timers as u8 ticks at the fixed rate, so a restore is exact for any timer a step sequence produces.
 	local q = Shove.new()
-	Shove.restore(q, Shove.quantized(0.737) / 100, Shove.quantized(0.123) / 100)
-	T.near(q.cooldown, 0.74, 1e-9, "cooldown restored from hundredths")
-	T.near(q.recovery, 0.12, 1e-9, "recovery restored from hundredths")
+	Shove.restore(q, Shove.fromTicks(Shove.toTicks(0.737)), Shove.fromTicks(Shove.toTicks(0.123)))
+	T.near(
+		q.cooldown,
+		math.floor(0.737 * Tuning.Simulation.StepRate + 0.5) / Tuning.Simulation.StepRate,
+		1e-12,
+		"cooldown restored from ticks"
+	)
+	T.near(
+		q.recovery,
+		math.floor(0.123 * Tuning.Simulation.StepRate + 0.5) / Tuning.Simulation.StepRate,
+		1e-12,
+		"recovery restored from ticks"
+	)
+	local walker = Shove.new()
+	Shove.tryStart(walker, true)
+	local worst = 0
+	for _ = 1, math.ceil(Rule.Cooldown / STEP) + 4 do
+		local copy = Shove.new()
+		Shove.restore(copy, Shove.fromTicks(Shove.toTicks(walker.cooldown)), Shove.fromTicks(Shove.toTicks(walker.recovery)))
+		worst = math.max(worst, math.abs(copy.cooldown - walker.cooldown), math.abs(copy.recovery - walker.recovery))
+		Shove.step(walker, STEP)
+		Shove.step(copy, STEP)
+		worst = math.max(worst, math.abs(copy.cooldown - walker.cooldown), math.abs(copy.recovery - walker.recovery))
+	end
+	T.check(worst < 1e-9, string.format("a restore at any step of the timers is exact (worst %.2e)", worst))
+	T.check(
+		Shove.toTicks(Rule.Cooldown) == math.floor(Rule.Cooldown * Tuning.Simulation.StepRate + 0.5) and Shove.toTicks(99) == 255,
+		"the u8 clamp"
+	)
 end)
 
 T.test("shove: the kick is stable < sideways < stumbling, capped, and a repeat is scaled", function()
@@ -312,7 +339,7 @@ T.test("shove: the attacker's own limits refuse it: cooldown, a swing under way,
 	shoveAt(rig, rig.pilots[1].seq + 3)
 	run(rig, 6)
 	T.check(result(rig) == REFUSED and fighter(rig, 2).shoved == 1, "inside the cooldown: refused, no second shove")
-	T.check(fighter(rig, 1).shoves == 2, "the record still counts as an attempt")
+	T.check(fighter(rig, 1).shoves == 1, "a refusal is not counted: only the result says 4")
 	-- After the cooldown it works again, a repeat counts at RepeatScale only through the kick (the counter still rises).
 	run(rig, math.ceil(Rule.Cooldown * 60) + 4)
 	-- The first shove slid B away; A closes the gap again (the slide is a retunable length, not part of this check).
@@ -546,7 +573,7 @@ T.test("shove: the owner's predicted timers match the server's record for record
 		end
 	end
 	T.check(worst < 1e-9, string.format("cooldown and recovery agree on every record (worst %.2e)", worst))
-	T.check(fighter(rig, 1).shoves == 3, "three shove records, two of which started")
+	T.check(fighter(rig, 1).shoves == 2, "three shove records, two accepted (the refusal is not counted)")
 end)
 
 T.test("shove: the pose restores the timers; both clients decode the counters and the result", function()
@@ -556,11 +583,8 @@ T.test("shove: the pose restores the timers; both clients decode the counters an
 	local pose = poseOf(rig)
 	local mine = pose.fighters[1].shove
 	local server = fighter(rig, 1).shove
-	T.check(
-		math.abs(mine.cooldown - Shove.quantized(server.cooldown) / 100) < 1e-9 or math.abs(mine.cooldown - server.cooldown) < 0.011,
-		"cooldown round-trips to the hundredth"
-	)
-	T.check(math.abs(mine.recovery - server.recovery) < 0.011, "recovery round-trips to the hundredth")
+	T.check(math.abs(mine.cooldown - server.cooldown) < 1e-9, "cooldown round-trips exactly")
+	T.check(math.abs(mine.recovery - server.recovery) < 1e-9, "recovery round-trips exactly")
 	T.check(mine.shoves == 1 and mine.result == HIT and pose.fighters[2].shove.shoved == 1, "counters and result survive the codec")
 	-- A restore at the pose followed by the later records reaches the server's timers within a hundredth.
 	local copy = Shove.new()
@@ -684,4 +708,159 @@ T.test("shove: a correction replays the per-record movement scale, so the owner 
 	-- A rebase clears the scales: later records replay unscaled.
 	client:correct(20, snapshot :: { [string]: any }, 2, true, STEP)
 	T.check(next(client.scales) == nil, "a rebase clears the stored scales")
+end)
+
+-- ---------------------------------------------------------------------------------------------------------
+-- 6. The slide (Controller.shove): where it exists, where it is cleared, and what it carries
+
+local function settled(position: Vector3?): Controller.Controller
+	local c = Controller.new(world, position or Vector3.new(-20, 0, -20), EAST)
+	local input = { move = NONE, sprint = false, aim = EAST }
+	for _ = 1, 120 do
+		c:step(input :: any, STEP)
+	end
+	return c
+end
+
+local IDLE = { move = NONE, sprint = false, aim = EAST }
+
+T.test("shove: the slide moves a stable target a modest distance and dies away", function()
+	local c = settled()
+	local before = c:getState().position
+	T.check(c:shove(EAST, 1.8, Rule.Speed), "an upright target accepts it")
+	T.check(c:getState().slide.Magnitude > 0, "the slide is set")
+	local peak = 0
+	for _ = 1, 360 do
+		c:step(IDLE :: any, STEP)
+		peak = math.max(peak, c:getState().slide.Magnitude)
+	end
+	local moved = (c:getState().position - before).Magnitude
+	T.check(c:getState().slide.Magnitude < 0.05 and peak <= Rule.Speed + 1e-6, "it decays")
+	T.check(
+		moved > 0.3 and moved < Rule.Speed / Rule.SlideDecay * 1.6,
+		string.format("slid %.2f studs (about Speed/SlideDecay = %.2f)", moved, Rule.Speed / Rule.SlideDecay)
+	)
+	T.note(string.format("shove slide: %.2f studs from Speed %.1f / decay %.0f", moved, Rule.Speed, Rule.SlideDecay))
+end)
+
+T.test("shove: a fall, an injury and the get-up clear the slide; a missing leg refuses the shove outright", function()
+	-- A fall: a hard kick on top of the slide brings the body down, and a body that is down keeps no slide.
+	local fall = settled()
+	fall:shove(EAST, 12, Rule.Speed)
+	local sawFall = false
+	for _ = 1, 400 do
+		fall:step(IDLE :: any, STEP)
+		local s = fall:getState()
+		if s.mode == "Fallen" or s.mode == "GettingUp" then
+			sawFall = true
+			T.check(s.slide.Magnitude == 0, "no slide while " .. s.mode)
+			break
+		end
+	end
+	T.check(sawFall, "set-up: the hard kick brought it down")
+	-- Get-up: through it the slide stays empty, and a stand-up body slides again only from a new shove.
+	local recover = { move = NONE, sprint = false, aim = EAST }
+	local up = false
+	for _ = 1, 800 do
+		fall:requestRecover()
+		fall:step(recover :: any, STEP)
+		local s = fall:getState()
+		if s.mode == "GettingUp" then
+			T.check(s.slide.Magnitude == 0, "no slide while getting up")
+		end
+		if s.mode == "Upright" then
+			up = true
+			break
+		end
+	end
+	T.check(up and fall:getState().slide.Magnitude == 0, "back up with no slide left over")
+	-- An injury: a leg lost while sliding ends the slide on the next step.
+	local hurt = settled()
+	hurt:shove(EAST, 1.8, Rule.Speed)
+	hurt:step(IDLE :: any, STEP)
+	T.check(hurt:getState().slide.Magnitude > 0, "set-up: sliding")
+	hurt:setLegs(false, true)
+	hurt:step(IDLE :: any, STEP)
+	T.check(hurt:getState().slide.Magnitude == 0, "a lost leg clears the slide")
+	-- A target with a missing leg: refused, no kick, no slide.
+	local one = settled()
+	one:setLegs(true, false)
+	for _ = 1, 30 do
+		one:step(IDLE :: any, STEP)
+	end
+	local rate = one:getState().tiltRate
+	T.check(not one:shove(EAST, 1.8, Rule.Speed), "a hopping target refuses the shove")
+	T.check(one:getState().slide.Magnitude == 0 and one:getState().tiltRate == rate, "and gets no kick and no slide")
+	local crawl = settled()
+	crawl:setLegs(false, false)
+	for _ = 1, 30 do
+		crawl:step(IDLE :: any, STEP)
+	end
+	T.check(not crawl:shove(EAST, 1.8, Rule.Speed) and crawl:getState().slide.Magnitude == 0, "a crawling target refuses it too")
+end)
+
+T.test("shove: a one-legged target in a real duel is refused with result 4 and not counted", function()
+	local rig = duel()
+	run(rig, 20)
+	local b = fighter(rig, 2)
+	b.controller:setLegs(true, false)
+	b.injury = DuelInjury.fromDamage({ 0, 0, 0, 0, 0, 4 })
+	run(rig, 10)
+	local before = stateOf(rig, 2).position
+	local code = shoveOnce(rig, 4)
+	T.check(code == REFUSED or code == OUT, "the shove is refused: result " .. code)
+	run(rig, 20)
+	T.check(b.shoved == 0 and (stateOf(rig, 2).position - before).Magnitude < 0.5, "B is not pushed or counted")
+end)
+
+T.test("shove: the slide carries every foot's start, target and sole with the body, a catch step included", function()
+	-- Two identical bodies given the same hard torso kick; one is also given the slide. Their feet, measured from the body,
+	-- must stay together (carried), where an uncarried foot would be left Speed/SlideDecay studs behind.
+	local function offsets(slide: number): ({ { number } }, Vector3)
+		local c = settled()
+		c:shove(EAST, 3.4, 0)
+		local stepping = false
+		for _ = 1, 120 do
+			c:step(IDLE :: any, STEP)
+			for _, foot in c:getState().feet do
+				stepping = stepping or foot.state ~= "Planted"
+			end
+			if stepping then
+				break
+			end
+		end
+		if slide > 0 then
+			c:shove(EAST, 0, slide)
+		end
+		for _ = 1, 15 do
+			c:step(IDLE :: any, STEP)
+		end
+		local s = c:getState()
+		local out = {}
+		for _, foot in s.feet do
+			table.insert(
+				out,
+				{ (foot.position - s.position).Magnitude, (foot.start - s.position).Magnitude, (foot.target - s.position).Magnitude }
+			)
+		end
+		return out, s.position
+	end
+	local plain, plainAt = offsets(0)
+	local slid, slidAt = offsets(Rule.Speed)
+	T.check((slidAt - plainAt).Magnitude > 0.4, string.format("set-up: the slide moved the body %.2f studs", (slidAt - plainAt).Magnitude))
+	local worst = 0
+	for index, row in plain do
+		for part = 1, 3 do
+			worst = math.max(worst, math.abs(row[part] - slid[index][part]))
+		end
+	end
+	T.check(
+		worst < 0.35,
+		string.format(
+			"every foot stays with the body: worst offset difference %.2f studs (a left-behind foot would be about %.1f)",
+			worst,
+			Rule.Speed / Rule.SlideDecay * 0.5
+		)
+	)
+	T.note(string.format("shove carry: worst foot offset difference with vs without the slide %.2f studs", worst))
 end)

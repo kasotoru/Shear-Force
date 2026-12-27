@@ -33,6 +33,7 @@ local Body = Tuning.Body
 local Injury = Tuning.Injury
 
 local ZERO = Vector3.new(0, 0, 0)
+local DuelModes: { [string]: boolean } = { Upright = true, Stumble = true } -- the modes stepOnFeet runs
 local UP = Vector3.new(0, 1, 0)
 local MAX_EVENTS = 48
 local BODY_HEIGHT_SHARPNESS = 12
@@ -350,8 +351,8 @@ end
 -- physics, and the disruption it logs names the event so the stumble rules accept it. Only a body on its feet.
 function Controller.shove(self: Controller, dir: Vector3, kick: number, speed: number): boolean
 	local state = self.state
-	if state.mode ~= "Upright" and state.mode ~= "Stumble" then
-		return false
+	if (state.mode ~= "Upright" and state.mode ~= "Stumble") or state.legMissing[1] or state.legMissing[2] then
+		return false -- a body hopping or crawling on missing legs has no stance to push (the shove is refused)
 	end
 	local push = planar(dir)
 	if push.Magnitude < 1e-6 then
@@ -909,6 +910,7 @@ end
 
 local function enterFall(self: Controller, reason: string)
 	local state = self.state
+	state.slide = ZERO
 	state.turnRate = 0
 	state.bank = 0
 	local direction = tiltDirection(state)
@@ -1355,9 +1357,11 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	if slide.Magnitude > 1e-3 then
 		local carry = slide * dt
 		for _, foot in state.feet do
-			if foot.state == "Planted" then
-				foot.position += carry
-			end
+			-- Every sole moves with the body: a planted one stays under it, and a stepping or catching one carries its
+			-- whole swing (start and target too), so a catch step is not left behind.
+			foot.position += carry
+			foot.start += carry
+			foot.target += carry
 		end
 		state.slide = slide * math.exp(-Tuning.Shove.SlideDecay * dt)
 	elseif slide.Magnitude > 0 then
@@ -2019,6 +2023,11 @@ end
 function Controller.step(self: Controller, input: Input, dt: number)
 	local state = self.state
 	state.time += dt
+	-- A shove's slide only exists for a two-legged body on its feet (stepOnFeet carries and decays it): a fall, a get-up
+	-- and the hop or crawl of a missing leg (Controller.shove refuses those) never keep one.
+	if state.slide.Magnitude > 0 and not (DuelModes[state.mode] and not (state.legMissing[1] or state.legMissing[2])) then
+		state.slide = ZERO
+	end
 	if state.mode == "Upright" or state.mode == "Stumble" then
 		self.recoverRequested = false
 		if state.legMissing[1] or state.legMissing[2] then

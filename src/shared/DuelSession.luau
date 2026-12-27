@@ -364,7 +364,7 @@ end
 local function applyInterrupt(self: Session, event: DuelItems.ImpactEvent)
 	local rule = Tuning.Interrupt
 	local victim = if event.target ~= 0 then self.slots[event.target] else nil
-	if victim == nil or event.region == nil or event.speed < rule.MinSpeed then
+	if victim == nil or event.item ~= rule.Item or event.region == nil or event.speed < rule.MinSpeed then
 		return false
 	end
 	if not table.find(rule.Regions, event.region) then
@@ -392,13 +392,13 @@ end
 -- physics, never from here. The target's swing and items are untouched (no disarm) and it gets a correction so its
 -- prediction adopts the push. Each record is stepped once, so a resent bit cannot shove twice.
 local function resolveShove(self: Session, attacker: Fighter, state: Controller.State, record: DuelNet.Tick)
-	attacker.shoves = (attacker.shoves + 1) % 256
 	local rule = Tuning.Shove
 	local upright = state.mode == "Upright"
 	if not DuelEdges.startsShove(attacker.shove, record, upright, attacker.swing:busy(), attacker.hand.mode) then
-		attacker.shoveResult = 4
+		attacker.shoveResult = 4 -- refused: no timers start and the counter does not move (a mashed bit cannot spam the cue)
 		return
 	end
+	attacker.shoves = (attacker.shoves + 1) % 256 -- a shove that started: the counter clients cue on
 	local aim = DuelNet.aimOf(record)
 	local best: Fighter? = nil
 	local bestDistance = math.huge

@@ -148,7 +148,7 @@ function DuelClient.run(script: LuaSourceContainer)
 	local fixed = FixedStep.new()
 	local cameraRig = CameraRig.new(Tuning.Arena.SpawnFacing, Tuning.Camera.Duel)
 	cameraRig:setWorld(world)
-	local debugView = DebugView.new()
+	local debugView = DebugView.new(true)
 	local throwView = ThrowView.new()
 	local pickupView = PickupView.new()
 	-- A display-only mirror of the item pool: its items' status, position and axes are overwritten each frame from the
@@ -294,6 +294,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		reconciledFrom = nil
 		handDirty = false
 		ownInterrupts, ownInterrupted = nil, false
+		interruptLine, shoveLine = "", ""
 		Shove.reset(shove)
 		pendingShove, ownShoveStarted = false, false
 		shoveSeen[0] = nil
@@ -958,6 +959,7 @@ function DuelClient.run(script: LuaSourceContainer)
 						oppSwings[slot] = nil
 						interruptSeen[slot] = nil
 						shoveSeen[slot] = nil
+						interruptLine, shoveLine = "", ""
 						if oppCues[slot] then
 							StrikeView.clearCue(oppCues[slot])
 						end
@@ -1146,7 +1148,16 @@ function DuelClient.run(script: LuaSourceContainer)
 			pickupTarget = nil
 		end
 		local ownView: RobotView.RobotView? = if mySlot then views[mySlot :: number] else nil
-		touch:setContext(state ~= nil and state.mode == "Fallen" and state.destroyed == nil, pickupTarget ~= nil, shove.cooldown <= 1e-9)
+		touch:setContext(
+			state ~= nil and state.mode == "Fallen" and state.destroyed == nil,
+			pickupTarget ~= nil,
+			state ~= nil
+				and onFeetMode(state.mode)
+				and shove.cooldown <= 1e-9
+				and swing.phase == "Idle"
+				and hand.mode == "Idle"
+				and not pendingThrow
+		)
 		pickupView:update(mirror, if ownView then ownView:getGrip(gripName(injury)) else CFrame.new(), pickupTarget, false, nil, heldPoses)
 
 		-- HUD: the crosshair, the meter and the throw preview from the predicted hand (the server's hand plus this client's
