@@ -505,13 +505,13 @@ function DuelClient.run(script: LuaSourceContainer)
 				cancelPending = true
 				return
 			end
-			if swing.phase == "Held" then
+			local outcome = DuelEdges.throwPrepPress(swing.phase, pendingPrimaryUp)
+			if outcome == "feint" then
 				-- Phase 7: before the release the preparation can be taken back. The press only cancels (no charge starts).
 				pendingFeint = true
 				handNotice = "cut cancelled"
 				return
-			end
-			if swing:busy() then
+			elseif outcome == "committed" or outcome == "busy" then
 				handNotice = "throw blocked: cut committed"
 				return
 			end
@@ -531,7 +531,9 @@ function DuelClient.run(script: LuaSourceContainer)
 		end,
 		-- Left button up: a tap lets the quick cut go, a hold the committed cut (the server decides from the held time).
 		onThrowReleased = function()
-			pendingPrimaryUp = true
+			if DuelEdges.acceptsPrimaryUp(pendingFeint) then
+				pendingPrimaryUp = true
+			end
 		end,
 	}
 	local input = Input.new(handlers, nil)

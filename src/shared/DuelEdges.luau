@@ -12,8 +12,10 @@
 -- Phase 7: the release (Held -> Windup) is the commitment point. Before it, the swing cancel (a focus loss or a cursor
 -- freed, or the deliberate `pendingFeint`: Throw Prep pressed while Attack is held) calls the preparation off (Swing.feint,
 -- a short lowering, no contact). After it nothing cancels the cut: build() sends no swing cancel and stepFighter and the
--- server ignore the bit outside Held. In one record the order is begin, release, cancel, so a release together with a
--- feint lets the cut go.
+-- server ignore the bit outside Held. The client resolves the order of a release and a feint at callback time through
+-- throwPrepPress and acceptsPrimaryUp: a release first commits the cut (the later feint is refused), and a feint first
+-- consumes the release (no primary-up is queued). A record therefore never carries both from the client. A crafted record
+-- with both still commits, because the server order is begin, release, cancel.
 
 local Tuning = require(script.Parent.Tuning)
 local Damage = require(script.Parent.Damage)
@@ -39,6 +41,25 @@ export type Input = {
 	pendingFeint: boolean?, -- Phase 7: Throw Prep pressed while the predicted swing is Held: call the preparation off
 	swingPhase: string?, -- the predicted swing's phase ("Idle" when nil)
 }
+
+-- What a Throw Prep press does at callback time, given the predicted swing phase and whether an Attack release is already
+-- queued for the next record. Held with no release queued is a feint; Held with a release queued means the release came
+-- first (the cut goes: no feint, no charge); any other non-Idle phase is busy; Idle (or nil) starts the charge.
+export type ThrowPrepOutcome = "feint" | "committed" | "busy" | "charge"
+function DuelEdges.throwPrepPress(phase: string?, pendingPrimaryUp: boolean): ThrowPrepOutcome
+	if phase == "Held" then
+		return if pendingPrimaryUp then "committed" else "feint"
+	elseif phase ~= nil and phase ~= "Idle" then
+		return "busy"
+	end
+	return "charge"
+end
+
+-- Whether an Attack release at callback time queues a primary-up edge: not when a feint is already queued (the cancel
+-- came first and consumes the release).
+function DuelEdges.acceptsPrimaryUp(pendingFeint: boolean): boolean
+	return not pendingFeint
+end
 
 -- Returns this record's actions (nil when it carries none) and the new cancelPending.
 -- A power cancel is two records: up while the hand charges, then down once it is set (which cancels the set power).

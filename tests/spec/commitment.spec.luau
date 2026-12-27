@@ -110,14 +110,32 @@ local function press(sim: Sim)
 	simStep(sim)
 end
 
--- What Duel.onPowerPressed does with the cut Held: a feint edge, no charge. The record then carries it.
-local function throwPrepPressed(sim: Sim)
+-- What Duel.onPowerPressed does (mouse RMB and touch POWER share it): the outcome is decided at callback time from the
+-- cut's phase and whether the Attack release is already queued. Returns the outcome.
+local function throwPrepPressed(sim: Sim): DuelEdges.ThrowPrepOutcome
 	sim.powerKeyDown = true
-	if sim.cut.phase == "Held" then
+	local outcome = DuelEdges.throwPrepPress(sim.cut.phase, sim.pendingPrimaryUp)
+	if outcome == "feint" then
 		sim.pendingFeint = true
-	elseif sim.cut.phase == "Idle" then
+	elseif outcome == "charge" then
 		sim.pendingDown = true
 	end
+	return outcome
+end
+
+-- What Duel.onThrowReleased does (mouse LMB up and touch CUT up): the release is dropped when a feint is already queued.
+local function primaryReleased(sim: Sim)
+	if DuelEdges.acceptsPrimaryUp(sim.pendingFeint) then
+		sim.pendingPrimaryUp = true
+	end
+end
+
+-- What Duel.focusReset does: every queued edge dropped, a pending cancel raised.
+local function focusLoss(sim: Sim)
+	sim.pendingDown, sim.pendingUp, sim.pendingThrow = false, false, false
+	sim.pendingPrimaryUp, sim.pendingFeint = false, false
+	sim.powerKeyDown = false
+	sim.cancelPending = true
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -126,7 +144,7 @@ T.test("commitment: a tap is the quick cut, a hold the committed one, with the b
 	press(tap)
 	simRun(tap, 4)
 	T.check(tap.cut.phase == "Held" and tap.cut.kind == nil, "undecided while the button is down under the threshold")
-	tap.pendingPrimaryUp = true
+	primaryReleased(tap)
 	simStep(tap)
 	T.check(tap.cut.phase == "Windup" and tap.cut.kind == "Quick", "released: the quick cut's windup")
 	local windup = stepsIn(tap, "Windup", 100)
@@ -142,7 +160,7 @@ T.test("commitment: a tap is the quick cut, a hold the committed one, with the b
 	simRun(hold, steps(Tuning.Swing.HoldThreshold) + 2)
 	T.check(hold.cut.kind == "Committed" and hold.cut.phase == "Held", "held past the threshold: committed, still preparing")
 	simRun(hold, steps(COMMITTED.Windup)) -- the draw completes
-	hold.pendingPrimaryUp = true
+	primaryReleased(hold)
 	simStep(hold)
 	T.check(hold.cut.phase == "Windup" or hold.cut.phase == "Active", "released after the full draw: the cut goes at once")
 	local drawn = stepsIn(hold, "Windup", 100)
@@ -188,7 +206,7 @@ T.test("commitment: after the release nothing cancels the cut; it runs its norma
 		local sim = newSim()
 		press(sim)
 		simRun(sim, 3)
-		sim.pendingPrimaryUp = true
+		primaryReleased(sim)
 		simStep(sim)
 		T.check(sim.cut.phase == "Windup", how .. ": committed (released)")
 		if how == "feint press" then
@@ -212,7 +230,7 @@ T.test("commitment: after the release nothing cancels the cut; it runs its norma
 	-- A crafted bit while Active.
 	local sim = newSim()
 	press(sim)
-	sim.pendingPrimaryUp = true
+	primaryReleased(sim)
 	simStep(sim)
 	stepsIn(sim, "Windup", 100)
 	T.check(sim.cut.phase == "Active", "setup: Active")
@@ -225,13 +243,184 @@ T.test("commitment: a release and a feint in one record let the cut go", functio
 	local sim = newSim()
 	press(sim)
 	simRun(sim, 3)
-	sim.pendingPrimaryUp = true
-	throwPrepPressed(sim)
+	primaryReleased(sim)
+	local outcome = throwPrepPressed(sim)
+	T.check(outcome == "committed", "the press after a queued release is a committed press, not a feint: " .. outcome)
 	local record = simStep(sim)
-	T.check(DuelNet.primaryUp(record) and DuelNet.swingCancel(record), "both bits are in the record")
-	T.check(sim.cut.phase == "Windup" and sim.cut.kind == "Quick", "begin, release, then the cancel: the release wins")
+	T.check(DuelNet.primaryUp(record) and not DuelNet.swingCancel(record), "the record carries the release only")
+	T.check(sim.cut.phase == "Windup" and sim.cut.kind == "Quick", "begin, release, then the press: the release wins")
 	stepsIn(sim, "Windup", 100)
 	T.check(sim.cut.phase == "Active" and sim.cut.swings == 1, "the cut goes")
+	-- A crafted record with both bits (never sent by this client) is still processed release first: the cut goes.
+	local crafted = newSim()
+	press(crafted)
+	simRun(crafted, 3)
+	local both = DuelNet.quantize(NONE, false, NORTH, 0.2, false, { primaryUp = true, swingCancel = true })
+	DuelEdges.stepFighter(crafted.hand, crafted.cut, { tick = both, dt = STEP, onFeet = true, waist = WAIST })
+	T.check(crafted.cut.phase == "Windup" and crafted.cut.feints == 0, "a crafted record with both bits commits the cut")
+end)
+
+T.test("commitment: DuelEdges.throwPrepPress and acceptsPrimaryUp decide every outcome", function()
+	T.check(DuelEdges.throwPrepPress("Held", false) == "feint", "Held, no release queued: a feint")
+	T.check(DuelEdges.throwPrepPress("Held", true) == "committed", "Held, release queued first: committed")
+	for _, phase in { "Windup", "Active", "Recovery" } do
+		T.check(DuelEdges.throwPrepPress(phase, false) == "busy", phase .. ": busy")
+		T.check(DuelEdges.throwPrepPress(phase, true) == "busy", phase .. " with a queued release: busy")
+	end
+	T.check(DuelEdges.throwPrepPress("Idle", false) == "charge", "Idle: a charge")
+	T.check(DuelEdges.throwPrepPress("Idle", true) == "charge", "Idle with a stale release: a charge")
+	T.check(DuelEdges.throwPrepPress(nil, false) == "charge", "no cut: a charge")
+	T.check(DuelEdges.acceptsPrimaryUp(false), "a release is accepted with no feint queued")
+	T.check(not DuelEdges.acceptsPrimaryUp(true), "a release is dropped when a feint is already queued")
+end)
+
+T.test("commitment: feint then release in one frame is a feint, for a tap and for a committed draw", function()
+	for _, mode in { "tap", "committed draw" } do
+		local sim = newSim()
+		press(sim)
+		simRun(sim, if mode == "tap" then 4 else steps(Tuning.Swing.HoldThreshold) + 10)
+		T.check(sim.cut.phase == "Held", mode .. ": setup")
+		-- Both callbacks before the next fixed step: the feint first, the Attack release after it.
+		T.check(throwPrepPressed(sim) == "feint", mode .. ": the press is a feint")
+		primaryReleased(sim)
+		T.check(not sim.pendingPrimaryUp and sim.pendingFeint, mode .. ": only the feint is queued")
+		local record = simStep(sim)
+		T.check(DuelNet.swingCancel(record) and not DuelNet.primaryUp(record), mode .. ": the record is a cancel with no release")
+		T.check(not DuelNet.powerDown(record) and sim.hand.mode == "Idle", mode .. ": no charge")
+		T.check(sim.cut.phase == "Recovery" and not sim.cut.locked, mode .. ": the lowering recovery")
+		T.check(sim.cut.swings == 0 and sim.cut.hits == 0 and sim.cut.feints == 1, mode .. ": no swing counted, no contact")
+		local sawCut = false
+		local lowering = 0
+		while sim.cut.phase ~= "Idle" and lowering < 200 do
+			simStep(sim)
+			lowering += 1
+			if sim.cut.phase == "Windup" or sim.cut.phase == "Active" then
+				sawCut = true
+			end
+		end
+		T.check(not sawCut and sim.cut.swings == 0, mode .. ": never entered Windup or Active")
+		T.check(near((lowering + 1) * STEP, Tuning.Swing.FeintRecovery, 0.03), mode .. ": free after the lowering " .. lowering * STEP)
+		T.check(sim.hand.mode == "Idle" and sim.cut.phase == "Idle", mode .. ": free and idle")
+	end
+end)
+
+T.test("commitment: release then feint in one frame commits the cut, with no feint and no charge", function()
+	for _, mode in { "tap", "committed draw" } do
+		local sim = newSim()
+		press(sim)
+		simRun(sim, if mode == "tap" then 4 else steps(Tuning.Swing.HoldThreshold) + 10)
+		primaryReleased(sim)
+		T.check(throwPrepPressed(sim) == "committed", mode .. ": the press arrives after the release")
+		T.check(not sim.pendingFeint and sim.pendingPrimaryUp, mode .. ": only the release is queued")
+		local record = simStep(sim)
+		T.check(DuelNet.primaryUp(record) and not DuelNet.swingCancel(record), mode .. ": a release record")
+		T.check(sim.cut.phase == "Windup" or sim.cut.phase == "Active", mode .. ": committed: " .. sim.cut.phase)
+		T.check(sim.cut.feints == 0 and sim.hand.mode == "Idle" and not DuelNet.powerDown(record), mode .. ": no feint, no charge")
+		stepsIn(sim, "Windup", 100)
+		stepsIn(sim, "Active", 100)
+		T.check(sim.cut.swings == 1 and sim.cut.phase == "Recovery" and sim.cut.locked, mode .. ": the cut ran into its recovery")
+	end
+end)
+
+T.test("commitment: the same two orders across ticks resolve by which came first", function()
+	for _, mode in { "tap", "committed draw" } do
+		-- Feint, a step, then the release.
+		local feint = newSim()
+		press(feint)
+		simRun(feint, if mode == "tap" then 4 else steps(Tuning.Swing.HoldThreshold) + 10)
+		T.check(throwPrepPressed(feint) == "feint", mode .. ": feint first")
+		simStep(feint)
+		T.check(feint.cut.phase == "Recovery" and not feint.cut.locked, mode .. ": feinted")
+		primaryReleased(feint)
+		local late = simStep(feint)
+		T.check(not DuelNet.swingCancel(late), mode .. ": nothing to cancel any more")
+		T.check(
+			feint.cut.swings == 0 and feint.cut.phase ~= "Windup" and feint.cut.phase ~= "Active",
+			mode .. ": the late release starts no cut"
+		)
+		simRun(feint, steps(Tuning.Swing.FeintRecovery) + 4)
+		T.check(feint.cut.phase == "Idle" and feint.cut.swings == 0 and feint.hand.mode == "Idle", mode .. ": free, nothing cut")
+
+		-- Release, a step, then the press.
+		local release = newSim()
+		press(release)
+		simRun(release, if mode == "tap" then 4 else steps(Tuning.Swing.HoldThreshold) + 10)
+		primaryReleased(release)
+		simStep(release)
+		T.check(release.cut.phase == "Windup" or release.cut.phase == "Active", mode .. ": released: committed")
+		T.check(throwPrepPressed(release) == "busy", mode .. ": the later press is busy")
+		local after = simStep(release)
+		T.check(not DuelNet.swingCancel(after) and not DuelNet.powerDown(after), mode .. ": the busy press sends nothing")
+		stepsIn(release, "Windup", 100)
+		stepsIn(release, "Active", 100)
+		T.check(
+			release.cut.swings == 1 and release.cut.feints == 0 and release.hand.mode == "Idle",
+			mode .. ": one cut, no feint, no charge"
+		)
+	end
+end)
+
+T.test("commitment: touch cancellation and focus loss never let a cut go", function()
+	-- Touch POWER and CUT call the same handlers: a touch cancel is the same feint, in either order.
+	local touch = newSim()
+	press(touch)
+	simRun(touch, 4)
+	throwPrepPressed(touch) -- POWER down
+	primaryReleased(touch) -- CUT finger lifts in the same frame
+	touch.pendingUp, touch.powerKeyDown = true, false -- POWER lifts too
+	simStep(touch)
+	T.check(touch.cut.phase == "Recovery" and not touch.cut.locked and touch.cut.swings == 0, "touch: the feint stands")
+	simRun(touch, steps(Tuning.Swing.FeintRecovery) + 4)
+	T.check(touch.cut.phase == "Idle" and touch.hand.mode == "Idle" and touch.cut.swings == 0, "touch: free, nothing cut or charged")
+
+	-- Focus loss while Held, nothing queued: a feint through the cancel path.
+	local lost = newSim()
+	press(lost)
+	simRun(lost, 4)
+	focusLoss(lost)
+	local record = simStep(lost)
+	T.check(DuelNet.swingCancel(record) and not DuelNet.primaryUp(record), "focus loss: a cancel record")
+	T.check(lost.cut.phase == "Recovery" and not lost.cut.locked and lost.cut.swings == 0, "focus loss: feinted")
+
+	-- A queued feint, then focus loss: still no cut.
+	local queued = newSim()
+	press(queued)
+	simRun(queued, 4)
+	throwPrepPressed(queued)
+	focusLoss(queued)
+	local queuedRecord = simStep(queued)
+	T.check(DuelNet.swingCancel(queuedRecord) and not DuelNet.primaryUp(queuedRecord), "feint then focus loss: a cancel record")
+	T.check(queued.cut.swings == 0 and queued.cut.phase == "Recovery" and not queued.cut.locked, "feint then focus loss: no cut")
+
+	-- Touch fingers follow the reset with their releases: the release is dropped by the pending cancel.
+	local follow = newSim()
+	press(follow)
+	simRun(follow, 4)
+	focusLoss(follow)
+	primaryReleased(follow)
+	local followRecord = simStep(follow)
+	T.check(not DuelNet.primaryUp(followRecord) and follow.cut.swings == 0 and follow.cut.phase == "Recovery", "reset then release: no cut")
+end)
+
+T.test("commitment: after a feint-first feint, a set-power throw still takes priority", function()
+	local sim = newSim()
+	press(sim)
+	simRun(sim, 4)
+	throwPrepPressed(sim)
+	primaryReleased(sim)
+	simStep(sim)
+	T.check(sim.cut.phase == "Recovery" and not sim.cut.locked, "setup: feinted")
+	sim.pendingUp, sim.powerKeyDown = true, false -- the key comes up
+	simRun(sim, steps(Tuning.Swing.FeintRecovery) + 4)
+	T.check(sim.cut.phase == "Idle" and sim.hand.mode == "Idle", "free after the lowering")
+	T.check(throwPrepPressed(sim) == "charge", "Throw Prep with the cut Idle charges")
+	simStep(sim)
+	T.check(sim.hand.mode == "Charging", "charging")
+	sim.pendingUp, sim.powerKeyDown = true, false
+	simStep(sim)
+	T.check(sim.hand.mode == "Set", "the power is set")
+	press(sim)
+	T.check(sim.hand.held == 0 and sim.cut.swings == 0 and sim.cut.phase == "Idle", "the click threw the sword; no cut began")
 end)
 
 T.test("commitment: recovery drops presses, does not buffer them, and the next legal action starts only when Idle", function()
@@ -239,7 +428,7 @@ T.test("commitment: recovery drops presses, does not buffer them, and the next l
 		local sim = newSim()
 		press(sim)
 		if how == "cut" then
-			sim.pendingPrimaryUp = true
+			primaryReleased(sim)
 			simStep(sim)
 			stepsIn(sim, "Windup", 100)
 			stepsIn(sim, "Active", 100)
@@ -551,7 +740,7 @@ T.test("commitment: the server and the client prediction agree through a feint a
 				simRun(sim, steps(Tuning.Swing.FeintRecovery) + 4)
 				press(sim)
 				simRun(sim, 5)
-				sim.pendingPrimaryUp = true
+				primaryReleased(sim)
 				simRun(sim, 120)
 			end,
 		},
@@ -560,7 +749,7 @@ T.test("commitment: the server and the client prediction agree through a feint a
 			run = function(sim: Sim)
 				press(sim)
 				simRun(sim, steps(Tuning.Swing.HoldThreshold) + 20)
-				sim.pendingPrimaryUp = true
+				primaryReleased(sim)
 				simStep(sim)
 				throwPrepPressed(sim)
 				simRun(sim, 160)
@@ -596,6 +785,61 @@ T.test("commitment: the server and the client prediction agree through a feint a
 end)
 
 -- ---------------------------------------------------------------------------------------------------------
+T.test("commitment: the server feints on a feint-first record alone, delayed or duplicated, and a both-bits record commits", function()
+	-- The client's record for feint-then-release in one frame: a cancel alone (the release was dropped client side).
+	local sim = newSim()
+	press(sim)
+	simRun(sim, 4)
+	throwPrepPressed(sim)
+	primaryReleased(sim)
+	local feintRecord = simStep(sim)
+	T.check(DuelNet.swingCancel(feintRecord) and not DuelNet.primaryUp(feintRecord), "setup: the client's record is a cancel only")
+
+	local function scenario(extra: ((Rig) -> ())?, delay: boolean?): Rig
+		local rig = newRig(3.5)
+		local a = rig.pilots[1]
+		plan(a, 20, { throw = true })
+		plan(a, 24, { swingCancel = true })
+		for index = 1, 50 do
+			a.paused = delay == true and index >= 8 and index < 20
+			frame(rig, extra)
+		end
+		return rig
+	end
+	for _, case in
+		{
+			{ name = "clean", extra = nil, delay = false },
+			{
+				name = "duplicated",
+				extra = function(rig: Rig)
+					local a = rig.pilots[1]
+					if a.seq > 0 then
+						local first = math.max(1, a.seq - 22)
+						send(rig, a, first, a.seq - first + 1)
+					end
+				end,
+				delay = false,
+			},
+			{ name = "delayed", extra = nil, delay = true },
+		}
+	do
+		local rig = scenario(case.extra :: any, case.delay)
+		local f = fighter(rig, 1)
+		T.check(#rig.session.hits == 0 and f.swing.swings == 0, case.name .. ": the server cut nothing and made no contact")
+		T.check(f.swing.feints == sim.cut.feints and f.swing.feints == 1, case.name .. ": one feint, as predicted")
+		T.check(f.swing.phase == "Idle" and f.hand.mode == "Idle", case.name .. ": free and uncharged")
+	end
+
+	-- A crafted record with both bits: the server still commits (the late cancel is ignored).
+	local both = newRig(3.5)
+	local a = both.pilots[1]
+	plan(a, 20, { throw = true })
+	plan(a, 24, { primaryUp = true, swingCancel = true })
+	run(both, 50)
+	local f = fighter(both, 1)
+	T.check(f.swing.swings == 1 and f.swing.feints == 0 and #hitsOn(both, 1) == 1, "both bits in one record: the cut goes and hits")
+end)
+
 T.test("commitment: the cue words name the cancel control before the commitment point and the opening after it", function()
 	local function own(phase: string, kind: string?, locked: boolean, touch: boolean, ready: boolean?): string
 		return SwingCue.own({ phase = phase, kind = kind, locked = locked }, touch, ready).word
