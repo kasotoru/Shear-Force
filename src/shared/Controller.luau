@@ -129,6 +129,7 @@ export type State = {
 	tiltRate: Vector3, -- rad/s
 	balance: BalanceInfo,
 	accel: Vector3, -- low-passed planar acceleration (studs/s^2) the gait reads
+	slide: Vector3, -- Phase 11: a shove's planar slide velocity (studs/s), decaying at Tuning.Shove.SlideDecay; carries the body and its planted soles
 	push: Vector3, -- the planar acceleration Locomotion applied this tick (exact, for predicting where the hips go)
 	demand: Vector3, -- low-passed acceleration the feet are making the body do; the feet brace against it
 	crouch: number, -- studs the pelvis is dropped so the legs reach their feet (the stance frame the view draws)
@@ -255,6 +256,7 @@ local function standingState(world: World.World, position: Vector3, facing: Vect
 		},
 		accel = ZERO,
 		demand = ZERO,
+		slide = ZERO,
 		push = ZERO,
 		walls = {},
 		crouch = 0,
@@ -340,6 +342,26 @@ end
 
 function Controller.feedRagdoll(self: Controller, position: Vector3, speed: number)
 	self.ragdollSample = { position = position, speed = speed }
+end
+
+-- Pass 4 Phase 11: an external shove along the planar direction `dir`. The torso is kicked (rad/s) and the body slides
+-- along the push (`speed` studs/s, dying at Tuning.Shove.SlideDecay, so about speed / SlideDecay studs in all; braking
+-- would cancel a plain velocity kick within a few frames, see Tuning.Shove); nothing is scripted after that: the stumble and any fall come from the balance
+-- physics, and the disruption it logs names the event so the stumble rules accept it. Only a body on its feet.
+function Controller.shove(self: Controller, dir: Vector3, kick: number, speed: number): boolean
+	local state = self.state
+	if state.mode ~= "Upright" and state.mode ~= "Stumble" then
+		return false
+	end
+	local push = planar(dir)
+	if push.Magnitude < 1e-6 then
+		return false
+	end
+	push = push.Unit
+	state.tiltRate += push * kick
+	state.slide += push * speed
+	disrupt(state, "shove", string.format("shoved: kick %.2f rad/s", kick))
+	return true
 end
 
 -- Space: ask to stand up. Only honoured while Fallen and down long enough; otherwise ignored with a notice.
@@ -1326,8 +1348,23 @@ local function stepOnFeet(self: Controller, input: Input, dt: number)
 	local bankTarget = math.clamp(state.turnRate * speed * Movement.BankPerTurnSpeed, -Movement.BankMax, Movement.BankMax)
 	state.bank += (bankTarget - state.bank) * (1 - math.exp(-Movement.BankSharpness * dt))
 
+	-- A shove's slide (Controller.shove) carries the body and its planted soles together, so it moves the whole stance
+	-- without tipping the torso over its own feet and without counting as running speed (the gait and the stumble rules
+	-- read `velocity`, not this). It dies away exponentially.
+	local slide = state.slide
+	if slide.Magnitude > 1e-3 then
+		local carry = slide * dt
+		for _, foot in state.feet do
+			if foot.state == "Planted" then
+				foot.position += carry
+			end
+		end
+		state.slide = slide * math.exp(-Tuning.Shove.SlideDecay * dt)
+	elseif slide.Magnitude > 0 then
+		state.slide = ZERO
+	end
 	-- Integrate and collide the upright body.
-	local nextPosition = state.position + state.velocity * dt
+	local nextPosition = state.position + (state.velocity + slide) * dt
 	local corrected, normal, touched =
 		self.world:pushOut(nextPosition, Rig.BodyRadius, state.position.Y + Rig.BodyClearance, state.position.Y + Rig.BodyHeight)
 	for index = #state.walls, 1, -1 do

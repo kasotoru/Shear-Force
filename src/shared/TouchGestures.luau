@@ -65,7 +65,7 @@ function TouchGestures.new(layout: Layout): Gestures
 	return setmetatable({
 		layout = layout,
 		fingers = {},
-		enabled = { Attack = true, ThrowPrep = true, Interact = true, Recover = true, Shove = false },
+		enabled = { Attack = true, ThrowPrep = true, Interact = true, Recover = true, Shove = true },
 		heldBy = {},
 		stickId = nil,
 		stickOrigin = { 0, 0 },

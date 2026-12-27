@@ -81,6 +81,8 @@ local Controller = require(script.Parent.Controller)
 local DuelNet = require(script.Parent.DuelNet)
 local DuelItems = require(script.Parent.DuelItems)
 local Swing = require(script.Parent.Swing)
+local Shove = require(script.Parent.Shove)
+local DuelEdges = require(script.Parent.DuelEdges)
 local Strike = require(script.Parent.Strike)
 local Posture = require(script.Parent.Posture)
 local FighterBody = require(script.Parent.FighterBody)
@@ -187,6 +189,13 @@ export type Fighter = {
 	rebased: boolean, -- the last correction renumbered the client from correctionSeq + 1
 	holding: boolean, -- after a rebase: nothing is stepped until the client's first packet of `generation`
 	needsCorrection: boolean,
+	shove: Shove.Shove, -- Phase 10: this fighter's shove timers (stepped with its records, identical to the owner's prediction)
+	shoves: number, -- shove records this fighter made (the pose's counter)
+	shoved: number, -- shoves that took effect on it
+	shoveResult: number, -- its newest shove: 0 none, 1 hit, 2 blocked, 3 out of range or facing, 4 refused (DuelNet.PoseShove)
+	shoveImmuneUntil: number, -- session time until which another shove on it counts at Tuning.Shove.RepeatScale
+	interruptUntil: number, -- Phase 9: session time before which a rock impact cannot interrupt this fighter's swing again
+	lastInterruptKey: string, -- the item impact ("item:serial") that last interrupted it: a repeated delivery does nothing
 	lastCorrection: number,
 	stale: boolean,
 	hand: DuelItems.Hand, -- what the fighter holds and its throw charge (empty at a new assignment)
@@ -347,6 +356,111 @@ local function covered(targets: { { slot: number, fighter: Fighter } }, t: numbe
 end
 
 -- Sync the fighter's swing and throw to its injuries (arm, leg and destroyed limits).
+-- Phase 9: a rock (or any item) that strikes a fighter breaks a sword preparation still Held. Server-only: a crate or wall
+-- impact has target 0 (the flight stops there), a flight strikes a fighter once, and the key makes a repeated delivery
+-- of the same impact a no-op. The swing's own phase decides the rest (Idle, a cut after its release and a grip or injury
+-- cancel are all untouched). The owner learns it through the pose's Swing state (interrupts, interrupted), which its
+-- client restores before replaying its later records; no correction is needed, the position does not change.
+local function applyInterrupt(self: Session, event: DuelItems.ImpactEvent)
+	local rule = Tuning.Interrupt
+	local victim = if event.target ~= 0 then self.slots[event.target] else nil
+	if victim == nil or event.region == nil or event.speed < rule.MinSpeed then
+		return false
+	end
+	if not table.find(rule.Regions, event.region) then
+		return false
+	end
+	local key = event.item .. ":" .. event.serial
+	if key == victim.lastInterruptKey or self.time < victim.interruptUntil then
+		return false
+	end
+	if not victim.swing:interrupt() then
+		return false
+	end
+	victim.lastInterruptKey = key
+	victim.interruptUntil = self.time + rule.Immunity
+	victim.bodyBoxes = nil
+	return true
+end
+
+-- Phase 10-11: one shove record. The attacker's own rules first (Shove.tryStart through DuelEdges.startsShove: upright, no
+-- cut or pending throw, off cooldown; the same call the owner's prediction makes), then the server's alone: the nearest
+-- opponent within Reach (planar) and MaxDy, inside the facing cone of the record's aim, with nothing in the arena on a
+-- low ray between them (the crate), standing (Upright or Stumble, not destroyed; Fallen and GettingUp are immune so
+-- dropped gear stays contestable). The kick goes through Controller.shove: a stable target steps, a sideways or already
+-- stumbling one is easier to unbalance, a repeat within Immunity counts at RepeatScale; falls come from the balance
+-- physics, never from here. The target's swing and items are untouched (no disarm) and it gets a correction so its
+-- prediction adopts the push. Each record is stepped once, so a resent bit cannot shove twice.
+local function resolveShove(self: Session, attacker: Fighter, state: Controller.State, record: DuelNet.Tick)
+	attacker.shoves = (attacker.shoves + 1) % 256
+	local rule = Tuning.Shove
+	local upright = state.mode == "Upright"
+	if not DuelEdges.startsShove(attacker.shove, record, upright, attacker.swing:busy(), attacker.hand.mode) then
+		attacker.shoveResult = 4
+		return
+	end
+	local aim = DuelNet.aimOf(record)
+	local best: Fighter? = nil
+	local bestDistance = math.huge
+	local result = 3
+	for slot, other in self.slots do
+		if slot == attacker.slot then
+			continue
+		end
+		local theirs = other.controller:getState()
+		local offset = planar(theirs.position - state.position)
+		local distance = offset.Magnitude
+		if distance > rule.Reach or math.abs(theirs.position.Y - state.position.Y) > rule.MaxDy then
+			continue
+		end
+		if distance > 1e-6 and offset.Unit:Dot(planar(aim).Unit) < rule.ConeCos then
+			continue
+		end
+		-- In reach and facing: cover next, then stance.
+		local floor = self.world:groundAt(state.position.X, state.position.Z, state.position.Y + 0.5) or 0
+		local low = Vector3.new(0, floor + rule.CoverHeight, 0)
+		local blocked = self.world:sweep(
+			Vector3.new(state.position.X, 0, state.position.Z) + low,
+			Vector3.new(theirs.position.X, 0, theirs.position.Z) + low,
+			0
+		)
+		if blocked ~= nil then
+			result = 2
+			continue
+		end
+		if (theirs.mode ~= "Upright" and theirs.mode ~= "Stumble") or other.destroyedAt ~= nil then
+			if result ~= 2 then
+				result = 4
+			end
+			continue
+		end
+		if distance < bestDistance then
+			best, bestDistance = other, distance
+		end
+	end
+	if best == nil then
+		-- 3 (nobody in reach and facing) is the default; cover and stance outrank it only when something was there.
+		attacker.shoveResult = result
+		return
+	end
+	local target = best :: Fighter
+	local theirs = target.controller:getState()
+	local push = planar(theirs.position - state.position)
+	push = if push.Magnitude > 1e-6 then push.Unit else planar(aim).Unit
+	local across = (theirs.velocity - push * theirs.velocity:Dot(push)).Magnitude
+	local repeated = self.time < target.shoveImmuneUntil
+	local kick, speed = Shove.kick(across, theirs.stumbleBlend, repeated)
+	if target.controller:shove(push, kick, speed) then
+		attacker.shoveResult = 1
+		target.shoved = (target.shoved + 1) % 256
+		target.shoveImmuneUntil = self.time + rule.Immunity
+		target.needsCorrection = true
+		target.bodyBoxes = nil
+	else
+		attacker.shoveResult = 4
+	end
+end
+
 local function syncLimits(fighter: Fighter)
 	local injury = fighter.injury
 	fighter.swing:setLimits(injury:gripSide() or 1, injury:canCommit(), injury:canSwing())
@@ -701,6 +815,13 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		rebased = true,
 		holding = false,
 		needsCorrection = false,
+		shove = Shove.new(),
+		shoves = 0,
+		shoved = 0,
+		shoveResult = 0,
+		shoveImmuneUntil = -math.huge,
+		interruptUntil = -math.huge,
+		lastInterruptKey = "",
 		lastCorrection = -math.huge,
 		stale = false,
 		hand = DuelItems.newHand(),
@@ -1042,7 +1163,10 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 	if entry.hold then
 		fighter.hold = entry.hold
 	end
-	DuelNet.apply(fighter.controller, record, STEP)
+	-- The shove's recovery slows this step's movement (the timers as the last step left them), then the timers advance:
+	-- the owner's prediction applies its record the same way and DuelEdges.stepFighter steps its Shove.
+	DuelNet.apply(fighter.controller, record, STEP, Shove.moveScale(fighter.shove))
+	Shove.step(fighter.shove, STEP)
 	fighter.stepped += 1
 	fighter.bodyBoxes = nil
 	local state = fighter.controller:getState()
@@ -1059,7 +1183,7 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 		fighter.hold,
 		STEP,
 		entry.throwHold,
-		swing:busy(),
+		swing:busy() or Shove.busy(fighter.shove),
 		fighter.throwCap,
 		fighter.injury:canPickUp()
 	)
@@ -1073,7 +1197,14 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 	swing:setAim(DuelNet.aimOf(record), DuelNet.pitchOf(record))
 	-- A pending throw has priority over a cut: the left press starts a swing only with no throw pending before or after
 	-- this record's power edges, and none thrown by it.
-	if DuelNet.primaryDown(record) and onFeet and not pendingBefore and hand.mode == "Idle" and event ~= "thrown" then
+	if
+		DuelNet.primaryDown(record)
+		and onFeet
+		and not pendingBefore
+		and hand.mode == "Idle"
+		and event ~= "thrown"
+		and not Shove.busy(fighter.shove)
+	then
 		swing:begin(item)
 	end
 	if DuelNet.primaryUp(record) then
@@ -1088,6 +1219,9 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 		end
 	elseif entry.stale and swing.phase == "Held" then
 		swing:cancel("input lost") -- the release may never come: a neutral step stands in for a missing record
+	end
+	if DuelNet.shoves(record) then
+		resolveShove(self, fighter, state, record)
 	end
 	local angle = Swing.advance(swing, STEP, heldId, onFeet)
 	if swing.phase == "Active" and #fighter.pending > 0 and fighter.pending[1].swing ~= swing.swings then
@@ -1251,6 +1385,7 @@ local function restoreIfDue(self: Session, fighter: Fighter)
 	fighter.injury = DuelInjury.new()
 	fighter.destroyedAt = nil
 	fighter.swing:cancel("restored")
+	Shove.reset(fighter.shove)
 	syncLimits(fighter)
 	Posture.reset(fighter.posture)
 	fighter.bodyBoxes = nil
@@ -1322,6 +1457,7 @@ function DuelSession.step(self: Session, dt: number)
 				end
 			)
 		do
+			applyInterrupt(self, event)
 			table.insert(self.impacts, {
 				item = event.item,
 				serial = event.serial,
@@ -1366,6 +1502,13 @@ function DuelSession.poseSources(self: Session): { DuelNet.PoseSource }
 				state = fighter.controller:getState(),
 				hand = DuelItems.copyHand(fighter.hand),
 				swing = fighter.swing:capture(),
+				shove = {
+					shoves = fighter.shoves,
+					shoved = fighter.shoved,
+					result = fighter.shoveResult,
+					cooldown = fighter.shove.cooldown,
+					recovery = fighter.shove.recovery,
+				},
 				lastHit = fighter.lastHit,
 				damage = fighter.injury:values(),
 			})

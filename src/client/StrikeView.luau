@@ -403,6 +403,7 @@ function StrikeView.updateCue(cue: CutCue, cut: Swing.Swing, pose: Swing.Pose?, 
 	input.phase, input.kind, input.pressTime, input.time = cut.phase, cut.kind, cut.pressTime, cut.time
 	input.drawElapsed, input.drawDuration = cut.draw.elapsed, cut.draw.duration
 	input.locked = cut.locked -- Phase 7: a Recovery that is not locked is a feint's (its own, shorter length)
+	input.interrupted = cut.interrupted -- Phase 9: ...or a rock interruption's (Tuning.Interrupt.Recovery)
 	local shape = DuelEdges.swingCue(input, cue.cue)
 	local style = DuelEdges.cueStyle(shape, cue.style)
 
@@ -460,7 +461,7 @@ function StrikeView.updateCue(cue: CutCue, cut: Swing.Swing, pose: Swing.Pose?, 
 	if style.preview > 0.01 and waist ~= nil then
 		local timing = Swing.timing((cut.kind or "Quick") :: Swing.Kind)
 		local from = cut:angleAndWeight()
-		local roll = timing.Roll
+		local roll = cut:roll() -- the plane the swing itself is on (it rolls over through a committed draw)
 		local previous: Vector3? = nil
 		local color = colorOf(style.color)
 		for index = 0, ARC_POINTS - 1 do

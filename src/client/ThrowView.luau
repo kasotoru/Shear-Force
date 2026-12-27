@@ -36,8 +36,6 @@ export type ThrowView = typeof(setmetatable(
 		heldText: string,
 		injuryLabel: TextLabel, -- Phase 4: the player's injuries, top centre
 		injuryText: string,
-		swingLabel: TextLabel, -- Pass 4 Phase 4: the cut word (SwingCue) above the crosshair, inside the Phase 6 centre box (260 px wide, -50..-26)
-		swingText: string,
 	},
 	ThrowView
 ))
@@ -150,19 +148,6 @@ function ThrowView.new(): ThrowView
 	injuryLabel.Visible = false
 	injuryLabel.Parent = hud
 
-	local swingLabel = Instance.new("TextLabel")
-	swingLabel.Name = "SwingState"
-	swingLabel.AnchorPoint = Vector2.new(0.5, 1)
-	swingLabel.Position = UDim2.new(0.5, 0, 0.5, -26)
-	swingLabel.Size = UDim2.fromOffset(260, 24)
-	swingLabel.BackgroundTransparency = 1
-	swingLabel.Font = Enum.Font.GothamBlack
-	swingLabel.TextSize = 18
-	swingLabel.TextStrokeTransparency = 0.25
-	swingLabel.Text = ""
-	swingLabel.Visible = false
-	swingLabel.Parent = hud
-
 	local meter = frame("Charge", UDim2.fromOffset(120, 8), Color3.new(0, 0, 0), hud)
 	meter.AnchorPoint = Vector2.new(0.5, 0)
 	meter.Position = UDim2.new(0.5, 0, 0.5, 26)
@@ -201,8 +186,6 @@ function ThrowView.new(): ThrowView
 		heldText = "",
 		injuryLabel = injuryLabel,
 		injuryText = "",
-		swingLabel = swingLabel,
-		swingText = "",
 	}, ThrowView)
 end
 
@@ -216,19 +199,6 @@ function ThrowView.setInjury(self: ThrowView, text: string, alert: boolean)
 	self.injuryLabel.Visible = text ~= ""
 	self.injuryLabel.TextSize = if alert then 26 else 18
 	self.injuryLabel.TextColor3 = if alert then Color3.fromRGB(255, 80, 70) else Color3.fromRGB(255, 200, 120)
-end
-
--- Pass 4 Phase 4/7: the cut word ("" hides it, so nothing shows while free): the own cut's, or the opponent's committed or
--- opening cue while the own fighter is free (SwingCue), tinted `color`.
-function ThrowView.setSwingState(self: ThrowView, word: string, color: Color3)
-	if word ~= self.swingText then
-		self.swingText = word
-		self.swingLabel.Text = word
-		self.swingLabel.Visible = word ~= ""
-	end
-	if word ~= "" then
-		self.swingLabel.TextColor3 = color
-	end
 end
 
 local function hide(part: BasePart)

@@ -191,6 +191,12 @@ for _, c in CASES do
 		end
 		local g = TouchGestures.new(L)
 		local r = L.buttons.Shove
-		T.check(#g:began(1, r.x + r.w / 2, r.y + r.h / 2) == 0, "the disabled Shove slot presses nothing")
+		local pressed = 0
+		for _, e in g:began(1, r.x + r.w / 2, r.y + r.h / 2) do
+			if e.kind == "press" and e.button == "Shove" then
+				pressed += 1
+			end
+		end
+		T.check(pressed == 1, "a touch on the Shove button presses Shove")
 	end)
 end

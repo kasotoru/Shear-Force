@@ -328,7 +328,7 @@ T.test("touch: unknown ids and a repeated began are ignored", function()
 	T.check(count(g:ended(1), "release", "Attack") == 1, "one release")
 end)
 
-T.test("touch: disabled Recover falls through to the zone; Shove is disabled by default", function()
+T.test("touch: disabled Recover falls through to the zone; Shove is enabled by default", function()
 	local g = TouchGestures.new(layout())
 	g:setEnabled("Recover", false)
 	T.check(#g:began(1, RECOVER[1], RECOVER[2]) == 0, "disabled Recover does not press")
@@ -336,9 +336,17 @@ T.test("touch: disabled Recover falls through to the zone; Shove is disabled by 
 	local dx = g:takeAimDelta()
 	T.check(near(dx, 25), "the touch fell through to the aim zone")
 	g:ended(1)
-	T.check(#g:began(2, SHOVE[1], SHOVE[2]) == 0, "Shove is reserved and disabled")
-	T.check(not g:held("Shove"), "Shove not held")
+	T.check(count(g:began(2, SHOVE[1], SHOVE[2]), "press", "Shove") == 1, "a touch on Shove presses Shove")
+	T.check(g:held("Shove"), "Shove held while down")
 	g:ended(2)
+	T.check(not g:held("Shove"), "Shove released")
+	-- A finger that began elsewhere and slides onto Shove presses nothing.
+	g:began(4, AIM[1], AIM[2])
+	T.check(
+		count(g:moved(4, SHOVE[1], SHOVE[2]), "press", "Shove") == 0 and not g:held("Shove"),
+		"a finger that began elsewhere does not press Shove"
+	)
+	g:ended(4)
 	g:setEnabled("Recover", true)
 	T.check(count(g:began(3, RECOVER[1], RECOVER[2]), "press", "Recover") == 1, "enabled Recover presses")
 	g:ended(3)

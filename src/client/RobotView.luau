@@ -62,6 +62,12 @@ export type RobotView = typeof(setmetatable(
 		flashLeft: number,
 		flashTotal: number,
 		flashBase: { [string]: Color3 },
+		-- Pass 4 Phase 9: the holding arm's recoil after a rock broke the preparation (RobotView.jolt), decaying over joltTotal.
+		joltLeft: number,
+		joltTotal: number,
+		-- Pass 4 Phase 10: the two-handed shove (RobotView.push), drawn over pushTotal seconds.
+		pushLeft: number,
+		pushTotal: number,
 	},
 	RobotView
 ))
@@ -414,6 +420,10 @@ function RobotView.new(key: string?): RobotView
 		flashLeft = 0,
 		flashTotal = 0.4,
 		flashBase = {},
+		joltLeft = 0,
+		joltTotal = 0.35,
+		pushLeft = 0,
+		pushTotal = 0.3,
 	}, RobotView)
 end
 
@@ -483,6 +493,19 @@ function RobotView.flashRegion(self: RobotView, region: string, color: Color3, s
 			self.flashBase[name] = part.Color
 		end
 	end
+end
+
+-- Pass 4 Phase 9: a rock knocked the sword arm: the holding arm (`side` -1 the left, else the right) recoils back and up
+-- with a short shake while its swing pose is drawn (the interrupted Recovery), and flashes pale. Decays over 0.35 s.
+function RobotView.jolt(self: RobotView, side: number)
+	self.joltLeft, self.joltTotal = 0.35, 0.35
+	self:flashRegion(if side < 0 then "LeftArm" else "RightArm", Color3.fromRGB(235, 245, 255), 0.35)
+end
+
+-- Pass 4 Phase 10: a shove. Both hands thrust forward from the shoulders and come back (a short push pose over 0.3 s). It
+-- is drawn over the carry pose, with or without an item in hand (the item stays in the hand and goes with it).
+function RobotView.push(self: RobotView)
+	self.pushLeft, self.pushTotal = 0.3, 0.3
 end
 
 -- Drop any active flash and restore the parts' own colours (a hidden or reassigned view never carries a tint).
@@ -820,9 +843,12 @@ local function gripOffsetFor(side: string): Vector3
 end
 
 -- Pass 3: put the holding arm (the right, or Phase 4's left when the right is lost) and the held sword on the swing's
--- attack pose (Swing.pose), blended from the carry pose by its weight. The sword is drawn exactly at the swing pose at
--- weight 1 (the whole active window); the hand is placed on its grip and the elbow solved from the drawn shoulder to
--- the wrist.
+-- attack pose (Swing.pose), blended from the carry pose by its weight. The chain is solved once, from the drawn shoulder
+-- (Swing.armChain): the elbow, the wrist, the hand frame and the grip are one reachable chain of the rig's arm lengths,
+-- the forearm is drawn to the wrist the chain reaches, the hand sits on that wrist (rolled or cocked only as far as it
+-- needs to stay clear of the forearm) and the sword stays on the hand. When the grip cannot be reached the whole hand
+-- and sword come in with the wrist (armReachShort says by how much). The sword is drawn exactly at the swing pose at
+-- weight 1 (the whole active window).
 local function applySwing(self: RobotView, pose: { [string]: CFrame }, swingPose: Swing.Pose)
 	local def = Pickups.findDef(Tuning.Swing.Item)
 	if def == nil then
@@ -831,23 +857,76 @@ local function applySwing(self: RobotView, pose: { [string]: CFrame }, swingPose
 	local side = if swingPose.side < 0 then "Left" else "Right"
 	local w = math.clamp(swingPose.weight, 0, 1)
 	local gripOffset = CFrame.new(gripOffsetFor(side))
-	local carryHandGrip = pose[side .. "Hand"] * gripOffset
+	local carryHand = pose[side .. "Hand"]
+	local carryHandGrip = carryHand * gripOffset
 	local carrySwordGrip = carryHandGrip * CFrame.fromMatrix(Vector3.zero, def.HoldRight, def.HoldUp)
-	local swingSwordGrip = CFrame.fromMatrix(swingPose.grip, swingPose.edge, swingPose.blade)
-	local swingHandGrip = CFrame.fromMatrix(swingPose.grip, swingPose.handRight, swingPose.handUp)
-	self.swordGrip = carrySwordGrip:Lerp(swingSwordGrip, w)
-	local hand = carryHandGrip:Lerp(swingHandGrip, w) * gripOffset:Inverse()
-	local wrist = hand.Position + hand.UpVector * (Rig.HandSize.Y * 0.5)
 	local shoulder = pose[side .. "Shoulder"].Position
-	local ikElbow, reached, reachedWrist = ArmChain.reachTo(shoulder, wrist, swingPose.elbowHint)
-	self.armReachShort = if reached then 0 else (wrist - reachedWrist).Magnitude
-	local elbow = pose[side .. "Elbow"].Position:Lerp(ikElbow, w)
+	local chain = Swing.armChain(swingPose, shoulder)
+	local swingSwordGrip = CFrame.fromMatrix(chain.grip, swingPose.edge, swingPose.blade)
+	local swingHandGrip = CFrame.fromMatrix(chain.grip, chain.handRight, chain.handUp)
+	local swordGrip = carrySwordGrip:Lerp(swingSwordGrip, w)
+	local hand = carryHandGrip:Lerp(swingHandGrip, w) * gripOffset:Inverse()
+	local carryWrist = carryHand.Position + carryHand.UpVector * (Rig.HandSize.Y * 0.5)
+	local wrist = hand.Position + hand.UpVector * (Rig.HandSize.Y * 0.5)
+	-- Between the carry pose and the swing the blended wrist is solved again, so the segments keep their lengths all the
+	-- way; the elbow bends from the carry side toward the swing's hint with the weight.
+	local carryBend = pose[side .. "Elbow"].Position - (shoulder + carryWrist) * 0.5
+	local hint = swingPose.elbowHint
+	if w < 1 and carryBend.Magnitude > 1e-4 then
+		hint = carryBend.Unit:Lerp(swingPose.elbowHint.Unit, w)
+	end
+	-- The recoil of a rock hit: the hand is knocked back and up, shaking as it fades; the arm solves to the moved wrist.
+	if self.joltLeft > 0 then
+		local u = self.joltLeft / self.joltTotal
+		local kick = (-swingPose.forward * 0.9 + Vector3.new(0, 0.45, 0)) * u
+			+ swingPose.forward:Cross(Vector3.new(0, 1, 0)) * (math.sin(self.joltLeft * 70) * 0.18 * u)
+		wrist += kick
+		hand += kick
+		swordGrip += kick
+	end
+	local elbow, _, reachedWrist = ArmChain.reachTo(shoulder, wrist, hint)
+	local shift = reachedWrist - wrist
+	if shift.Magnitude > 1e-6 then
+		wrist = reachedWrist
+		hand += shift
+		swordGrip += shift
+	end
+	self.swordGrip = swordGrip
+	self.armReachShort = shift.Magnitude
 	local reference = swingPose.forward
 	pose[side .. "UpperArm"] = armSegment(shoulder, elbow, reference)
 	pose[side .. "Elbow"] = CFrame.new(elbow)
 	pose[side .. "ForeArm"] = armSegment(elbow, wrist, reference)
 	pose[side .. "Wrist"] = CFrame.new(wrist)
 	pose[side .. "Hand"] = hand
+end
+
+-- The push pose: each hand reaches toward `forward` from its shoulder and returns, blended in by the push's own envelope.
+local function applyPush(self: RobotView, pose: { [string]: CFrame }, forward: Vector3)
+	local fwd = Vector3.new(forward.X, 0, forward.Z)
+	if fwd.Magnitude < 1e-4 then
+		return
+	end
+	fwd = fwd.Unit
+	local u = 1 - self.pushLeft / self.pushTotal
+	local envelope = math.sin(math.pi * math.clamp(u, 0, 1))
+	local reach = (Rig.UpperArmLength + Rig.ForeArmLength) * 0.9
+	local across = Vector3.new(0, 1, 0):Cross(fwd).Unit
+	for _, side in { "Left", "Right" } do
+		local sign = if side == "Left" then 1 else -1
+		local shoulder = pose[side .. "Shoulder"].Position
+		local current = pose[side .. "Wrist"].Position
+		local goal = shoulder + fwd * reach + Vector3.new(0, -0.35, 0)
+		local wrist = current:Lerp(goal, envelope)
+		local elbow, _, reached = ArmChain.reachTo(shoulder, wrist, across * (-sign * 0.8) + Vector3.new(0, -0.6, 0))
+		wrist = reached
+		local handPose = CFrame.fromMatrix(wrist + fwd * (Rig.HandSize.Y * 0.5), across, -fwd)
+		pose[side .. "UpperArm"] = armSegment(shoulder, elbow, fwd)
+		pose[side .. "Elbow"] = CFrame.new(elbow)
+		pose[side .. "ForeArm"] = armSegment(elbow, wrist, fwd)
+		pose[side .. "Wrist"] = CFrame.new(wrist)
+		pose[side .. "Hand"] = pose[side .. "Hand"]:Lerp(handPose, envelope)
+	end
 end
 
 -- The held sword's grip (grip point, sword axes) while a swing poses it this frame, else nil (the item is held at the
@@ -970,6 +1049,9 @@ function RobotView.update(self: RobotView, source: Source | Controller.Controlle
 		if swing ~= nil then
 			applySwing(self, pose, swing)
 		end
+		if self.pushLeft > 0 then
+			applyPush(self, pose, state.facing)
+		end
 	end
 
 	local cframes = table.create(#self.order)
@@ -979,6 +1061,8 @@ function RobotView.update(self: RobotView, source: Source | Controller.Controlle
 	end
 	workspace:BulkMoveTo(self.order, cframes, Enum.BulkMoveMode.FireCFrameChanged)
 	stepFlash(self, dt)
+	self.joltLeft = math.max(0, self.joltLeft - dt)
+	self.pushLeft = math.max(0, self.pushLeft - dt)
 	self.root.CFrame = pose.Pelvis * RobotR15.ROOT_FROM_PELVIS
 end
 

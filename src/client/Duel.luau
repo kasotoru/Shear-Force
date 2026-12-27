@@ -45,6 +45,7 @@ local PracticeTarget = require(Shared:WaitForChild("PracticeTarget"))
 local Damage = require(Shared:WaitForChild("Damage"))
 local ReleaseSample = require(Shared:WaitForChild("ReleaseSample"))
 local SwingCue = require(Shared:WaitForChild("SwingCue"))
+local Shove = require(Shared:WaitForChild("Shove"))
 
 local Input = require(script.Parent:WaitForChild("Input"))
 local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
@@ -186,6 +187,28 @@ function DuelClient.run(script: LuaSourceContainer)
 	local ring: { [number]: HandRecord } = {}
 	local reconciledFrom: DuelNet.PoseFighter? = nil -- the snapshot `hand` was last rebuilt from
 	local handDirty = false -- a correction changed the ring: rebuild
+	-- Pass 4 Phase 9: the server swing's `interrupts` counter (a rock broke a preparation) last seen per fighter; a rise plays
+	-- the recoil cue once. The own fighter's flag is set at the reconcile and consumed by the own view's update.
+	local interruptSeen: { [number]: number } = {}
+	local ownInterrupts: number? = nil
+	local ownInterrupted = false
+	local interruptLine = "" -- the debug panel's note on the newest interruption
+	-- Pass 4 Phases 10-11: the owner's Shove timers (stepped by DuelEdges.stepFighter through each record, restored from the
+	-- server's pose), the F / SHOVE edge waiting for the next record, and the shove counters last seen per fighter (key 0:
+	-- the own fighter) so each shove and each shoved-on is cued once.
+	local shove = Shove.new()
+	local pendingShove = false
+	local ownShoveStarted = false -- the predicted record just started a shove: the push pose plays at once
+	local shoveSeen: { [number]: { shoves: number, shoved: number } } = {}
+	local shoveLine = "" -- the debug panel's note: timers and the newest result
+	local function byteRose(seen: number, now: number): boolean
+		local gain = (now - seen) % 256
+		return gain >= 1 and gain < 128
+	end
+	local function interruptRose(seen: number?, now: number): boolean
+		local gain = if seen == nil then 0 else (now - seen) % 65536
+		return gain >= 1 and gain < 32768
+	end
 	-- Edges waiting for the next record (each goes into exactly one), and the power key's level.
 	local pendingDown, pendingUp, pendingThrow = false, false, false
 	local pendingPickup = 0 -- item index of the cue target when E was pressed
@@ -201,8 +224,10 @@ function DuelClient.run(script: LuaSourceContainer)
 	local previewReport: DuelNet.HandReport? = nil
 	-- Phase 3. The own predicted cut (no scene: the server owns contacts) and the left button's release edge.
 	local swing = Swing.new(nil)
-	local swingWas: string = "Idle" -- the own swing's phase last frame (the READY word shows when a cut or cancel has just ended)
-	local readyLeft = 0
+	-- Pass 4 Phase 9 pose pass: no routine swing words on screen. SwingCue's words are diagnostics only (the debug panel's
+	-- swing line): the own fighter's, and the first opponent cut worth naming.
+	local cueWord = ""
+	local oppCueWord = ""
 	local pendingPrimaryUp = false
 	local strikeView = StrikeView.new()
 	local oppSwings: { [number]: Swing.Swing } = {} -- per opponent slot: the replicated swing state, restored for drawing
@@ -268,6 +293,10 @@ function DuelClient.run(script: LuaSourceContainer)
 		StrikeView.clearCue(ownCue)
 		reconciledFrom = nil
 		handDirty = false
+		ownInterrupts, ownInterrupted = nil, false
+		Shove.reset(shove)
+		pendingShove, ownShoveStarted = false, false
+		shoveSeen[0] = nil
 		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
 		pendingPrimaryUp = false
 		pendingFeint = false
@@ -298,10 +327,22 @@ function DuelClient.run(script: LuaSourceContainer)
 		local snapshot: any = (serverSelf :: any).swing
 		if snapshot ~= nil then
 			Swing.restore(swing, snapshot)
+			-- A rock broke the preparation: the restored swing is the interrupted Recovery and the replay below cannot start a
+			-- cut on it (a release does nothing outside Held, a press needs a new edge), so no predicted cut survives.
+			local interrupts: number = (snapshot :: any).interrupts or 0
+			if interruptRose(ownInterrupts, interrupts) then
+				ownInterrupted = true
+			end
+			ownInterrupts = interrupts
 		else
 			swing:cancel("no server swing")
 		end
 		swing:setLimits(injury:gripSide() or 1, injury:canCommit(), injury:canSwing())
+		-- The shove timers at lastSeq (the server's), then the same records on top.
+		local pose: any = (serverSelf :: any).shove
+		if pose ~= nil then
+			Shove.restore(shove, pose.cooldown, pose.recovery)
+		end
 		for seq = serverSelf.lastSeq + 1, own.seq do
 			local record = ring[seq]
 			if record ~= nil then
@@ -477,7 +518,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			if cameraRig:toggleCursor() then
 				-- Cancellation wins over queued input: drop the queued charge, release and throw edges.
 				pendingDown, pendingUp, pendingThrow, pendingPrimaryUp = false, false, false, false
-				pendingFeint = false
+				pendingFeint, pendingShove = false, false
 				powerKeyDown = false
 				cancelPending = true
 			end
@@ -521,6 +562,13 @@ function DuelClient.run(script: LuaSourceContainer)
 			powerKeyDown = false
 			pendingUp = true
 		end,
+		-- F: shove (a short push). Only on the feet with the cursor locked; the server decides whether it reaches anyone.
+		onShove = function()
+			local own = controller
+			if own ~= nil and onFeetMode(own:getState().mode) and not cameraRig.cursorFree then
+				pendingShove = true
+			end
+		end,
 		-- Left button down: always the primary edge when the robot can act; the server (and this client's prediction of it)
 		-- throws from a pending power and otherwise starts a cut with the sword.
 		onThrow = function()
@@ -542,7 +590,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		pendingRecover = false
 		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
 		pendingPrimaryUp = false
-		pendingFeint = false
+		pendingFeint, pendingShove = false, false
 		powerKeyDown = false
 		cancelPending = true
 	end
@@ -693,12 +741,18 @@ function DuelClient.run(script: LuaSourceContainer)
 			end
 		end
 		return string.format(
-			"swing     you %s%s  quick %d committed %d  opponents %s  last hit: %s",
+			'swing     you %s%s  quick %d committed %d  opponents %s  cue "%s" / foe "%s"  rock: %s  shove cd %.2f rec %.2f (%s)  last hit: %s',
 			own,
 			if replicated ~= nil then string.format("  (server %s)", tostring(replicated.phase)) else "",
 			swing.quick,
 			swing.committed,
 			if #theirs > 0 then table.concat(theirs, ", ") else "idle",
+			cueWord,
+			oppCueWord,
+			if interruptLine ~= "" then interruptLine else "-",
+			shove.cooldown,
+			shove.recovery,
+			if shoveLine ~= "" then shoveLine else "-",
 			cueLine
 		)
 	end
@@ -815,13 +869,16 @@ function DuelClient.run(script: LuaSourceContainer)
 					pendingPrimaryUp = pendingPrimaryUp,
 					swingPhase = swing.phase,
 					pendingFeint = pendingFeint,
+					pendingShove = pendingShove,
 				})
 				pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
 				pendingPrimaryUp = false
 				pendingFeint = false
+				pendingShove = false
 				local tick = DuelNet.quantize(move, sprint, forward, pitch, pendingRecover, actions)
 				pendingRecover = false
-				own:step(tick, dt)
+				-- The shove's recovery slows the mover: the scale in force before this record steps the timers (Shove.moveScale).
+				own:step(tick, dt, Shove.moveScale(shove))
 				local after = own.controller:getState()
 				local record: HandRecord = {
 					tick = tick,
@@ -829,6 +886,8 @@ function DuelClient.run(script: LuaSourceContainer)
 					onFeet = onFeetMode(after.mode),
 					waist = Swing.waist(after.position, after.crouch, after.stumbleBlend),
 					cap = injury:throwCap(),
+					shove = shove,
+					upright = after.mode == "Upright",
 				}
 				ring[own.seq] = record
 				ring[own.seq - Duel.ReplayTicks] = nil
@@ -839,7 +898,11 @@ function DuelClient.run(script: LuaSourceContainer)
 					-- post-step state (what the server decodes with), for the item held before it.
 					releaseSamples:mark(own.seq, after.position, after.facing, hand.held)
 				end
+				local cooldownBefore = shove.cooldown
 				stepFighterWith(hand, swing, record)
+				if shove.cooldown > cooldownBefore + 1e-6 then
+					ownShoveStarted = true -- a shove began in this record: the push pose plays now, not a round trip later
+				end
 			end)
 			if mySlot then
 				local serverSelf = ownLatest()
@@ -867,7 +930,7 @@ function DuelClient.run(script: LuaSourceContainer)
 
 		-- Every fighter in a snapshot that is not this client's is drawn from the snapshots; empty slots are hidden.
 		local renderTime = poses:renderTime(os.clock())
-		local oppCue: SwingCue.Word = { word = "", color = { 235, 235, 235 } } -- Phase 7: the first opponent cut worth naming
+		oppCueWord = ""
 		for slot = 1, #Duel.SlotNames do
 			if slot ~= mySlot then
 				local state, latest, aim = poses:sample(slot, renderTime)
@@ -893,6 +956,8 @@ function DuelClient.run(script: LuaSourceContainer)
 						drawnAssignment[slot] = latest.assignment
 						cueSeen[slot] = nil
 						oppSwings[slot] = nil
+						interruptSeen[slot] = nil
+						shoveSeen[slot] = nil
 						if oppCues[slot] then
 							StrikeView.clearCue(oppCues[slot])
 						end
@@ -907,6 +972,9 @@ function DuelClient.run(script: LuaSourceContainer)
 						local restored: Swing.Swing = oppSwings[slot] or Swing.new(nil)
 						oppSwings[slot] = restored
 						Swing.restore(restored, replicated)
+						local interrupts: number = (replicated :: any).interrupts or 0
+						local rose = interruptRose(interruptSeen[slot], interrupts)
+						interruptSeen[slot] = interrupts
 						oppWaist = Swing.waist(state.position, state.crouch, state.stumbleBlend)
 						oppPose = restored:pose(oppWaist :: Vector3)
 						local strikeCue = oppCues[slot]
@@ -914,14 +982,38 @@ function DuelClient.run(script: LuaSourceContainer)
 							strikeCue = strikeView:newCue(true)
 							oppCues[slot] = strikeCue
 						end
+						if rose then
+							StrikeView.clearCue(strikeCue :: StrikeView.CutCue)
+							view:jolt(restored.side)
+							interruptLine = string.format("%s knocked", slotName(slot))
+						end
 						StrikeView.updateCue(strikeCue :: StrikeView.CutCue, restored, oppPose, oppWaist, frameTime, os.clock())
 						-- Phase 8: the attacker's cut Recovery names a hilt jam or a cover stop (from its replicated newest hit,
 						-- matched to this swing).
-						if oppCue.word == "" then
-							oppCue = SwingCue.opponent(restored :: any, (latest :: any).lastHit)
+						if oppCueWord == "" then
+							oppCueWord = SwingCue.opponent(restored :: any, (latest :: any).lastHit).word
 						end
 					elseif oppCues[slot] then
 						StrikeView.clearCue(oppCues[slot])
+					end
+					local theirShove: any = (latest :: any).shove
+					if theirShove ~= nil then
+						local seen = shoveSeen[slot]
+						if seen == nil then
+							shoveSeen[slot] = { shoves = theirShove.shoves, shoved = theirShove.shoved }
+						else
+							if byteRose(seen.shoves, theirShove.shoves) then
+								view:push()
+								if theirShove.result == 2 then -- cover: a small puff where the push met the crate
+									strikeView:showImpact(state.position + state.facing * 2.4 + Vector3.new(0, 1.2, 0), false, nil, 0.3)
+								end
+								shoveLine = string.format("%s shove result %d", slotName(slot), theirShove.result)
+							end
+							if byteRose(seen.shoved, theirShove.shoved) then
+								view:flashRegion("Torso", Color3.fromRGB(255, 225, 160), 0.3) -- shoved: the stagger itself comes from the body
+							end
+							seen.shoves, seen.shoved = theirShove.shoves, theirShove.shoved
+						end
 					end
 					view:setBroken(injuryOf(slot, latest):broken())
 					view:update(source :: RobotView.Source, frameTime, aim, oppPose)
@@ -949,6 +1041,37 @@ function DuelClient.run(script: LuaSourceContainer)
 				ownPose = swing:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
 				swingPose = ownPose
 			end
+			if ownInterrupted then
+				-- Pass 4 Phase 9: the server broke the preparation. Nothing of the old cut may linger: the queued feint goes, the
+				-- cut cue and its trail go, and the arm recoils (the reconcile already made the swing the interrupted Recovery).
+				ownInterrupted = false
+				pendingFeint = false
+				StrikeView.clearCue(ownCue)
+				view:jolt(swing.side)
+				interruptLine = "you knocked"
+			end
+			if ownShoveStarted then
+				ownShoveStarted = false
+				view:push()
+			end
+			local mine: any = if mySlot ~= nil then ownLatest() else nil
+			if mine ~= nil and mine.shove ~= nil then
+				local seen = shoveSeen[0]
+				if seen == nil then
+					shoveSeen[0] = { shoves = mine.shove.shoves, shoved = mine.shove.shoved }
+				else
+					if byteRose(seen.shoves, mine.shove.shoves) then
+						if mine.shove.result == 2 then
+							strikeView:showImpact(state.position + state.facing * 2.4 + Vector3.new(0, 1.2, 0), false, nil, 0.3)
+						end
+						shoveLine = string.format("you shove result %d", mine.shove.result)
+					end
+					if byteRose(seen.shoved, mine.shove.shoved) then
+						view:flashRegion("Torso", Color3.fromRGB(255, 225, 160), 0.3)
+					end
+					seen.shoves, seen.shoved = mine.shove.shoves, mine.shove.shoved
+				end
+			end
 			view:setBroken(injury:broken())
 			view:update(cachedOwnSource :: RobotView.Source, frameTime, { direction = forward, pitch = pitch }, ownPose)
 			cameraRig:update(frameTime, state.position, state.facing, standing, state.velocity.Magnitude, view:getHead())
@@ -973,26 +1096,11 @@ function DuelClient.run(script: LuaSourceContainer)
 				ownWaist = Swing.waist(state.position, state.crouch, state.stumbleBlend)
 			end
 			StrikeView.updateCue(ownCue, swing, if standing then swingPose else nil, ownWaist, frameTime, os.clock())
-			-- Phase 7: the words come from SwingCue (the cancel hint only before the commitment point, the control named for
-			-- the preferred input); an idle own fighter sees the opponent's committed / opening cue instead.
-			local phaseNow: string = swing.phase
-			if swingWas ~= "Idle" and phaseNow == "Idle" then
-				readyLeft = SwingCue.ReadyTime
-			elseif phaseNow ~= "Idle" or not standing then
-				readyLeft = 0
-			else
-				readyLeft = math.max(0, readyLeft - frameTime)
-			end
-			swingWas = phaseNow
+			-- The cue words (SwingCue) go to the debug panel only.
 			local touchPreferred = UserInputService.PreferredInput == Enum.PreferredInput.Touch
 			local ownContact: any = (if mySlot ~= nil then ownLatest() else nil)
 			ownContact = if ownContact ~= nil and ownContact.lastHit ~= nil then ownContact.lastHit else (swing :: any).hit
-			local word = SwingCue.own(swing :: any, touchPreferred, readyLeft > 0, ownContact)
-			if word.word == "" and standing then
-				word = oppCue
-			end
-			local rgb = word.color
-			throwView:setSwingState(word.word, Color3.fromRGB(rgb[1] :: number, rgb[2] :: number, rgb[3] :: number))
+			cueWord = SwingCue.own(swing :: any, touchPreferred, false, ownContact).word
 		end
 		showItemImpacts(poses:latestItems())
 		local sampledItems = poses:sampleItems(renderTime)
@@ -1038,7 +1146,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			pickupTarget = nil
 		end
 		local ownView: RobotView.RobotView? = if mySlot then views[mySlot :: number] else nil
-		touch:setContext(state ~= nil and state.mode == "Fallen" and state.destroyed == nil, pickupTarget ~= nil)
+		touch:setContext(state ~= nil and state.mode == "Fallen" and state.destroyed == nil, pickupTarget ~= nil, shove.cooldown <= 1e-9)
 		pickupView:update(mirror, if ownView then ownView:getGrip(gripName(injury)) else CFrame.new(), pickupTarget, false, nil, heldPoses)
 
 		-- HUD: the crosshair, the meter and the throw preview from the predicted hand (the server's hand plus this client's

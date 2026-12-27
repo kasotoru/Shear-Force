@@ -26,6 +26,7 @@ export type Prediction = typeof(setmetatable(
 		controller: Controller.Controller,
 		seq: number, -- the newest record stepped
 		ticks: { [number]: DuelNet.Tick },
+		scales: { [number]: number }, -- movement scale a record was stepped with (shove recovery); absent = 1
 		generation: number, -- of the last correction or assignment applied
 		correctionSeq: number, -- the record seq that correction was taken after
 		serverSeq: number, -- the newest record the server reports it has consumed
@@ -43,6 +44,7 @@ function Prediction.new(controller: Controller.Controller, seq: number?, generat
 		controller = controller,
 		seq = seq or 0,
 		ticks = {},
+		scales = {},
 		generation = generation or 0,
 		correctionSeq = seq or 0,
 		serverSeq = seq or 0,
@@ -55,11 +57,16 @@ function Prediction.new(controller: Controller.Controller, seq: number?, generat
 end
 
 -- Predict one fixed step with `tick` (the same record the next packet carries). Returns its seq.
-function Prediction.step(self: Prediction, tick: DuelNet.Tick, dt: number?): number
+-- `moveScale` (default 1) scales walking for this record, as in a shove recovery; it is kept per seq so a replay agrees.
+function Prediction.step(self: Prediction, tick: DuelNet.Tick, dt: number?, moveScale: number?): number
 	self.seq += 1
 	self.ticks[self.seq] = tick
 	self.ticks[self.seq - Duel.ReplayTicks] = nil
-	DuelNet.apply(self.controller, tick, dt or STEP)
+	if moveScale ~= nil and moveScale ~= 1 then
+		self.scales[self.seq] = moveScale
+	end
+	self.scales[self.seq - Duel.ReplayTicks] = nil
+	DuelNet.apply(self.controller, tick, dt or STEP, moveScale)
 	return self.seq
 end
 
@@ -125,6 +132,7 @@ function Prediction.correct(
 	if rebase or seq >= self.seq then
 		self.rebases += 1
 		table.clear(self.ticks)
+		table.clear(self.scales)
 		self.seq = seq
 		self.serverSeq = seq
 	else
@@ -134,12 +142,13 @@ function Prediction.correct(
 			if tick == nil then
 				break
 			end
-			DuelNet.apply(self.controller, tick, dt or STEP)
+			DuelNet.apply(self.controller, tick, dt or STEP, self.scales[at])
 			last = at
 			replayed += 1
 		end
 		for at = last + 1, self.seq do
 			self.ticks[at] = nil
+			self.scales[at] = nil
 		end
 		self.seq = last
 		if seq > self.serverSeq then

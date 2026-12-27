@@ -1,7 +1,7 @@
 --!strict
 -- Pass 4 Phase 8: sword reach, hilt contact and cover. Real DuelSession, one record per fighter per server step.
--- A (slot 1) cuts; B (slot 2) stands still facing A. Setups: crowded = B at z -6.0, 2.5 studs ahead (contact at the grip end of the
--- blade), normal reach = B 5.0 studs ahead (head, along ~4.3), cover = A(0,3.0) B(0,-1.8) aimed -1.4 rad (the crate
+-- A (slot 1) cuts; B (slot 2) stands still facing A. Setups: crowded = B at z -5.0, 1.5 studs ahead (contact at the grip end of the
+-- blade; the blade now reaches about a stud farther, so the old 2.5 studs is a blade contact), normal reach = B 4.0 studs ahead (head or torso, along 2.4 to 3.4), cover = A(0,4.2) B(0,-1.8) aimed -1.4 rad (the crate
 -- stops the cut; aimed -1.0 it clears the crate and meets B's leg).
 local Tuning = require(Shared.Tuning)
 local World = require(Shared.World)
@@ -9,6 +9,7 @@ local DuelNet = require(Shared.DuelNet)
 local DuelSession = require(Shared.DuelSession)
 local Pickups = require(Shared.Pickups)
 local Strike = require(Shared.Strike)
+local DuelInjury = require(Shared.DuelInjury)
 local SwingCue = require(Shared.SwingCue)
 
 local FRAME = 1 / 60
@@ -156,9 +157,16 @@ local function cutOnce(
 	pitch: number,
 	lateB: number?,
 	drift: number?,
-	pauseAt: number?
+	pauseAt: number?,
+	left: boolean?
 ): Cut
 	local rig = newRig({ at(ax, az, NORTH), at(bx, bz, SOUTH) }, 1)
+	if left then
+		-- A's right arm is broken before it picks the sword up: the grip is the left hand's (quick cuts only).
+		local fa = fighter(rig, 1)
+		fa.injury = DuelInjury.fromDamage({ 0, 0, 0, 3, 0, 0 })
+		fa.swing:setLimits(fa.injury:gripSide() or 1, fa.injury:canCommit(), fa.injury:canSwing())
+	end
 	local a, b = rig.pilots[1], rig.pilots[2]
 	a.pitch, b.pitch = pitch, pitch
 	if kind == "Quick" then
@@ -248,7 +256,7 @@ end)
 
 T.test("reach: a crowded hit is a hilt contact, a normal-reach hit is a blade contact (quick and committed)", function()
 	for _, kind in { "Quick", "Committed" } do
-		local crowded = cutOnce(-6.5, -3.5, -6.5, -6.0, kind, 0.2) -- B 2.5 studs ahead (along 0.55)
+		local crowded = cutOnce(-6.5, -3.5, -6.5, -5.0, kind, 0.2) -- B 1.5 studs ahead (along 1.0 quick, 1.3 committed)
 		local hit = crowded.hit
 		T.check(hit ~= nil and hit.target == 2, kind .. " crowded: B is hit: " .. describe(hit))
 		T.check(hit ~= nil and hit.result == "hilt", kind .. " crowded: the result is hilt: " .. describe(hit))
@@ -261,7 +269,7 @@ T.test("reach: a crowded hit is a hilt contact, a normal-reach hit is a blade co
 		T.check(#crowded.rig.session.hits == 1, kind .. " crowded: one result per swing, got " .. #crowded.rig.session.hits)
 		checkRecovery(kind .. " crowded", crowded, kind)
 
-		local normal = cutOnce(-6.5, -3.5, -6.5, -8.5, kind, 0.2) -- B 5.0 studs ahead
+		local normal = cutOnce(-6.5, -3.5, -6.5, -7.5, kind, 0.2) -- B 4.0 studs ahead
 		local nit = normal.hit
 		T.check(
 			nit ~= nil and nit.target == 2 and (nit.result == "clean" or nit.result == "glance"),
@@ -303,7 +311,7 @@ end)
 
 T.test("reach: a hilt hit consumes the swing's one contact (no second hit farther down the blade)", function()
 	for _, kind in { "Quick", "Committed" } do
-		local cut = cutOnce(-6.5, -3.5, -6.5, -6.0, kind, 0.2)
+		local cut = cutOnce(-6.5, -3.5, -6.5, -5.0, kind, 0.2)
 		T.check(#cut.rig.session.hits == 1 and cut.hit ~= nil and cut.hit.result == "hilt", kind .. ": exactly one hit, a hilt")
 		T.check(
 			fighter(cut.rig, 1).swing.hit ~= nil and (fighter(cut.rig, 1).swing.hit :: any).result == "hilt",
@@ -315,7 +323,7 @@ end)
 
 T.test("reach: a crate intercepts a cut before the fighter behind it; no damage through cover", function()
 	for _, kind in { "Quick", "Committed" } do
-		local cover = cutOnce(0, 3.0, 0, -1.8, kind, -1.4)
+		local cover = cutOnce(0, 4.2, 0, -1.8, kind, -1.4)
 		local hit = cover.hit
 		T.check(
 			hit ~= nil and hit.target == 0 and hit.region == nil and hit.part == "Crate",
@@ -326,10 +334,26 @@ T.test("reach: a crate intercepts a cut before the fighter behind it; no damage 
 		T.check(damageOfB(cover) == 0, kind .. " cover: B took nothing")
 		checkRecovery(kind .. " cover", cover, kind)
 		T.check(fighter(cover.rig, 1).swing.outcome == "stopped by Crate", kind .. " cover: outcome names the box")
-		local far = cutOnce(0, 3.0, 20, -1.8, kind, -1.4) -- B parked far away: the stop is the same
+		local far = cutOnce(0, 4.2, 20, -1.8, kind, -1.4) -- B parked far away: the stop is the same
 		T.check(
 			far.hit ~= nil and far.hit.part == "Crate" and math.abs(far.hit.time - (hit :: any).time) < 1e-6,
 			kind .. " cover: the stop does not depend on B"
+		)
+	end
+end)
+
+T.test("reach: with the grip in the left hand (right arm broken) hilt and cover behave the same, immediate and deferred", function()
+	for _, late in { 0, 40 } do
+		local label = if late > 0 then "deferred" else "immediate"
+		local crowded = cutOnce(-6.5, -3.5, -6.5, -5.0, "Quick", 0.2, if late > 0 then late else nil, nil, nil, true)
+		T.check(fighter(crowded.rig, 1).swing.side == -1, label .. ": left grip in use")
+		local hit = crowded.hit
+		T.check(hit ~= nil and hit.target == 2 and hit.result == "hilt", label .. " left crowded: a hilt contact: " .. describe(hit))
+		T.check(damageOfB(crowded) == 0 and #crowded.rig.session.hits == 1, label .. " left crowded: no damage, the cut is consumed")
+		local cover = cutOnce(0, 4.2, 0, -1.8, "Quick", -1.4, if late > 0 then late else nil, nil, nil, true)
+		T.check(
+			cover.hit ~= nil and cover.hit.part == "Crate" and cover.hit.target == 0 and damageOfB(cover) == 0,
+			label .. " left cover: the crate stops it before B: " .. describe(cover.hit)
 		)
 	end
 end)
@@ -338,9 +362,9 @@ local DRIFT = -0.1
 
 T.test("reach: immediate and deferred contacts agree (same result, region, along, damage)", function()
 	local setups = {
-		{ label = "crowded", ax = -6.5, az = -3.5, bx = -6.5, bz = -6.0, pitch = 0.2 },
-		{ label = "normal", ax = -6.5, az = -3.5, bx = -6.5, bz = -8.5, pitch = 0.2 },
-		{ label = "cover", ax = 0, az = 3.0, bx = 0, bz = -1.8, pitch = -1.4 },
+		{ label = "crowded", ax = -6.5, az = -3.5, bx = -6.5, bz = -5.0, pitch = 0.2 },
+		{ label = "normal", ax = -6.5, az = -3.5, bx = -6.5, bz = -7.0, pitch = 0.3 },
+		{ label = "cover", ax = 0, az = 4.2, bx = 0, bz = -1.8, pitch = -1.4 },
 	}
 	for _, setup in setups do
 		for _, kind in { "Quick", "Committed" } do
@@ -390,7 +414,7 @@ T.test("reach: the hit cue travels for a hilt and for a cover stop and agrees wi
 		local two = DuelNet.decodePose(DuelNet.encodePose(2, sources, cut.rig.session:poseItems())) :: DuelNet.Pose
 		return one.fighters[1].lastHit, two.fighters[1].lastHit, fighter(cut.rig, 1).lastHit
 	end
-	local crowded = cutOnce(-6.5, -3.5, -6.5, -6.0, "Quick", 0.2)
+	local crowded = cutOnce(-6.5, -3.5, -6.5, -5.0, "Quick", 0.2)
 	local first, second, truth = roundTrip(crowded)
 	T.check(first ~= nil and truth ~= nil and first.result == "hilt" and truth.result == "hilt", "a hilt cue survives the wire as hilt")
 	T.check(
@@ -401,7 +425,7 @@ T.test("reach: the hit cue travels for a hilt and for a cover stop and agrees wi
 		first ~= nil and truth ~= nil and first.swing == truth.swing and first.target == 2 and first.region == truth.region,
 		"swing, target, region"
 	)
-	local cover = cutOnce(0, 3.0, 0, -1.8, "Quick", -1.4)
+	local cover = cutOnce(0, 4.2, 0, -1.8, "Quick", -1.4)
 	local cFirst, cSecond, cTruth = roundTrip(cover)
 	T.check(
 		cFirst ~= nil and cFirst.target == 0 and cFirst.region == nil and cFirst.part == "Crate",
@@ -461,24 +485,32 @@ end)
 T.test("reach: either side of the threshold, on the blade's sample positions", function()
 	local reach = (Tuning.Strike :: any).HiltReach
 	T.check(Strike.zone(1.59) == "hilt" and Strike.zone(1.61) == "blade", "1.59 is hilt, 1.61 is blade (HiltReach " .. reach .. ")")
-	local below = cutOnce(-6.5, -3.5, -6.5, -7.0, "Committed", 0.2) -- along 1.49
-	local above = cutOnce(-6.5, -3.5, -6.5, -7.5, "Committed", 0.2) -- along 1.96
-	T.check(below.hit ~= nil and below.hit.result == "hilt" and (below.along or 9) < reach, "just below: a hilt: " .. describe(below.hit))
-	T.check(
-		above.hit ~= nil and above.hit.result == "glance" and (above.along or 0) >= reach,
-		"just above: a blade glance: " .. describe(above.hit)
-	)
-	T.check(damageOfB(below) == 0 and damageOfB(above) > 0, "the hilt side deals nothing, the blade side deals its normal damage")
-	T.check(#below.rig.session.hits == 1 and #above.rig.session.hits == 1, "one result per swing on both sides")
-	checkRecovery("below", below, "Committed")
-	checkRecovery("above", above, "Committed")
+	-- Blade positions are sampled every ~0.24 studs along the blade, so the contact's along steps: pairs either side of
+	-- HiltReach (pitch 0.2 torso: spacing 1.5 is along 1.0 quick / 1.3 committed, spacing 3.0 is along 2.9 quick / 2.0 committed).
+	for _, pair in { { "Quick", 1.5, 3.0 }, { "Committed", 1.5, 3.0 } } do
+		local kind = pair[1] :: string
+		local below = cutOnce(-6.5, -3.5, -6.5, -3.5 - (pair[2] :: number), kind, 0.2)
+		local above = cutOnce(-6.5, -3.5, -6.5, -3.5 - (pair[3] :: number), kind, 0.2)
+		T.check(
+			below.hit ~= nil and below.hit.result == "hilt" and (below.along or 9) < reach,
+			kind .. " just below: a hilt: " .. describe(below.hit)
+		)
+		T.check(
+			above.hit ~= nil and (above.hit.result == "glance" or above.hit.result == "clean") and (above.along or 0) >= reach + 0.3,
+			string.format("%s just above: a blade hit %.2f past the threshold: %s", kind, (above.along or 0) - reach, describe(above.hit))
+		)
+		T.check(damageOfB(below) == 0 and damageOfB(above) > 0, kind .. ": the hilt side deals nothing, the blade side its normal damage")
+		T.check(#below.rig.session.hits == 1 and #above.rig.session.hits == 1, kind .. ": one result per swing on both sides")
+		checkRecovery(kind .. " below", below, kind)
+		checkRecovery(kind .. " above", above, kind)
+	end
 end)
 
 T.test("reach: a hilt and a cover stop show both clients the same cue and free the attacker at the same time", function()
 	for _, case in
 		{
-			{ label = "hilt", ax = -6.5, az = -3.5, bx = -6.5, bz = -6.0, pitch = 0.2, part = "Torso" },
-			{ label = "cover", ax = 0, az = 3.0, bx = 0, bz = -1.8, pitch = -1.4, part = "Crate" },
+			{ label = "hilt", ax = -6.5, az = -3.5, bx = -6.5, bz = -5.0, pitch = 0.2, part = "Torso" },
+			{ label = "cover", ax = 0, az = 4.2, bx = 0, bz = -1.8, pitch = -1.4, part = "Crate" },
 		}
 	do
 		for _, kind in { "Quick", "Committed" } do

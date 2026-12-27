@@ -229,19 +229,22 @@ end
 local HEAD, TORSO, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG = 1, 2, 3, 4, 5, 6
 
 -- A stands behind-left of B and cuts B's right arm (pitch 0: a glance on the upper arm; -0.3: a clean cut).
-local function rightArmRig(armSlot: number?): Rig
-	return newRig({ at(-10.49, -10.02, Vector3.new(0.5, 0, 0.866).Unit), at(-6.5, -7.0, SOUTH) }, armSlot)
+local function rightArmRig(armSlot: number?, back: number?): Rig
+	-- A stands `back` studs (default 0.5: the blade now reaches farther, so the old spot cut too close) behind its old spot.
+	local facing = Vector3.new(0.5, 0, 0.866).Unit
+	local shift = back or 0.5
+	return newRig({ at(-10.49 - facing.X * shift, -10.02 - facing.Z * shift, facing), at(-6.5, -7.0, SOUTH) }, armSlot)
 end
 
 -- A cuts B's left arm from the front-right (pitch 0.05: a glance on the upper arm).
 local function leftArmRig(): Rig
-	local off = Vector3.new(math.cos(math.rad(60)) * 4.4, 0, math.sin(math.rad(60)) * 4.4)
+	local off = Vector3.new(math.cos(math.rad(60)) * 4.9, 0, math.sin(math.rad(60)) * 4.9)
 	return newRig({ at(-6.5 + off.X, -6.5 + off.Z, (-off).Unit), at(-6.5, -6.5, SOUTH) })
 end
 
 -- A cuts B's legs: pitch -1.2 reaches the right shin, -1.0 the left, from A's own side.
 local function legRig(): Rig
-	local rig = newRig({ at(-9.0, -3.5, NORTH), at(-6.5, -6.0, SOUTH) })
+	local rig = newRig({ at(-10.24, -2.26, NORTH), at(-6.5, -6.0, SOUTH) })
 	rig.pilots[1].aim = Vector3.new(2.5, 0, -2.5).Unit
 	return rig
 end
@@ -317,7 +320,7 @@ end
 T.test("duelinjury: an immediate contact damages the region once, with the right HitEvent damage", function()
 	local rig = faceToFace(4.0)
 	local a = rig.pilots[1]
-	a.pitch = 0.06
+	a.pitch = 0.1
 	tap(a, 20)
 	run(rig, 60)
 	local hit = rig.session.hits[1]
@@ -359,7 +362,7 @@ end)
 T.test("duelinjury: a duplicated or replayed packet cannot damage twice", function()
 	local rig = faceToFace(4.0)
 	local a = rig.pilots[1]
-	a.pitch = 0.06
+	a.pitch = 0.1
 	tap(a, 20)
 	a.paused = true
 	local ticks = {}
@@ -388,7 +391,7 @@ end)
 T.test("duelinjury: each cut is its own contact: serials rise, the second breaks the torso clamped", function()
 	local rig = faceToFace(4.0)
 	local a = rig.pilots[1]
-	a.pitch = 0.06
+	a.pitch = 0.1
 	tap(a, 20)
 	tap(a, 100)
 	run(rig, 160)
@@ -403,7 +406,7 @@ T.test("duelinjury: each cut is its own contact: serials rise, the second breaks
 end)
 
 T.test("duelinjury: an arena (crate) contact deals no damage", function()
-	local rig = newRig({ at(1.0, 2.6, NORTH), at(1.2, -1.5, SOUTH) })
+	local rig = newRig({ at(1.0, 4.2, NORTH), at(1.2, -1.5, SOUTH) })
 	rig.pilots[1].pitch = -1.3
 	tap(rig.pilots[1], 20)
 	run(rig, 50)
@@ -452,7 +455,7 @@ T.test("duelinjury: a real cut breaks each of the six regions from one hit short
 			rig = function()
 				return faceToFace(4.0)
 			end,
-			pitch = 0.06,
+			pitch = 0.1,
 		},
 		{ name = "LeftArm", index = LEFT_ARM, rig = leftArmRig, pitch = 0.05 },
 		{
@@ -467,7 +470,7 @@ T.test("duelinjury: a real cut breaks each of the six regions from one hit short
 			name = "LeftLeg",
 			index = LEFT_LEG,
 			rig = function()
-				return faceToFace(2.5)
+				return faceToFace(4.0)
 			end,
 			pitch = -1.2,
 		},
@@ -508,14 +511,14 @@ T.test("duelinjury: a real cut breaks each of the six regions from one hit short
 end)
 
 T.test("duelinjury: a clean committed cut deals 3, a clean quick 2, a quick glance 1 (real cuts)", function()
-	local committed = faceToFace(4.0)
-	committed.pilots[1].pitch = 0.06
+	local committed = faceToFace(2.75)
+	committed.pilots[1].pitch = 0.2
 	hold(committed.pilots[1], 20, 40)
 	run(committed, 80)
 	local hit = committed.session.hits[1]
 	T.check(hit.cut == "Committed" and hit.result == "clean" and damageOf(hit).dealt == 3, "committed clean = 3: " .. describe(hit))
 	local quick = faceToFace(4.0)
-	quick.pilots[1].pitch = 0.06
+	quick.pilots[1].pitch = 0.1
 	tap(quick.pilots[1], 20)
 	run(quick, 60)
 	local qhit = quick.session.hits[1]
@@ -614,8 +617,8 @@ end)
 
 -- B holds the sword. A cuts with a stand-in: A's hand index is set to the sword directly, because a real duel has one
 -- sword and these cases need two fighters in arms (the item stays B's; only A's swing reads it).
-local function swordRig(): Rig
-	local rig = rightArmRig(2)
+local function swordRig(back: number?): Rig
+	local rig = rightArmRig(2, back)
 	fighter(rig, 1).hand.held = SWORD
 	return rig
 end
@@ -748,7 +751,7 @@ T.test("duelinjury: A picks up the sword B dropped and cuts with it", function()
 	local swungBefore = fa.swing.swings
 	local toB = (fb.controller:getState().position - fa.controller:getState().position) * Vector3.new(1, 0, 1)
 	a.aim = toB.Unit
-	a.pitch = 0.06
+	a.pitch = 0.1
 	tap(a, a.seq + 10)
 	run(rig, 80)
 	T.check(fa.swing.swings == swungBefore + 1, "A cuts with the retrieved sword")
@@ -895,7 +898,7 @@ local BACK_OFF_RECORDS = 18
 T.test(
 	"duelinjury: a head break destroys B: no more damage, no pickup or swing, the pose says destroyed; restored after DisabledResetTime",
 	function()
-		local rig = faceToFace(2.5)
+		local rig = faceToFace(3.5)
 		local rock = itemOf(rig, ROCK)
 		rock.position = Vector3.new(-6.1, rock.position.Y, -6.0) -- lying at B's feet, never picked up by its record 1
 		local a, b = rig.pilots[1], rig.pilots[2]
@@ -914,7 +917,7 @@ T.test(
 		runCollect(rig, 50, messages)
 		local fb = fighter(rig, 2)
 		T.check(fb.injury:isBroken("LeftLeg") and fb.controller:getState().legMissing[1] == true, "the left leg is gone first")
-		a.pitch = 0.5
+		a.pitch = 0.3 -- the head is lower on one leg: 0.5 now passes over it
 		local backedOff = fighter(rig, 1).controller:getState().position
 		-- One frame at a time: the swing's contact record is read the frame the head is hit.
 		local headAlong = -1
@@ -1099,10 +1102,10 @@ end)
 -- Terminal trade: B's head and torso are one point short of breaking; B aims at A. A (pitch 0.30) is delayed by a burst,
 -- so B's cut waits for A's pose. Returns the rig and the hits in publication order.
 local function terminalTrade(tapB: number, pauseAt: number, pauseFor: number): Rig
-	local rig = swordRig()
+	local rig = swordRig(-0.5) -- 0.5 studs closer than the other sword rigs, so both blades reach (the head is hit by A's tip)
 	local a, b = rig.pilots[1], rig.pilots[2]
 	a.pitch = 0.30
-	b.aim = Vector3.new(-3.2, 0, -2.4).Unit
+	b.aim = (rig.session.spawns[1].position - rig.session.spawns[2].position).Unit
 	b.pitch = 0.1
 	nearBreak(rig, 2, HEAD)
 	nearBreak(rig, 2, TORSO)

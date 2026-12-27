@@ -489,8 +489,9 @@ T.test("duel: the pose packet size with both fighters upright, fallen and gettin
 	local gettingUp = DuelNet.encodePose(1, sources())
 	-- 10 header + 1 item count + per fighter 32 (slot, userId, seq, mode, flags, aim, assignment, hand) + 108 vectors + 16
 	-- numbers = 156 (+68 fall, +44 get-up). No items here.
-	-- Phase 3 adds each fighter's swing section: 6 bytes while the swing is Idle (50 in a swing), and 22 for a hit cue.
-	local base, fall, getUp = 1 + 8 + 4 + 1 + 1 + 3 + 4 + 10 + 9 * 12 + 4 * 4 + 6 + 6, 5 * 12 + 2 * 4, 3 * 12 + 2 * 4
+	-- Phase 3 adds each fighter's swing section: 8 bytes while the swing is Idle (52 in a swing; 6 and 50 before the Phase 9
+	-- interruption bits), 22 for a hit cue, and Phase 10's 5-byte shove section after it.
+	local base, fall, getUp = 1 + 8 + 4 + 1 + 1 + 3 + 4 + 10 + 9 * 12 + 4 * 4 + 6 + 8 + 5, 5 * 12 + 2 * 4, 3 * 12 + 2 * 4
 	T.check(buffer.len(upright) == 11 + 2 * base, "two upright: computed size")
 	T.check(buffer.len(fallen) == 11 + 2 * (base + fall), "two fallen: computed size")
 	T.check(buffer.len(gettingUp) == 11 + 2 * (base + fall + getUp), "two getting up: computed size")

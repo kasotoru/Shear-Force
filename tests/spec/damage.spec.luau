@@ -198,12 +198,12 @@ T.test("damage: real cuts, the Founder's scenarios on fresh targets", function()
 		local event = applyHit(damage, hit)
 		T.check(event ~= nil and event.broke and damage.down, "the torso breaks and the fight ends")
 	end
-	-- An arm: two clean quick cuts, low and close from the front, meet the hanging left forearm.
+	-- An arm: two clean quick cuts, low from the front (4 studs: the blade now reaches about a stud farther, so the old 2.5 is a hilt), meet the hanging left forearm.
 	do
 		local damage = Damage.new()
 		local scene = Strike.scene(world, PracticeTarget.new(OPEN, Vector3.new(0, 0, 1)))
 		for index = 1, 2 do
-			local hit = cut(scene, OPEN + Vector3.new(0, 0, 2.5), SOUTH, -math.rad(55), TAP)
+			local hit = cut(scene, OPEN + Vector3.new(0, 0, 4.0), SOUTH, -math.rad(40), TAP)
 			T.check(
 				hit ~= nil and hit.region == "LeftArm" and hit.result == "clean",
 				"clean quick arm cut " .. index .. ", got " .. describe(hit)
@@ -220,7 +220,7 @@ T.test("damage: real cuts, the Founder's scenarios on fresh targets", function()
 		local scene = Strike.scene(world, PracticeTarget.new(OPEN, Vector3.new(0, 0, 1)))
 		local regions = {}
 		for _ = 1, 2 do
-			local hit = cut(scene, OPEN + Vector3.new(0, 0, 4.0), SOUTH, -math.rad(55), TAP)
+			local hit = cut(scene, OPEN + Vector3.new(0, 0, 4.0), SOUTH, -math.rad(75), TAP)
 			T.check(
 				hit ~= nil and hit.result == "clean" and string.find(tostring(hit.region), "Leg", 1, true) ~= nil,
 				"a clean quick leg cut, got " .. describe(hit)
@@ -237,7 +237,7 @@ T.test("damage: real cuts, the Founder's scenarios on fresh targets", function()
 		T.check(not damage:isBroken(other) and damage.regions[other].damage == 0, "the opposite leg is intact")
 		T.check(not damage.down, "a leg does not end the fight")
 		-- The broken leg is out of the blade test: the same cut now meets something else or nothing.
-		local after = cut(scene, OPEN + Vector3.new(0, 0, 4.0), SOUTH, -math.rad(55), TAP)
+		local after = cut(scene, OPEN + Vector3.new(0, 0, 4.0), SOUTH, -math.rad(75), TAP)
 		T.check(after == nil or after.region ~= regions[1], "the broken leg takes no further hits, got " .. describe(after))
 	end
 end)
@@ -246,9 +246,9 @@ T.test("damage: first contact shields; a broken guard arm leaves the blade test 
 	local guard = { swing = 1.4, flail = 0.05, elbow = 1.2, wrist = 0 }
 	local guarded = PracticeTarget.new(OPEN, Vector3.new(0, 0, 1), { leftArm = guard, rightArm = guard })
 	local scene = Strike.scene(world, guarded)
-	local at = OPEN + Vector3.new(0, 0, 3.6)
+	local at = OPEN + Vector3.new(0, 0, 4.0)
 	local damage = Damage.new()
-	local first = cut(scene, at, SOUTH, -math.rad(12), HOLD)
+	local first = cut(scene, at, SOUTH, 0, HOLD)
 	T.check(
 		first ~= nil and (first.region == "LeftArm" or first.region == "RightArm"),
 		"the guard arm takes the cut, got " .. describe(first)
@@ -261,7 +261,7 @@ T.test("damage: first contact shields; a broken guard arm leaves the blade test 
 	end
 	T.check(damage.regions.Torso.damage == 0, "the torso behind took nothing")
 	Strike.removeRegion(scene, arm)
-	local second = cut(scene, at, SOUTH, -math.rad(12), HOLD)
+	local second = cut(scene, at, SOUTH, 0, HOLD)
 	T.check(second ~= nil and second.region ~= arm, "the broken arm no longer stops the blade, got " .. describe(second))
 	T.note(string.format("first %s; after the %s broke: %s", describe(first), arm, describe(second)))
 end)

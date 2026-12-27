@@ -62,7 +62,7 @@ end
 export type DebugHandlers = { select: (number) -> (), damage: (string) -> () }
 
 -- handlers: onRecover, onReset, onDebugToggle, onCursorToggle, onPickUp, onPowerPressed, onPowerReleased, onThrow,
--- onThrowReleased (Pass 3: the left button's release lets a held sword cut go), onViewToggle
+-- onThrowReleased (Pass 3: the left button's release lets a held sword cut go), onViewToggle, onShove (Phase 10: F)
 function Input.new(handlers: { [string]: () -> () }, debug: DebugHandlers?): Input
 	Input.removeStale()
 	local bindings = Tuning.Bindings
@@ -97,6 +97,8 @@ function Input.new(handlers: { [string]: () -> () }, debug: DebugHandlers?): Inp
 	pressAction("CursorToggle", bindings.CursorToggle, handlers.onCursorToggle)
 	pressAction("PickUp", bindings.PickUp, handlers.onPickUp)
 	pressAction("ViewToggle", bindings.ViewToggle, handlers.onViewToggle)
+	-- Phase 10: F is the shove (a different key from F3, the debug toggle); Tuning.Bindings.Shove may rename it.
+	pressAction("Shove", (bindings :: any).Shove or "F", handlers.onShove)
 	local throw = action(context, "Throw", Enum.InputActionType.Bool)
 	keyBinding(throw, bindings.Throw)
 	if handlers.onThrow then

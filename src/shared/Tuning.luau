@@ -539,8 +539,22 @@ Tuning.Swing = {
 	FeintRecovery = 0.22,
 	BlendIn = 0.08, -- the arm moves from the carry pose onto the swing path over this long after the press
 	-- The fan: its centre relative to the waist (right, up, forward in the attack frame) and the grip's radius.
-	Center = Vector3.new(1.3, 2.2, 0.3),
-	GripRadius = 1.15,
+	-- Pass 4 Phase 9 pose pass (the Founder: the elbow may add sword reach): the hand stays at the old carry height
+	-- (Y 2.2) and is carried further out to the side (X 2.4 against 1.3), with a shorter grip radius (0.9 against 1.15)
+	-- and the cut reaching out (Extension), so the arm is nearly straight mid-cut (wrist 0.92 quick / 0.97 committed of
+	-- the arm's length, about 0.62 before). The reach grows with it: forward tip reach (along the aim, pitch 0) 6.38
+	-- against 5.75, and the 45-degree cone (planar waist-to-tip within 45 degrees of forward) 7.92 quick / 7.88 committed
+	-- against 6.45 / 6.11.
+	Center = Vector3.new(2.4, 2.2, 0.2),
+	GripRadius = 0.9,
+	-- The cut reaches out: the grip radius grows by up to Extension studs through the Active window, peaking at
+	-- ExtensionAngle (a parabola that is 0 at ExtensionSpan either side), so the arm is nearly straight mid-cut and
+	-- bent in the draw and the recovery. The blade's reach grows with it (see Center).
+	Extension = 1.1,
+	ExtensionAngle = math.rad(25),
+	ExtensionSpan = math.rad(60), -- 0 at the quick cut's windup angle (85) and below -35, so the cut starts and ends bent
+	MinArmReach = 0.0, -- ...nor nearer than this (the draw over the shoulder pushes its grip out to keep the arm unfolded)
+	MaxArmReach = 0.97, -- a high or low aim gives way: the wrist never lies further than this share of the arm's length from the shoulder
 	GuardAngle = math.rad(35), -- where a press starts drawing from and where recovery returns to
 	-- Aim height: the crosshair ray is read at StrikeReach studs ahead of the fan centre, and the plane pitches toward
 	-- that point, within these limits. The centre also rises or drops with the pitch.
@@ -549,16 +563,33 @@ Tuning.Swing = {
 	MinAimAhead = 1.5, -- a hit nearer than this ahead is pitched toward as if this far (no near-vertical planes)
 	MaxPitchUp = math.rad(35),
 	MaxPitchDown = math.rad(75), -- deep enough for a low cut to reach the shins and, from its near face, the crate top
-	CenterRisePerPitch = 0.3, -- studs per radian of pitch
+	-- Pitch moves the fan's centre (CenterRisePerPitch studs per radian) and tilts its plane only by PlaneTilt of the
+	-- pitch, so a cut stays a mostly horizontal sweep and a high or low aim mostly changes where it passes.
+	CenterRisePerPitch = 0.9,
+	PlaneTilt = 0.6,
+	-- Deep downward aim: beyond DeepOnset (radians below level) the plane tilts further, in a squared ramp that reaches
+	-- DeepPlaneTilt radians more at the lowest aim (MaxPitchDown). With the crate top at Y 1.0, the lowest cut's tip then
+	-- sweeps down to about Y 0.8 (it was 1.4-1.6, over the crate and onto the legs behind it), so the crate intercepts a
+	-- low cut aimed past it; a moderate low aim (to about -1.0) is unchanged and still meets the legs. Level and up are
+	-- unchanged. The centre is not dropped further (the arm could not reach the grip).
+	DeepOnset = 0.9,
+	DeepPlaneTilt = 0.26,
+	DeepCenterForward = 0.6, -- studs: the centre also moves forward so the lowest cut still reaches a leg 4 studs out
 	ElbowHint = Vector3.new(0.5, -0.8, -0.3), -- where the elbow points while swinging (right, up, forward)
-	HandUpNormal = 1.0, -- studs: share of the plane normal in the wrist direction, so the hand frame never flips
+	HandUpShoulder = 0.5, -- the hand's up axis (toward the wrist) is this much of the unit direction to the shoulder across the blade...
+	HandUpFade = 2.5, -- studs: nearer the shoulder than this the shoulder direction counts for less (the normal takes over)
+	HandUpNormal = -1.0, -- ...and this much of the plane's normal (negative: the wrist hangs below the grip), so the hand frame never flips
+	WristCock = math.rad(0), -- the hand rests this far cocked back along the blade (armChain adds more only when the forearm needs clearing)
+	CockGain = 1.0, -- radians of extra cock per radian the hand falls short of HandClear
+	MaxCock = math.rad(50), -- the most the hand cocks further back to stay clear of the forearm
+	HandClear = math.rad(80), -- least angle between the hand's up axis and the forearm (Swing.armChain): never folded back
 	Quick = {
 		Windup = 0.10, -- from the release (the draw already started at the press)
 		Active = 0.12,
 		Recovery = 0.22,
 		WindupAngle = math.rad(85),
 		EndAngle = math.rad(-55),
-		Roll = math.rad(12), -- plane roll: the right side higher, a flat cut
+		Roll = math.rad(3), -- plane roll: the right side higher, an almost horizontal cut
 	},
 	Committed = {
 		Windup = 0.40, -- from the press: the full draw; a release before it completes the draw first
@@ -566,13 +597,51 @@ Tuning.Swing = {
 		Recovery = 0.52,
 		WindupAngle = math.rad(140), -- drawn back over the shoulder
 		EndAngle = math.rad(-65),
-		Roll = math.rad(38), -- a diagonal cut, high right to low left
+		Roll = math.rad(12), -- a slightly diagonal cut, high right to low left
 	},
 }
 
 -- Pass 3 Phase 2: the blade's contact test (Strike.luau). The cutting blade runs from BladeStart past the grip to the
 -- tip; it is sampled every SampleSpacing studs and each sample is swept as a BladeRadius sphere along the arc, in
 -- sub-steps of at most MaxSubAngle.
+-- Pass 4 Phase 9: a thrown rock can break a sword preparation (Swing.interrupt, applied by DuelSession from the item
+-- impact). Only a preparation still Held (before the release, the commitment point) is exposed; a cut after its release
+-- follows through. A qualifying impact is a fighter hit (never the crate) by an item at least MinSpeed fast (a quick toss
+-- is 36, a charged throw is faster) on one of Regions (legs do not count). One interruption per flight (a flight strikes
+-- a fighter once), and Immunity seconds after one the fighter cannot be interrupted again, so rapid rocks cannot lock a
+-- fighter out; Recovery is the blade's lowering (longer than Swing.FeintRecovery: it can be punished).
+Tuning.Interrupt = {
+	MinSpeed = 38, -- studs/s of the item at impact
+	Regions = { "Head", "Torso", "LeftArm", "RightArm" },
+	Recovery = 0.45, -- seconds
+	Immunity = 0.8, -- seconds from the interruption
+}
+
+-- Pass 4 Phases 10-11: the shove (Shove.luau for the attacker's timers and the kick formula, DuelSession for the
+-- server's checks, Controller.shove for the effect on the torso). Reach is planar centre to centre; ConeCos the facing
+-- (the record's aim against the direction to the target); the cover ray runs CoverHeight above the floor so the low crate
+-- blocks it. The kick goes through the balance physics (a torso rate and a little velocity), so a fall only comes from
+-- the catch failing: Base 1.8 rad/s tips a stable target into a short stumble that recovers in about half a second; across-the-push speed and a stumble in
+-- progress raise it (to MaxKick). A repeat within Immunity gets RepeatScale of the kick.
+Tuning.Shove = {
+	Reach = 3.2,
+	MaxDy = 1.5,
+	ConeCos = 0.64, -- about 50 degrees each side
+	CoverHeight = 0.6,
+	Cooldown = 1.2, -- seconds before the attacker can start another
+	Recovery = 0.35, -- seconds the attacker cannot cut, press power or throw
+	RecoveryMove = 0.6, -- movement scale during the recovery
+	Base = 1.8, -- rad/s torso kick on a stable target (a visible stumble step, no fall)
+	SidewaysGain = 1.2, -- extra share of Base at SidewaysSpeed across the push
+	SidewaysSpeed = 10, -- studs/s across the push for the full sideways gain
+	StumbleGain = 0.6, -- extra share of Base at full stumbleBlend
+	MaxKick = 4.2,
+	Speed = 7.0, -- studs/s: initial slide speed along the push (Controller.shove); it dies at SlideDecay: about Speed / SlideDecay studs
+	SlideDecay = 7, -- 1/s
+	Immunity = 2.0, -- seconds after a shove took effect in which another one counts at RepeatScale
+	RepeatScale = 0.35,
+}
+
 Tuning.Strike = {
 	BladeStart = 0.55, -- studs from the grip: the hilt and guard before this do not cut
 	SampleSpacing = 0.25,
@@ -712,7 +781,7 @@ Tuning.Touch = {
 		ThrowPrep = { right = 0.48, bottom = 0.14, size = 0.2 },
 		Interact = { right = 0.42, bottom = 0.4, size = 0.17 },
 		Recover = { right = 0.18, bottom = 0.5, size = 0.17 },
-		Shove = { right = 0.68, bottom = 0.34, size = 0.15 }, -- reserved for the later shove; drawn disabled
+		Shove = { right = 0.66, bottom = 0.34, size = 0.17 }, -- Phase 10: SHOVE, dimmed during its cooldown
 	},
 	CentreClear = { halfWidth = 130, above = 56, below = 64 }, -- px around the viewport centre kept free of active buttons (the throw HUD)
 	ZoneGap = 8, -- px between the stick zone and the button arc
@@ -737,6 +806,7 @@ Tuning.Bindings = {
 	PowerThrow = "MouseRightButton", -- Pass 2: hold to charge, release to set the power; press again to cancel it
 	Throw = "MouseLeftButton", -- Pass 2: throw the held item at the set power; Pass 3: otherwise cut with the sword
 	ViewToggle = "Q", -- Pass 2: first person or the shoulder view
+	Shove = "F", -- Phase 10: short-range shove (duel only); Space stays get-up (Recover)
 }
 
 return Tuning

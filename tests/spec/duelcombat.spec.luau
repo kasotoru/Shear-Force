@@ -192,7 +192,7 @@ end
 -- Sword contact on the server
 
 T.test("duelcombat: a quick tap and a committed hold both land, as their own cut", function()
-	local rig = faceToFace(3.5)
+	local rig = faceToFace(4.0)
 	local a = rig.pilots[1]
 	a.pitch = 0.2
 	tap(a, 20)
@@ -216,7 +216,7 @@ end)
 
 T.test("duelcombat: a moving opponent is hit where it is when the blade gets there", function()
 	local points: { Vector3 } = {}
-	for _, r in { 10, 40, 70 } do
+	for _, r in { 10, 30, 50 } do
 		local rig = newRig({ at(-6.5, -3.5, NORTH), at(-2.5, -7.0, SOUTH) })
 		rig.pilots[1].pitch = 0.2
 		rig.pilots[2].move = function(seq: number): Vector3
@@ -229,7 +229,7 @@ T.test("duelcombat: a moving opponent is hit where it is when the blade gets the
 		table.insert(points, hits[1].point)
 	end
 	T.check(points[1].X > points[2].X + 1 and points[2].X > points[3].X + 1, "the contact moves west with B as the swing is later")
-	T.note(string.format("duelcombat: contact x %.2f, %.2f, %.2f for swings at records 10, 40, 70", points[1].X, points[2].X, points[3].X))
+	T.note(string.format("duelcombat: contact x %.2f, %.2f, %.2f for swings at records 10, 30, 50", points[1].X, points[2].X, points[3].X))
 	-- Late enough, B has walked out of reach.
 	local rig = newRig({ at(-6.5, -3.5, NORTH), at(-2.5, -7.0, SOUTH) })
 	rig.pilots[1].pitch = 0.2
@@ -243,7 +243,7 @@ end)
 
 T.test("duelcombat: high and low aim reach different regions", function()
 	local function aimed(pitch: number): DuelSession.HitEvent?
-		local rig = faceToFace(2.5)
+		local rig = faceToFace(4.0)
 		rig.pilots[1].pitch = pitch
 		tap(rig.pilots[1], 20)
 		run(rig, 50)
@@ -621,10 +621,18 @@ T.test("duelcombat: a late defender gets the contact smooth delivery gives (targ
 	run(smooth, 70)
 	local reference = smooth.session.hits[1]
 	T.check(#smooth.session.hits == 1 and reference ~= nil, "setup: smooth delivery gives one hit")
-	-- The baseline: one Quick torso glance on attacker record 62.
+	-- The baseline: one Quick torso glance on attacker record 63 (62 before the Phase 9 pose pass: the cut's plane is flatter,
+	-- so the blade meets the walking B one record later). The press is record 40, the release 41: Active runs from record
+	-- 41 + Windup to 41 + Windup + Active (about 53 to 67), and the contact lies inside it, 10 records after it opens.
 	T.check(reference.target == 2 and reference.cut == "Quick", "baseline: a Quick cut on B: " .. describe(reference))
 	T.check(tostring(reference.region) == "Torso" and reference.result == "glance", "baseline: a torso glance: " .. describe(reference))
-	T.check(reference.seq == 62, "baseline: attacker record 62, got " .. reference.seq)
+	local activeFrom = 41 + math.floor(Tuning.Swing.Quick.Windup * Tuning.Simulation.StepRate + 0.5)
+	local activeTo = activeFrom + math.ceil(Tuning.Swing.Quick.Active * Tuning.Simulation.StepRate)
+	T.check(
+		reference.seq >= activeFrom and reference.seq <= activeTo,
+		"baseline: the contact is inside Active, records " .. activeFrom .. " to " .. activeTo
+	)
+	T.check(reference.seq == 63, "baseline: attacker record 63, got " .. reference.seq)
 	T.note("duelcombat late-defender: hits=" .. #smooth.session.hits .. " " .. contactLine("smooth", reference, nil))
 
 	local late = movingRig()
@@ -756,7 +764,13 @@ T.test("duelcombat: a defender's catch-up split across updates matches smooth de
 		reference.target == 2 and reference.cut == "Quick" and tostring(reference.region) == "Torso" and reference.result == "glance",
 		"baseline: a Quick torso glance: " .. describe(reference)
 	)
-	T.check(reference.seq == 62, "baseline: attacker record 62, got " .. reference.seq)
+	local activeFrom = 41 + math.floor(Tuning.Swing.Quick.Windup * Tuning.Simulation.StepRate + 0.5)
+	local activeTo = activeFrom + math.ceil(Tuning.Swing.Quick.Active * Tuning.Simulation.StepRate)
+	T.check(
+		reference.seq >= activeFrom and reference.seq <= activeTo,
+		"baseline: the contact is inside Active, records " .. activeFrom .. " to " .. activeTo
+	)
+	T.check(reference.seq == 63, "baseline: attacker record 63, got " .. reference.seq)
 	T.note(splitLine("smooth", smooth, reference))
 	T.note(steppedLine("smooth", smoothSteps))
 
@@ -1611,9 +1625,9 @@ T.test("duelcombat: the pose codec carries the swing and the last hit", function
 end)
 
 T.test("duelcombat: smoke: a clean committed torso cut deals 3 and destroys; the break is replicated and restored", function()
-	local rig = faceToFace(4.0)
+	local rig = faceToFace(2.75)
 	local a = rig.pilots[1]
-	a.pitch = 0.06
+	a.pitch = 0.2
 	hold(a, 20, 40)
 	run(rig, 80)
 	local hit = rig.session.hits[1]

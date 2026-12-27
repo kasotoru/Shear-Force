@@ -5,7 +5,7 @@
 -- right half to aim, through the same CameraRig sampling path as the mouse. Buttons sit in a thumb arc at the lower right:
 -- CUT (Attack: tap = quick cut, hold and release = committed cut; with throw power pending it throws once), POWER (Throw
 -- Prep: hold to charge, release to set the power), TAKE (Interact, dimmed with no pickup target), STAND (Recover, only
--- while down) and a disabled SHOVE slot reserved for the later shove. CUT and POWER also aim while held: keep the thumb on
+-- while down) and SHOVE (Phase 10: a short push, dimmed while its cooldown runs). CUT and POWER also aim while held: keep the thumb on
 -- the button and drag.
 --
 -- This module draws and routes only. Touches (UserInputService TouchStarted/Moved/Ended) go to TouchGestures, the pure
@@ -33,14 +33,14 @@ local BUTTON_COLORS: { [string]: Color3 } = {
 	ThrowPrep = Color3.fromRGB(255, 190, 70),
 	Interact = Color3.fromRGB(110, 210, 255),
 	Recover = Color3.fromRGB(120, 235, 140),
-	Shove = Color3.fromRGB(170, 170, 170),
+	Shove = Color3.fromRGB(200, 170, 255),
 }
 local BUTTON_NAMES = { "Attack", "ThrowPrep", "Interact", "Recover", "Shove" }
 
 local TouchControls = {}
 TouchControls.__index = TouchControls
 
--- handlers: onThrow, onThrowReleased, onPowerPressed, onPowerReleased, onPickUp, onRecover (the Duel's own functions).
+-- handlers: onThrow, onThrowReleased, onPowerPressed, onPowerReleased, onPickUp, onRecover, onShove (the Duel's own functions).
 -- beforeCancel runs before a cancel releases held buttons (Duel's focus-loss reset, so a pending cancel beats a stray edge).
 export type TouchControls = typeof(setmetatable(
 	{} :: {
@@ -60,6 +60,7 @@ export type TouchControls = typeof(setmetatable(
 		connections: { RBXScriptConnection },
 		canRecover: boolean,
 		canInteract: boolean,
+		canShove: boolean,
 	},
 	TouchControls
 ))
@@ -155,8 +156,8 @@ function TouchControls.new(handlers: { [string]: () -> () }, beforeCancel: () ->
 		connections = {},
 		canRecover = false,
 		canInteract = false,
+		canShove = true,
 	}, TouchControls)
-	gestures:setEnabled("Shove", false)
 	gestures:setEnabled("Recover", false)
 
 	local function relayout()
@@ -239,7 +240,7 @@ function TouchControls.toViewport(_self: TouchControls, position: Vector3): Vect
 	return Vector2.new(position.X + inset.X, position.Y + inset.Y)
 end
 
-local PRESS_HANDLER = { Attack = "onThrow", ThrowPrep = "onPowerPressed", Interact = "onPickUp", Recover = "onRecover" }
+local PRESS_HANDLER = { Attack = "onThrow", ThrowPrep = "onPowerPressed", Interact = "onPickUp", Recover = "onRecover", Shove = "onShove" }
 local RELEASE_HANDLER = { Attack = "onThrowReleased", ThrowPrep = "onPowerReleased" }
 
 -- Gesture events to the Duel's own handlers (the ones the desktop InputActions call).
@@ -299,8 +300,9 @@ function TouchControls.setActive(self: TouchControls, on: boolean)
 end
 
 -- Per frame from the Duel: what the fighter can do right now.
-function TouchControls.setContext(self: TouchControls, canRecover: boolean, canInteract: boolean)
-	self.canRecover, self.canInteract = canRecover, canInteract
+-- `canShove` is false while the shove's cooldown or recovery runs (the button dims; a press then does nothing anyway).
+function TouchControls.setContext(self: TouchControls, canRecover: boolean, canInteract: boolean, canShove: boolean?)
+	self.canRecover, self.canInteract, self.canShove = canRecover, canInteract, canShove ~= false
 	self.gestures:setEnabled("Recover", canRecover)
 	self:draw()
 end
@@ -319,12 +321,9 @@ function TouchControls.draw(self: TouchControls)
 		local textTransparency = 0
 		if name == "Recover" then
 			frame.Visible = self.canRecover or held
-		elseif name == "Interact" and not self.canInteract and not held then
-			transparency = 0.85 -- dim: nothing to take
+		elseif not held and ((name == "Interact" and not self.canInteract) or (name == "Shove" and not self.canShove)) then
+			transparency = 0.85 -- dim: nothing to take, or cooling down
 			textTransparency = 0.5
-		elseif name == "Shove" then
-			transparency = 0.9 -- reserved: disabled, kept faint so it never competes with the centre of the screen
-			textTransparency = 0.75
 		end
 		frame.BackgroundTransparency = transparency
 		local label = frame:FindFirstChild("Label") :: TextLabel?

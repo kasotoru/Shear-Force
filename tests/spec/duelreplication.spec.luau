@@ -287,7 +287,7 @@ end
 -- B (slot 2) holds the real one. A stands behind-left of B and cuts its right arm.
 
 local function armRig(): Rig
-	local rig = newRig({ at(-10.49, -10.02, Vector3.new(0.5, 0, 0.866).Unit), at(-6.5, -7.0, SOUTH) }, 2)
+	local rig = newRig({ at(-10.74, -10.45, Vector3.new(0.5, 0, 0.866).Unit), at(-6.5, -7.0, SOUTH) }, 2)
 	fighter(rig, 1).hand.held = SWORD
 	rig.observers = { newObserver(), newObserver() }
 	return rig
@@ -415,6 +415,7 @@ T.test("duelreplication: two observers of one broadcast agree through a cut, a d
 	T.check(observed(o1, 2).hand.held == 0, "B holds nothing")
 
 	-- 4. A leg break.
+	standOff(rig, 4.0) -- the blade reaches about a stud farther now: from 1.5 studs a leg cut is a hilt contact
 	local legHit = breakRegion(rig, { LEFT_LEG, RIGHT_LEG }, { -1.2, -1.0, -1.4, -0.8, -1.6 })
 	T.check(legHit ~= nil, "a leg break was reached: " .. line(fb.injury:values()))
 	agree(o1, o2, { 1, 2 }, "leg break")
@@ -446,7 +447,7 @@ end)
 -- 2. Movement consequences in the pose
 
 local function legRig(): Rig
-	local rig = newRig({ at(-9.0, -3.5, NORTH), at(-6.5, -6.0, SOUTH) }, 1)
+	local rig = newRig({ at(-10.24, -2.26, NORTH), at(-6.5, -6.0, SOUTH) }, 1)
 	rig.pilots[1].aim = Vector3.new(2.5, 0, -2.5).Unit
 	rig.observers = { newObserver() }
 	return rig
@@ -503,7 +504,7 @@ T.test("duelreplication: the pose carries the consequences: hop after one leg, c
 	T.check(crawl < hop, string.format("crawl %.2f is slower than hop %.2f", crawl, hop))
 
 	-- Destroyed (a head break from the front, as duelinjury.spec does).
-	local rig3 = newRig({ at(-6.5, -3.5, NORTH), at(-6.5, -6.0, SOUTH) }, 1)
+	local rig3 = newRig({ at(-6.5, -3.5, NORTH), at(-6.5, -7.5, SOUTH) }, 1)
 	rig3.observers = { newObserver() }
 	local o3 = rig3.observers[1]
 	nearBreak(rig3, 2, HEAD)
@@ -526,6 +527,7 @@ local function injuredRig(): Rig
 	cut(rig, -0.3)
 	cut(rig, -0.3)
 	fetchSword(rig)
+	standOff(rig, 4.0)
 	breakRegion(rig, { LEFT_LEG, RIGHT_LEG }, { -1.2, -1.0, -1.4, -0.8, -1.6 })
 	run(rig, 30)
 	return rig
@@ -569,7 +571,7 @@ end)
 
 -- B holds the sword and has lost a leg; A is slightly hurt (setup).
 local function holdingRig(): Rig
-	local rig = newRig({ at(-9.0, -3.5, NORTH), at(-6.5, -6.0, SOUTH) }, 2)
+	local rig = newRig({ at(-10.24, -2.26, NORTH), at(-6.5, -6.0, SOUTH) }, 2)
 	fighter(rig, 1).hand.held = SWORD -- A's stand-in
 	rig.pilots[1].aim = Vector3.new(2.5, 0, -2.5).Unit
 	rig.observers = { newObserver(), newObserver() }

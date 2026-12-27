@@ -25,6 +25,7 @@ local DuelNet = require(script.Parent.DuelNet)
 local DuelItems = require(script.Parent.DuelItems)
 local Pickups = require(script.Parent.Pickups)
 local Swing = require(script.Parent.Swing)
+local Shove = require(script.Parent.Shove)
 
 local DuelEdges = {}
 
@@ -38,6 +39,7 @@ export type Input = {
 	handMode: DuelNet.HandMode,
 	held: number,
 	pendingPrimaryUp: boolean?, -- the left button came up since the last record
+	pendingShove: boolean?, -- Phase 10: F or the touch Shove button was pressed since the last record
 	pendingFeint: boolean?, -- Phase 7: Throw Prep pressed while the predicted swing is Held: call the preparation off
 	swingPhase: string?, -- the predicted swing's phase ("Idle" when nil)
 }
@@ -94,10 +96,11 @@ function DuelEdges.build(input: Input): (DuelNet.Actions?, boolean)
 	if not input.cancelPending and input.pendingThrow then
 		throw = true
 	end
-	if down or up or throw or pickup ~= 0 or primaryUp or swingCancel then
+	local shove = input.pendingShove == true
+	if down or up or throw or pickup ~= 0 or primaryUp or swingCancel or shove then
 		local edges: DuelNet.Actions = {}
 		edges.powerDown, edges.powerUp, edges.throw, edges.pickup = down, up, throw, pickup
-		edges.primaryUp, edges.swingCancel = primaryUp, swingCancel
+		edges.primaryUp, edges.swingCancel, edges.shove = primaryUp, swingCancel, shove
 		return edges, cancel
 	end
 	return nil, cancel
@@ -109,7 +112,27 @@ end
 -- What a replayed record carries: the tick, the step, whether the fighter was on its feet, and the swing's pivot (the
 -- waist of the body after the step).
 -- `cap` is the throw cap in force (DuelInjury.throwCap: light throws only with no legs; nil is 1).
-export type Record = { tick: DuelNet.Tick, dt: number, onFeet: boolean, waist: Vector3, cap: number? }
+-- `shove` is the fighter's Shove timers (nil: none) and `upright` whether its mode is Upright (nil: onFeet): a shove starts
+-- only from an upright body.
+export type Record = {
+	tick: DuelNet.Tick,
+	dt: number,
+	onFeet: boolean,
+	waist: Vector3,
+	cap: number?,
+	shove: Shove.Shove?,
+	upright: boolean?,
+}
+
+-- Whether a shove record starts one: the Shove timers allow it, the body is upright, no cut is under way (before or
+-- after this record's own edges) and no throw is pending. The server and the owner's prediction call this in the same
+-- place in the record's order, so they agree. Starting it spends the timers; the effect on a target is the server's.
+function DuelEdges.startsShove(shove: Shove.Shove?, tick: DuelNet.Tick, upright: boolean, cutBusy: boolean, handMode: string): boolean
+	if shove == nil or not DuelNet.shoves(tick) then
+		return false
+	end
+	return Shove.tryStart(shove, upright and not cutBusy and handMode == "Idle")
+end
 
 -- One record, in the server's per-record order: power down/up (refused while a cut is under way), primary down (a throw
 -- when a power is pending, otherwise a held sword starts a cut), primary up (releases the cut), a swing cancel, then
@@ -120,11 +143,16 @@ function DuelEdges.stepFighter(hand: DuelNet.Hand, cut: Swing.Swing, record: Rec
 	local def = if hand.held ~= 0 then Pickups.defs()[hand.held] else nil
 	local item = if def then { id = def.id } else nil
 	local pendingBefore = hand.mode ~= "Idle"
-	local result = DuelItems.stepHand(hand, tick, record.dt, hand.held ~= 0, record.onFeet, def, cut:busy(), record.cap)
+	local shove = record.shove
+	if shove then
+		Shove.step(shove, record.dt)
+	end
+	local lockout = shove ~= nil and Shove.busy(shove) -- a shove's recovery refuses a power press and a cut
+	local result = DuelItems.stepHand(hand, tick, record.dt, hand.held ~= 0, record.onFeet, def, cut:busy() or lockout, record.cap)
 	-- The aim is the record's own quantized yaw and pitch (the server's rule: no crosshair ray). A press starts a cut only
 	-- with no throw pending before or after this record's power edges, and none thrown by it.
 	cut:setAim(DuelNet.aimOf(tick), DuelNet.pitchOf(tick))
-	if DuelNet.primaryDown(tick) and record.onFeet and not pendingBefore and hand.mode == "Idle" and result ~= "throw" then
+	if DuelNet.primaryDown(tick) and record.onFeet and not pendingBefore and hand.mode == "Idle" and result ~= "throw" and not lockout then
 		cut:begin(item :: any)
 	end
 	if DuelNet.primaryUp(tick) then
@@ -136,6 +164,7 @@ function DuelEdges.stepFighter(hand: DuelNet.Hand, cut: Swing.Swing, record: Rec
 			cut:feint()
 		end
 	end
+	DuelEdges.startsShove(shove, tick, if record.upright == nil then record.onFeet else record.upright, cut:busy(), hand.mode)
 	local heldDef = if hand.held ~= 0 then Pickups.defs()[hand.held] else nil
 	cut:stepHeld(record.dt, if heldDef then heldDef.id else nil, record.onFeet, record.waist)
 	return result
@@ -148,7 +177,8 @@ function DuelEdges.predictsThrow(hand: DuelNet.Hand, cut: Swing.Swing, record: R
 	end
 	local probe = DuelItems.copyHand(hand)
 	local def = Pickups.defs()[hand.held]
-	return DuelItems.stepHand(probe, record.tick, record.dt, true, record.onFeet, def, cut:busy(), record.cap) == "throw"
+	local lockout = record.shove ~= nil and record.shove.recovery - record.dt > 1e-9 -- as stepFighter sees it after stepping the timer
+	return DuelItems.stepHand(probe, record.tick, record.dt, true, record.onFeet, def, cut:busy() or lockout, record.cap) == "throw"
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -266,6 +296,7 @@ export type CueInput = {
 	drawElapsed: number,
 	drawDuration: number,
 	locked: boolean?, -- false in a Recovery marks a feint's (Swing.recoveryLength); nil counts as a cut's
+	interrupted: boolean?, -- true in a Recovery marks a rock interruption's (Tuning.Interrupt.Recovery)
 }
 
 local function share(value: number, total: number): number
@@ -295,7 +326,7 @@ function DuelEdges.swingCue(state: CueInput, out: Cue?): Cue
 	elseif phase == "Active" then
 		cue.progress = share(state.time, Swing.timing((kind or "Quick") :: Swing.Kind).Active)
 	else
-		cue.progress = share(state.time, Swing.recoveryLength(kind :: Swing.Kind?, state.locked))
+		cue.progress = share(state.time, Swing.recoveryLength(kind :: Swing.Kind?, state.locked, state.interrupted))
 	end
 	return cue
 end

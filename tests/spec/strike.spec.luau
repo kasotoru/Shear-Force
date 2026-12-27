@@ -118,7 +118,7 @@ T.test("strike: high cuts take the head, low cuts a leg, from the front and both
 		local high = cut(openScene, front, SOUTH, math.rad(15), hold).hit
 		T.check(high ~= nil and high.region == "Head", "high from the front: head, got " .. describe(high))
 		-- From 4 studs out: closer in, the long arms (1.4 + 1.3) hang the target's left hand in front of its thigh.
-		local low = cut(openScene, OPEN + Vector3.new(0, 0, 4.0), SOUTH, -math.rad(55), hold).hit
+		local low = cut(openScene, OPEN + Vector3.new(0, 0, 4.0), SOUTH, -math.rad(75), hold).hit
 		T.check(low ~= nil and (low.region == "LeftLeg" or low.region == "RightLeg"), "low from the front: a leg, got " .. describe(low))
 	end
 	-- From each side the near side's parts take it: the cut sweeps from the attacker's right.
@@ -129,7 +129,7 @@ T.test("strike: high cuts take the head, low cuts a leg, from the front and both
 		T.check(high ~= nil and high.region == "Head", "high from side " .. side .. ": head, got " .. describe(high))
 		local level = cut(openScene, at, facing, 0, TAP).hit
 		T.check(level ~= nil and level.region == "Torso", "level from side " .. side .. ": torso, got " .. describe(level))
-		local low = cut(openScene, OPEN + Vector3.new(side * 3, 0, 0), facing, -math.rad(65), TAP).hit
+		local low = cut(openScene, OPEN + Vector3.new(side * 3.5, 0, 0), facing, -math.rad(75), TAP).hit
 		T.check(
 			low ~= nil and (low.region == "LeftLeg" or low.region == "RightLeg"),
 			"low from side " .. side .. ": a leg, got " .. describe(low)
@@ -143,9 +143,9 @@ T.test("strike: an arm in front of the torso takes the contact", function()
 	local guard = { swing = 1.4, flail = 0.05, elbow = 1.2, wrist = 0 }
 	local guarded = PracticeTarget.new(OPEN, Vector3.new(0, 0, 1), { leftArm = guard, rightArm = guard })
 	local scene = Strike.scene(world, guarded)
-	local at = OPEN + Vector3.new(0, 0, 3.6)
-	local relaxed = cut(openScene, at, SOUTH, -math.rad(12), HOLD).hit
-	local shielded = cut(scene, at, SOUTH, -math.rad(12), HOLD).hit
+	local at = OPEN + Vector3.new(0, 0, 5.5) -- the blade reaches about a stud farther now: the forearm is met at the blade, not the hilt
+	local relaxed = cut(openScene, at, SOUTH, math.rad(10), HOLD).hit
+	local shielded = cut(scene, at, SOUTH, math.rad(10), HOLD).hit
 	T.check(
 		shielded ~= nil and (shielded.region == "LeftArm" or shielded.region == "RightArm"),
 		"the guarding arm is hit, got " .. describe(shielded)

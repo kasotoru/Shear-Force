@@ -30,6 +30,7 @@ local Tuning = require(script.Parent.Tuning)
 local Pickups = require(script.Parent.Pickups)
 local ItemFlight = require(script.Parent.ItemFlight)
 local Strike = require(script.Parent.Strike)
+local ArmChain = require(script.Parent.ArmChain)
 
 local Settings = Tuning.Swing
 local Rig = Tuning.Rig
@@ -108,6 +109,8 @@ export type SwingState = {
 	hit: boolean,
 	swings: number,
 	hits: number,
+	interrupts: number, -- Phase 9: preparations a rock impact broke (Swing.interrupt); only rises (u16 on the wire)
+	interrupted: boolean, -- this Recovery is an interruption's (Tuning.Interrupt.Recovery long)
 	allowCommitted: boolean,
 	enabled: boolean,
 }
@@ -140,6 +143,8 @@ export type Swing = typeof(setmetatable(
 		recoverFrom: number, -- the angle recovery starts from (the end angle, or where the blade stopped)
 		hit: Hit?, -- this swing's contact, if any (kept after the swing for the debug view)
 		hits: number,
+		interrupts: number, -- preparations a rock impact broke (Swing.interrupt); also counted in `cancels`
+		interrupted: boolean, -- the current Recovery is an interruption's, not a feint's or a cut's
 		outcome: string, -- how the last cut ended: "cutting", "no contact", "<region> clean|glance|hilt", "stopped by <box>"
 		trail: { Vector3 }, -- the tip's swept path through this swing's active window
 		-- Phase 4 limits (Swing.setLimits): which hand holds, whether a hold may become the committed cut, whether
@@ -168,11 +173,15 @@ local function startRecovery(self: Swing, from: number)
 	self.phase = "Recovery"
 	self.time = 0
 	self.recoverFrom = from
+	self.interrupted = false
 end
 
 -- How long a recovery lasts: a cut's (`locked`) by its kind, a feint's (not locked) the short fixed lowering. A state
 -- that does not say whether it is locked counts as a cut.
-function Swing.recoveryLength(kind: Kind?, locked: boolean?): number
+function Swing.recoveryLength(kind: Kind?, locked: boolean?, interrupted: boolean?): number
+	if interrupted == true then
+		return Tuning.Interrupt.Recovery
+	end
 	if locked == false then
 		return Settings.FeintRecovery
 	end
@@ -181,7 +190,7 @@ end
 
 -- The length of this swing's Recovery (when it is in one).
 function Swing.recoveryTime(self: Swing): number
-	return Swing.recoveryLength(self.kind, self.locked)
+	return Swing.recoveryLength(self.kind, self.locked, self.interrupted)
 end
 
 -- `scene` (Strike.scene) is what the blade can hit; without it the swing sweeps nothing (Phase 1 behaviour).
@@ -209,6 +218,8 @@ function Swing.new(scene: Strike.Scene?): Swing
 		recoverFrom = Settings.GuardAngle,
 		hit = nil :: Hit?,
 		hits = 0,
+		interrupts = 0,
+		interrupted = false,
 		outcome = "",
 		trail = {},
 		side = 1,
@@ -252,6 +263,7 @@ function Swing.cancel(self: Swing, why: string): boolean
 	self.itemId = nil
 	self.pressTime, self.engaged, self.time = 0, 0, 0
 	self.locked = false
+	self.interrupted = false
 	return was
 end
 
@@ -272,6 +284,28 @@ function Swing.feint(self: Swing): boolean
 	self.cancels += 1
 	self.feints += 1
 	self.lastEvent = "feinted"
+	return true
+end
+
+-- A rock impact breaks the preparation (Phase 9): only while Held (before the release), like a feint, so a cut after its
+-- release is never interrupted. The blade lowers from where the draw has got to through a Recovery of
+-- Tuning.Interrupt.Recovery (longer than a feint's, so it can be punished); no swing is counted and nothing is swept.
+-- Returns whether it took effect; in any other phase it does nothing. The caller applies the strength, region and
+-- immunity rules (DuelSession).
+function Swing.interrupt(self: Swing): boolean
+	if self.phase ~= "Held" then
+		return false
+	end
+	self.kind = self.kind or "Quick"
+	startRecovery(self, drawAngle(self.draw))
+	self.locked = false
+	self.interrupted = true
+	self.hit = nil
+	self.outcome = "interrupted"
+	table.clear(self.trail)
+	self.cancels += 1
+	self.interrupts += 1
+	self.lastEvent = "interrupted"
 	return true
 end
 
@@ -303,12 +337,55 @@ local function frame(forward: Vector3): (Vector3, Vector3)
 	return forward, Vector3.new(-forward.Z, 0, forward.X) -- forward, right
 end
 
+-- The deep-aim ramp: 0 at and above -DeepOnset, rising as a square to 1 at the lowest aim (-MaxPitchDown). Only a deep
+-- downward aim gets the extra tilt below, so a moderate low cut still reaches the legs and only the lowest ones
+-- sweep down to the crate top (cover).
+local function deep(pitch: number): number
+	local s = math.clamp((-pitch - Settings.DeepOnset) / math.max(Settings.MaxPitchDown - Settings.DeepOnset, 1e-6), 0, 1)
+	return s * s
+end
+
+-- How far the fan's centre has risen (negative: dropped) at aim `pitch`, and by how much the plane tilts. Level and up are
+-- the plain linear rules; a deep downward aim adds DeepPlaneTilt radians (at the lowest aim). The centre is not dropped
+-- further: it would pull the grip out of the arm's reach.
+local function centerRise(pitch: number): number
+	return pitch * Settings.CenterRisePerPitch
+end
+
+local function planeTilt(pitch: number): number
+	return pitch * Settings.PlaneTilt - Settings.DeepPlaneTilt * deep(pitch)
+end
+
 -- The fan's centre for a waist and aim (it rises and drops with the aim height).
 function Swing.center(waist: Vector3, aim: Aim): Vector3
 	local forward, right = frame(aim.forward)
 	right *= aim.side or 1
 	local c = Settings.Center
-	return waist + right * c.X + UP * (c.Y + aim.pitch * Settings.CenterRisePerPitch) + forward * c.Z
+	return waist + right * c.X + UP * (c.Y + centerRise(aim.pitch)) + forward * (c.Z + Settings.DeepCenterForward * deep(aim.pitch))
+end
+
+-- The plane pitch that makes a cut pass `rise` studs above the level fan centre at `ahead` studs along the aim: the
+-- centre rises CenterRisePerPitch per radian and the plane tilts by PlaneTilt of the pitch (plus the deep-aim extras), so it solves centerRise(p) + ahead * tan(planeTilt(p)) = rise
+-- (increasing in p) by bisection, clamped to the pitch limits.
+local function pitchFor(rise: number, ahead: number): number
+	local lo, hi = -Settings.MaxPitchDown, Settings.MaxPitchUp
+	local function height(p: number): number
+		return centerRise(p) + ahead * math.tan(planeTilt(p))
+	end
+	if rise <= height(lo) then
+		return lo
+	elseif rise >= height(hi) then
+		return hi
+	end
+	for _ = 1, 24 do
+		local mid = (lo + hi) * 0.5
+		if height(mid) < rise then
+			lo = mid
+		else
+			hi = mid
+		end
+	end
+	return (lo + hi) * 0.5
 end
 
 -- Aim height from the crosshair. When the crosshair's first hit (`hitDistance` along the ray: the target or the arena)
@@ -324,8 +401,7 @@ function Swing.aimPitch(waist: Vector3, forward: Vector3, rayOrigin: Vector3, ra
 		local point = rayOrigin + rayDirection * hitDistance
 		local ahead = (point - center):Dot(f)
 		if ahead <= Settings.AimReach then
-			local pitch = math.atan2(point.Y - center.Y, math.max(ahead, Settings.MinAimAhead))
-			return math.clamp(pitch, -Settings.MaxPitchDown, Settings.MaxPitchUp)
+			return pitchFor(point.Y - center.Y, math.max(ahead, Settings.MinAimAhead))
 		end
 	end
 	local along = rayDirection:Dot(f)
@@ -336,8 +412,7 @@ function Swing.aimPitch(waist: Vector3, forward: Vector3, rayOrigin: Vector3, ra
 	else
 		point = rayOrigin + rayDirection * Settings.StrikeReach
 	end
-	local pitch = math.atan2(point.Y - center.Y, Settings.StrikeReach)
-	return math.clamp(pitch, -Settings.MaxPitchDown, Settings.MaxPitchUp)
+	return pitchFor(point.Y - center.Y, Settings.StrikeReach)
 end
 
 -- Left button down. `ready` is whether the robot can act (on its feet, cursor locked). A pending throw has priority
@@ -722,6 +797,8 @@ function Swing.capture(self: Swing): SwingState
 		hit = self.hit ~= nil,
 		swings = self.swings,
 		hits = self.hits,
+		interrupts = self.interrupts,
+		interrupted = self.phase == "Recovery" and self.interrupted,
 		allowCommitted = self.allowCommitted,
 		enabled = self.enabled,
 	}
@@ -742,6 +819,7 @@ function Swing.restore(self: Swing, state: SwingState)
 	self.locked = state.locked
 	self.hit = nil
 	self.swings, self.hits = state.swings, state.hits
+	self.interrupts, self.interrupted = state.interrupts, state.interrupted
 	self.allowCommitted, self.enabled = state.allowCommitted, state.enabled
 	self.prevAngle = self.activeFrom
 	self.prevWaist = nil
@@ -799,13 +877,28 @@ function Swing.shoulder(waist: Vector3, forward: Vector3, side: number?): Vector
 	return waist + UP * (Rig.TorsoSize.Y - 0.2) + right * (Rig.TorsoSize.X * 0.5 + Rig.ArmThickness * 0.5 + 0.05)
 end
 
+-- The shoulder the view draws the holding arm from (`side` is Pose.side: +1 the right, -1 the left).
+function Swing.shoulderOf(waist: Vector3, forward: Vector3, side: number): Vector3
+	return Swing.shoulder(waist, forward, side)
+end
+
+-- How far the cut has reached out at blade angle `angle`: 1 at Settings.ExtensionAngle, falling in a parabola to 0 at
+-- ExtensionSpan either side (and 0 beyond it). The draw angles (Windup) and the end of the cut sit outside it.
+function Swing.extension(angle: number): number
+	local u = (angle - Settings.ExtensionAngle) / Settings.ExtensionSpan
+	return math.max(0, 1 - u * u)
+end
+
 -- The attack pose at blade angle `angle` on the plane given by `aim` and `roll`, for a body whose waist is `waist`.
 -- Everything about the blade comes from here: the view draws it and the hit sweep sweeps it.
-function Swing.poseAt(waist: Vector3, aim: Aim, roll: number, angle: number, weight: number): Pose
+-- `reach` (default 1) scales the cut's reaching out (Swing.extension): the sweep and the Active pose use 1, the draw 0.
+local function buildPose(waist: Vector3, aim: Aim, roll: number, angle: number, weight: number, reach: number, push: number): Pose
 	local side = aim.side or 1
 	local forward, right = frame(aim.forward)
 	right *= side -- the left hand's pose is the right's mirror image
-	local cp, sp = math.cos(aim.pitch), math.sin(aim.pitch)
+	-- The plane is tilted by only PlaneTilt of the aim pitch (the rest of the aim height is the centre's rise).
+	local tilt = planeTilt(aim.pitch)
+	local cp, sp = math.cos(tilt), math.sin(tilt)
 	-- The plane: its forward pitched toward the aim height, its side axis rolled up on the right.
 	local planeForward = forward * cp + UP * sp
 	local pitchedUp = UP * cp - forward * sp
@@ -814,7 +907,7 @@ function Swing.poseAt(waist: Vector3, aim: Aim, roll: number, angle: number, wei
 	local radial = planeForward * math.cos(angle) + planeSide * math.sin(angle)
 	local tangent = planeSide * math.cos(angle) - planeForward * math.sin(angle) -- toward the windup side
 	local center = Swing.center(waist, aim)
-	local grip = center + radial * Settings.GripRadius
+	local grip = center + radial * (Settings.GripRadius + Settings.Extension * Swing.extension(angle) * reach + push)
 	local blade = radial
 	local edge = -tangent -- a cut runs from the windup side across: the leading edge faces that way
 	local item = Pickups.findDef(Settings.Item)
@@ -825,12 +918,18 @@ function Swing.poseAt(waist: Vector3, aim: Aim, roll: number, angle: number, wei
 	-- the shoulder that direction is ill-defined, so a fixed share of the plane's upper normal keeps it continuous.
 	local handBack = -blade
 	local toShoulder = shoulder - grip
-	local handUp = (toShoulder - blade * toShoulder:Dot(blade)) - normal * Settings.HandUpNormal
+	-- The direction fades out as the grip comes near the shoulder (no unit vector there: it would swing wildly).
+	local toShoulderDir = toShoulder / math.max(toShoulder.Magnitude, Settings.HandUpFade)
+	local handUp = (toShoulderDir - blade * toShoulderDir:Dot(blade)) * Settings.HandUpShoulder - normal * Settings.HandUpNormal
 	if handUp.Magnitude < 1e-4 then
 		handUp = -normal
 	end
 	handUp = handUp.Unit
 	local handRight = handUp:Cross(handBack)
+	-- The wrist is cocked back along the blade (the hand turns about its own right axis) the way a fist wraps a hilt,
+	-- so the forearm meets the hand at an obtuse angle even when the arm is stretched along the blade.
+	local cock, turn = math.cos(Settings.WristCock), math.sin(Settings.WristCock)
+	handUp, handBack = handUp * cock + handBack * turn, handBack * cock - handUp * turn
 	local offset = Tuning.Arm.GripOffset
 	-- grip = handCenter + handRight*offset.X + handUp*offset.Y + handBack*offset.Z
 	-- The mirrored hand is a left hand: its grip offset across the palm mirrors too.
@@ -856,13 +955,150 @@ function Swing.poseAt(waist: Vector3, aim: Aim, roll: number, angle: number, wei
 	}
 end
 
+function Swing.poseAt(waist: Vector3, aim: Aim, roll: number, angle: number, weight: number, reach: number?): Pose
+	local scale = reach or 1
+	local pose = buildPose(waist, aim, roll, angle, weight, scale, 0)
+	local arm = Rig.UpperArmLength + Rig.ForeArmLength
+	local d = (pose.wrist - pose.shoulder).Magnitude
+	-- A high or low aim moves the fan's centre away from the shoulder: the reaching out gives way so the wrist stays
+	-- within MaxArmReach of the arm's length (the cut then reaches less far, never beyond the arm).
+	local cap = arm * Settings.MaxArmReach
+	if scale > 0 and d > cap then
+		local bent = buildPose(waist, aim, roll, angle, weight, 0, 0)
+		local d0 = (bent.wrist - bent.shoulder).Magnitude
+		if d0 >= cap then
+			-- Even unextended the grip is beyond the arm (a very high or low aim): draw the grip in toward the centre.
+			local pull = 0
+			pose, d = bent, d0
+			for _ = 1, 4 do
+				pull = math.max(pull - (d - cap) / 0.8, 0.2 - Settings.GripRadius)
+				pose = buildPose(waist, aim, roll, angle, weight, 0, pull)
+				d = (pose.wrist - pose.shoulder).Magnitude
+				if d <= cap + 1e-3 then
+					break
+				end
+			end
+		else
+			local t = scale
+			for _ = 1, 3 do
+				t *= math.clamp((cap - d0) / math.max(d - d0, 1e-6), 0, 1)
+				pose = buildPose(waist, aim, roll, angle, weight, t, 0)
+				d = (pose.wrist - pose.shoulder).Magnitude
+				if d <= cap + 1e-3 then
+					break
+				end
+			end
+		end
+	end
+	-- The draw over the shoulder would put the wrist almost on the shoulder, the forearm folded flat on the upper arm and
+	-- the hand on it: the grip's radius grows until the wrist is at least MinArmReach of the arm's length away.
+	local floor = arm * Settings.MinArmReach
+	if d < floor then
+		local push = 0
+		for _ = 1, 4 do
+			push += (floor - d) / 0.8
+			pose = buildPose(waist, aim, roll, angle, weight, scale, push)
+			d = (pose.wrist - pose.shoulder).Magnitude
+			if d >= floor - 1e-3 then
+				break
+			end
+		end
+	end
+	return pose
+end
+
 -- The attack pose now for a body whose waist is `waist`, or nil when Idle.
 function Swing.pose(self: Swing, waist: Vector3): Pose?
 	if self.phase == "Idle" then
 		return nil
 	end
 	local angle, weight = self:angleAndWeight()
-	return Swing.poseAt(waist, self.aim, self:roll(), angle, weight)
+	-- The draw and a feint's lowering keep the arm bent; the cut reaches out; the recovery draws it back in (fast: weight to the fourth keeps the wrist step small).
+	local phase = self.phase
+	local reach = if phase == "Active" then 1 elseif phase == "Recovery" and self.locked then weight * weight * weight * weight else 0
+	return Swing.poseAt(waist, self.aim, self:roll(), angle, weight, reach)
+end
+
+-- ---------------------------------------------------------------------------------------------------------
+-- The holding arm as one reachable chain
+
+export type ArmChain = {
+	shoulder: Vector3,
+	elbow: Vector3,
+	wrist: Vector3,
+	handCenter: Vector3,
+	handUp: Vector3, -- the hand's frame as drawn (the pose's, rolled about the blade only to keep clear of the forearm)
+	handRight: Vector3,
+	grip: Vector3,
+	reached: boolean,
+	shortBy: number, -- studs the pose's wrist lay beyond reach (0 when reached)
+	bend: number, -- radians at the elbow: 0 is straight
+	handClear: number, -- radians between the hand's up axis and the forearm: larger is clearer (pi: a straight wrist)
+}
+
+-- Resolve shoulder, elbow, wrist, hand and grip as one chain of the rig's arm lengths for `pose` from `shoulder`. The
+-- elbow bends toward `elbowHint` (default the pose's). When the pose's own hand frame would fold the hand back on the
+-- forearm (below Settings.HandClear), the hand cocks further back about the grip until it clears (`handUp`, `handRight`
+-- and the wrist follow). Out of reach, the wrist is drawn in along the line
+-- to the shoulder and the hand and grip move with it (the sword stays in the hand); `shortBy` says how far.
+function Swing.armChain(pose: Pose, shoulder: Vector3, elbowHint: Vector3?): ArmChain
+	local hint = elbowHint or pose.elbowHint
+	local offset = Tuning.Arm.GripOffset
+	-- A hand frame for a roll about the blade's axis (the grip is the pivot) and a further turn about the hand's own right
+	-- axis (the wrist cocked more or less), and the arm chain that reaches it. (Only the cock is used now: roll stays 0.)
+	local function attempt(roll: number, cock: number)
+		local c, s = math.cos(roll), math.sin(roll)
+		local up = pose.handUp * c + pose.blade:Cross(pose.handUp) * s
+		local back = pose.handBack * c + pose.blade:Cross(pose.handBack) * s
+		local cc, sc = math.cos(cock), math.sin(cock)
+		local handUp, handBack = up * cc + back * sc, back * cc - up * sc
+		local handRight = handUp:Cross(handBack)
+		local handCenter = pose.grip - (handRight * (offset.X * pose.side) + handUp * offset.Y + handBack * offset.Z)
+		local target = handCenter + handUp * (Rig.HandSize.Y * 0.5)
+		local elbow, reached, wrist = ArmChain.reachTo(shoulder, target, hint)
+		local forearm = wrist - elbow
+		local dir = if forearm.Magnitude > 1e-6 then forearm.Unit else Vector3.new(0, -1, 0)
+		local clear = math.acos(math.clamp(handUp:Dot(dir), -1, 1))
+		return {
+			handUp = handUp,
+			handRight = handRight,
+			handCenter = handCenter,
+			target = target,
+			elbow = elbow,
+			reached = reached,
+			wrist = wrist,
+			forearm = forearm,
+			clear = clear,
+		}
+	end
+	-- Only a deficit moves the hand: it cocks back about its own right axis by a share of the shortfall (one step, no
+	-- search, so the result is a continuous function of the pose and never jumps), at most MaxCock.
+	local best = attempt(0, 0)
+	if best.clear < Settings.HandClear then
+		best = attempt(0, math.clamp((Settings.HandClear - best.clear) * Settings.CockGain, 0, Settings.MaxCock))
+	end
+	local elbow, wrist = best.elbow, best.wrist
+	local shift = wrist - best.target -- the hand follows the wrist when the target was out of reach
+	local forearm = best.forearm
+	local clear = best.clear
+	local upperDir = (shoulder - elbow)
+	local bend = math.pi
+	if upperDir.Magnitude > 1e-6 and forearm.Magnitude > 1e-6 then
+		bend = math.pi - math.acos(math.clamp(upperDir.Unit:Dot(forearm.Unit), -1, 1))
+	end
+	return {
+		shoulder = shoulder,
+		elbow = elbow,
+		wrist = wrist,
+		handCenter = best.handCenter + shift,
+		handUp = best.handUp,
+		handRight = best.handRight,
+		grip = pose.grip + shift,
+		reached = best.reached,
+		shortBy = if best.reached then 0 else shift.Magnitude,
+		bend = bend,
+		handClear = clear,
+	}
 end
 
 return Swing
