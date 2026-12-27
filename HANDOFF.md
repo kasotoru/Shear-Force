@@ -8,7 +8,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ### Roadmap Phases 8 close-out to 12: sword, rock and shove duel (branch `claude/pass-04-phases-09-12-combat-finish`, from `e6907aa`)
 
-**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review.** Prompt: `docs/milestones/PASS-04/PHASES-09-12-COMBAT-FINISH-PROMPT.md`. Commits: `21d41a1` (Step 1), `aa2c7e0` (Steps 2-4), and the review candidate (this commit; SHA in the handover below). Evidence: offline specs and static checks, plus a scoped single-client Studio smoke test (below). Not Studio-verified: swings, throws, interrupts, two clients, touch.
+**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review.** Prompt: `docs/milestones/PASS-04/PHASES-09-12-COMBAT-FINISH-PROMPT.md`. Commits: `21d41a1` (Step 1), `aa2c7e0` (Steps 2-4), and the review candidate `75532a0` (full SHA in the handover below). Evidence: offline specs and static checks, plus a scoped single-client Studio smoke test (below). Not Studio-verified: swings, throws, interrupts, two clients, touch.
 
 #### Step 1: Phase 8 close-out and throw tuning (`21d41a1`)
 
@@ -88,7 +88,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 #### Codex offline review handover
 
-Baseline `e6907aa`; candidate: **the commit on `claude/pass-04-phases-09-12-combat-finish` that adds this section** (its full SHA is in the orchestrator's hand-over message); tests and open issues as above. Focus: throw and swing consistency (preview vs release, per-item gravity, swing pose vs sweep), server authority (shove validation, interrupt keys, `shoves` counting), replication (the 5-byte shove section, swing +2 bytes, per-record `moveScale`, no `VERSION` bump), and regressions (reach, hilt, crate, deferred contact). **Stop here: no held-sword interception or active deflection until the Founder signs off and Codex has reviewed.**
+Baseline `e6907aa`; candidate: **`75532a06c4597db338ceea398a7183e1a29bdfa4`** on `claude/pass-04-phases-09-12-combat-finish` (the code under review; the commit after it only records this SHA here); tests and open issues as above. Focus: throw and swing consistency (preview vs release, per-item gravity, swing pose vs sweep), server authority (shove validation, interrupt keys, `shoves` counting), replication (the 5-byte shove section, swing +2 bytes, per-record `moveScale`, no `VERSION` bump), and regressions (reach, hilt, crate, deferred contact). **Stop here: no held-sword interception or active deflection until the Founder signs off and Codex has reviewed.**
 
 ### Roadmap Phase 7: sword commitment and spacing (on top of `c90fd5f`)
 
