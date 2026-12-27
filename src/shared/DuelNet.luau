@@ -510,7 +510,7 @@ export type HitCue = {
 	target: number,
 	region: string?,
 	part: string,
-	result: string, -- "clean" | "glance"
+	result: string, -- "clean" | "glance" | "hilt" (near-grip fighter contact: no damage; wire bit 2)
 	cut: string, -- "Quick" | "Committed"
 	point: Vector3,
 }
@@ -591,7 +591,7 @@ local HIT_BIT = 128 -- a HitCue follows the fighter's other sections
 local SWING_IDLE_BYTES = 6
 local SWING_FULL_BYTES = SWING_IDLE_BYTES + 11 * 4
 -- The hit cue: u32 serial, u16 swing, u8 target slot, u8 region code (0 none, else PracticeTarget.REGIONS), u8 part code,
--- u8 (bit 0 glance, bit 1 committed), 3 x f32 point. 22 bytes.
+-- u8 (bit 0 glance, bit 1 committed, bit 2 hilt), 3 x f32 point. 22 bytes.
 local HIT_BYTES = 4 + 2 + 1 + 1 + 1 + 1 + 12
 local PHASES = { "Idle", "Held", "Windup", "Active", "Recovery" } :: { Swing.Phase }
 local KINDS = { "Quick", "Committed" } :: { Swing.Kind }
@@ -671,7 +671,11 @@ local function writeHit(b: buffer, at: number, hit: HitCue): number
 	buffer.writeu8(b, at + 6, hit.target)
 	buffer.writeu8(b, at + 7, if hit.region then (table.find(PracticeTarget.REGIONS, hit.region) or 0) else 0)
 	buffer.writeu8(b, at + 8, table.find(PART_NAMES, hit.part) or 0)
-	buffer.writeu8(b, at + 9, (if hit.result == "clean" then 0 else 1) + (if hit.cut == "Committed" then 2 else 0))
+	buffer.writeu8(
+		b,
+		at + 9,
+		(if hit.result == "clean" then 0 else 1) + (if hit.cut == "Committed" then 2 else 0) + (if hit.result == "hilt" then 4 else 0)
+	)
 	writeVector(b, at + 10, hit.point)
 	return at + HIT_BYTES
 end
@@ -974,7 +978,7 @@ function DuelNet.decodePose(data: any): Pose?
 				target = buffer.readu8(b, at + 6),
 				region = region,
 				part = PART_NAMES[partCode] or "Arena",
-				result = if bit32.band(bits, 1) ~= 0 then "glance" else "clean",
+				result = if bit32.band(bits, 4) ~= 0 then "hilt" elseif bit32.band(bits, 1) ~= 0 then "glance" else "clean",
 				cut = if bit32.band(bits, 2) ~= 0 then "Committed" else "Quick",
 				point = (readVector(b, at + 10)),
 			}

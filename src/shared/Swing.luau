@@ -74,7 +74,7 @@ export type Hit = {
 	cut: Kind,
 	region: string?,
 	part: string, -- the box hit: a target part or an arena box name
-	result: string, -- "clean" or "glance"
+	result: string, -- "clean" or "glance"; "hilt" for a fighter contact nearer the grip than Tuning.Strike.HiltReach
 	point: Vector3,
 	normal: Vector3?, -- nil when the blade started its active window inside the box
 	box: Strike.Box, -- the box itself (the duel names its owner from it)
@@ -140,7 +140,7 @@ export type Swing = typeof(setmetatable(
 		recoverFrom: number, -- the angle recovery starts from (the end angle, or where the blade stopped)
 		hit: Hit?, -- this swing's contact, if any (kept after the swing for the debug view)
 		hits: number,
-		outcome: string, -- how the last cut ended: "cutting", "no contact", "<region> clean|glance", "stopped by <box>"
+		outcome: string, -- how the last cut ended: "cutting", "no contact", "<region> clean|glance|hilt", "stopped by <box>"
 		trail: { Vector3 }, -- the tip's swept path through this swing's active window
 		-- Phase 4 limits (Swing.setLimits): which hand holds, whether a hold may become the committed cut, whether
 		-- the sword can swing at all.
@@ -490,7 +490,9 @@ local function probe(request: Sweep, scene: Strike.Scene?): (Hit?, { Pose }, Vec
 		region = contact.box.region :: string?,
 		part = contact.box.name,
 		box = contact.box,
-		result = Strike.classify(edge, bite, contact.normal == nil),
+		result = if contact.box.region ~= nil and Strike.zone(contact.along) == "hilt"
+			then "hilt"
+			else Strike.classify(edge, bite, contact.normal == nil),
 		point = contact.point,
 		normal = contact.normal,
 		along = contact.along,

@@ -26,7 +26,7 @@ export type Region = {
 -- What one hit did. `amount` is the damage it would deal; `dealt` is what it actually added (0 when ignored).
 export type Event = {
 	region: string,
-	result: string, -- "clean" or "glance"
+	result: string, -- "clean", "glance" or "hilt"
 	cut: string, -- "Quick" or "Committed"
 	amount: number,
 	dealt: number,
@@ -59,6 +59,9 @@ function Damage.amount(result: string, cut: string): number
 		local clean = (Settings.Clean :: any)[cut]
 		assert(clean ~= nil, "unknown cut kind " .. tostring(cut))
 		return clean
+	end
+	if result == "hilt" then
+		return Settings.Hilt
 	end
 	return Settings.Glance
 end
