@@ -527,6 +527,10 @@ Tuning.Pickups = {
 Tuning.Swing = {
 	Item = "Sword", -- the only item that swings; the rock and an empty hand have no attack
 	HoldThreshold = 0.18, -- a press held this long becomes the committed cut
+	-- Phase 7: calling off a held cut (Throw Prep pressed while Attack is down, before the release) lowers the blade over
+	-- this long, during which no cut or throw can start; the release is the commitment point, after which a cut cannot
+	-- be called off.
+	FeintRecovery = 0.22,
 	BlendIn = 0.08, -- the arm moves from the carry pose onto the swing path over this long after the press
 	-- The fan: its centre relative to the waist (right, up, forward in the attack frame) and the grip's radius.
 	Center = Vector3.new(1.3, 2.2, 0.3),
@@ -553,7 +557,7 @@ Tuning.Swing = {
 	Committed = {
 		Windup = 0.40, -- from the press: the full draw; a release before it completes the draw first
 		Active = 0.22,
-		Recovery = 0.42,
+		Recovery = 0.52,
 		WindupAngle = math.rad(140), -- drawn back over the shoulder
 		EndAngle = math.rad(-65),
 		Roll = math.rad(38), -- a diagonal cut, high right to low left

@@ -369,3 +369,205 @@ T.test("swing: the blade, edge and hand frame are orthonormal and the edge leads
 	T.check(ok, "orthonormal frames")
 	T.check(leads, "the edge faces the motion through the active window")
 end)
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Phase 7: the release is the commitment point; a held preparation can be called off (Swing.feint)
+
+local function drawing(holdTime: number): (Pickups.Pickups, Swing.Swing)
+	local pickups, swing = holding("Sword")
+	swing:setAim(NORTH, 0)
+	swing:press(pickups, true, launcher(pickups))
+	run(pickups, swing, holdTime)
+	return pickups, swing
+end
+
+local function toPhase(pickups: Pickups.Pickups, swing: Swing.Swing, phase: string)
+	local guard = 0
+	while swing.phase ~= phase and guard < 400 do
+		pickups:step(DT)
+		swing:step(DT, pickups, true)
+		guard += 1
+	end
+	T.check(swing.phase == phase, "reached " .. phase .. ", at " .. swing.phase)
+end
+
+T.test("swing: a feint works only while Held; Idle, Windup, Active and Recovery ignore it", function()
+	local _, idle = holding("Sword")
+	T.check(idle:feint() == false and idle.phase == "Idle" and idle.cancels == 0, "Idle: nothing to call off")
+	for _, phase in { "Windup", "Active", "Recovery" } do
+		for _, holdTime in { 0.05, 0.3 } do
+			local pickups, swing = drawing(holdTime)
+			swing:release()
+			toPhase(pickups, swing, phase)
+			local kind, time, locked, swings = swing.kind, swing.time, swing.locked, swing.swings
+			T.check(swing:feint() == false, phase .. " (hold " .. holdTime .. "): the feint is refused")
+			T.check(
+				swing.phase == phase and swing.kind == kind and swing.time == time and swing.locked == locked,
+				phase .. ": nothing changed"
+			)
+			T.check(swing.cancels == 0 and swing.feints == 0 and swing.swings == swings, phase .. ": nothing counted")
+			-- and the cut still runs its normal windows
+			run(pickups, swing, 1.5)
+			T.check(swing.phase == "Idle" and swing.swings == 1, phase .. ": the cut completes once")
+		end
+	end
+	for _, holdTime in { 0.0, 0.05, 0.3 } do
+		local _, held = drawing(holdTime)
+		T.check(held:feint() == true and held.phase == "Recovery", "Held after " .. holdTime .. " s: the feint takes")
+	end
+end)
+
+T.test("swing: a feint lowers the blade through FeintRecovery without a cut, a sweep or a hit; then Idle", function()
+	T.note(
+		string.format(
+			"swing feint: FeintRecovery %.2f s (quick recovery %.2f, committed %.2f)",
+			Settings.FeintRecovery,
+			Settings.Quick.Recovery,
+			Settings.Committed.Recovery
+		)
+	)
+	for _, holdTime in { 0.05, 0.5 } do
+		local pickups, swing = drawing(holdTime)
+		local wasKind = swing.kind
+		local drawn = swing:angleAndWeight()
+		T.check(swing:feint() == true, "feint")
+		T.check(swing.phase == "Recovery" and not swing.locked, "a feint's recovery is not locked (a cut's always is)")
+		T.check(swing.kind == (wasKind or "Quick"), "kind kept, or Quick when undecided: " .. tostring(swing.kind))
+		T.check(swing.cancels == 1 and swing.feints == 1 and swing.swings == 0 and swing.hits == 0, "counted as a feint, not a cut")
+		T.check(swing.lastEvent == "feinted", "lastEvent: " .. swing.lastEvent)
+		T.check(Swing.recoveryTime(swing) == Settings.FeintRecovery, "recovery time is the feint's")
+		local angle0 = swing:angleAndWeight()
+		T.check(math.abs(angle0 - drawn) < 1e-9, "it starts from the angle the draw had reached")
+		-- Nothing starts during it; nothing is swept; weight returns to the carry pose.
+		T.check(swing:release() == "", "a release does nothing")
+		T.check(Swing.begin(swing, Pickups.findDef("Sword")) == false, "no fresh cut starts in the feint's recovery")
+		T.check(swing:powerPress(pickups) == "blocked", "no charge starts in the feint's recovery")
+		local swept = 0
+		local t = 0
+		while swing.phase == "Recovery" and t < 1 do
+			local angle = Swing.advance(swing, DT, "Sword", true)
+			if angle ~= nil then
+				swept += 1
+			end
+			t += DT
+		end
+		T.check(swept == 0 and #swing.trail == 0, "no sweep in a feint's recovery")
+		T.check(swing.phase == "Idle" and swing.kind == nil, "back to Idle")
+		T.check(
+			math.abs(t - Settings.FeintRecovery) <= DT * 1.5,
+			string.format("Idle after %.4f s (FeintRecovery %.2f)", t, Settings.FeintRecovery)
+		)
+		-- The next press is a fresh gesture; the old release is gone.
+		T.check(Swing.begin(swing, Pickups.findDef("Sword")) == true and swing.phase == "Held", "a fresh press starts after it")
+	end
+end)
+
+T.test("swing: Swing.recoveryLength and recoveryTime tell a cut's recovery from a feint's", function()
+	T.check(Swing.recoveryLength("Quick", true) == Settings.Quick.Recovery, "quick cut")
+	T.check(Swing.recoveryLength("Committed", true) == Settings.Committed.Recovery, "committed cut")
+	T.check(Swing.recoveryLength("Quick", nil) == Settings.Quick.Recovery, "unknown lock counts as a cut")
+	T.check(Swing.recoveryLength(nil, nil) == Settings.Quick.Recovery, "no kind counts as quick")
+	T.check(Swing.recoveryLength("Committed", false) == Settings.FeintRecovery, "a committed feint is short")
+	T.check(Swing.recoveryLength("Quick", false) == Settings.FeintRecovery, "a quick feint is short")
+	T.check(Settings.Committed.Recovery > Settings.Quick.Recovery and Settings.FeintRecovery <= Settings.Committed.Recovery, "ordering")
+	-- A cut's recovery really lasts its own length (the angle and the end agree with recoveryTime).
+	for _, holdTime in { 0.05, 0.6 } do
+		local pickups, swing = drawing(holdTime)
+		swing:release()
+		toPhase(pickups, swing, "Recovery")
+		local expected = Swing.recoveryTime(swing)
+		T.check(swing.locked and expected == Swing.timing(swing.kind :: Swing.Kind).Recovery, "a cut's recovery is locked")
+		local t = 0
+		while swing.phase == "Recovery" and t < 2 do
+			swing:step(DT, pickups, true)
+			pickups:step(DT)
+			t += DT
+		end
+		T.check(math.abs(t - expected) <= DT * 1.5, string.format("%s cut recovers in %.3f s (%.2f)", tostring(swing.kind), t, expected))
+	end
+end)
+
+T.test("swing: a deferred verdict of an earlier cut does not act on a feint's recovery", function()
+	local fake: any = {
+		serial = 0,
+		swing = 1,
+		cut = "Quick",
+		region = "Head",
+		part = "Head",
+		result = "clean",
+		angle = 0.3,
+		point = Vector3.zero,
+	}
+	local pickups, swing = holding("Sword")
+	swing:setAim(NORTH, 0)
+	-- Cut 1 completes.
+	swing:press(pickups, true, launcher(pickups))
+	swing:release()
+	run(pickups, swing, 1.0)
+	T.check(swing.phase == "Idle" and swing.swings == 1, "setup: cut 1 done")
+	-- A new preparation, then a feint.
+	swing:press(pickups, true, launcher(pickups))
+	run(pickups, swing, 0.05)
+	swing:feint()
+	run(pickups, swing, 0.05)
+	local from, time, hits = swing.recoverFrom, swing.time, swing.hits
+	T.check(swing.phase == "Recovery" and not swing.locked and swing.swings == 1, "setup: feint recovery, swings still 1")
+	local acted = swing:settle(fake, 1, 0.05)
+	T.check(acted == false, "the late verdict of cut 1 does not touch the feint")
+	T.check(swing.phase == "Recovery" and swing.recoverFrom == from and swing.time == time and swing.hit == nil, "feint recovery untouched")
+	T.check(swing.lastEvent == "feinted", "the feint's event is kept: " .. swing.lastEvent)
+	T.check(swing.hits == hits + 1 and fake.serial == hits + 1, "the verdict itself is still counted once")
+	-- ... and in Held, Windup or Idle too.
+	for _, phase in { "Idle", "Held", "Windup" } do
+		local p, s = holding("Sword")
+		s:setAim(NORTH, 0)
+		s:press(p, true, launcher(p))
+		s:release()
+		run(p, s, 1.0) -- cut 1 done
+		if phase ~= "Idle" then
+			s:press(p, true, launcher(p))
+			run(p, s, 0.02)
+			if phase == "Windup" then
+				s:release()
+			end
+		end
+		local was = s.phase
+		T.check(s:settle(table.clone(fake), 1, 0.05) == false and s.phase == was, phase .. ": a verdict leaves it alone")
+	end
+	-- A verdict of the CURRENT cut still settles it (unchanged behaviour).
+	local p2, s2 = holding("Sword")
+	s2:setAim(NORTH, 0)
+	s2:press(p2, true, launcher(p2))
+	s2:release()
+	toPhase(p2, s2, "Active")
+	run(p2, s2, 0.03)
+	T.check(
+		s2:settle(table.clone(fake), s2.swings, 0.0) == true and s2.phase == "Recovery" and s2.locked,
+		"the current cut settles into its own recovery"
+	)
+end)
+
+T.test("swing: a feint's recovery survives capture and restore (and stays short)", function()
+	local pickups, swing = drawing(0.5) -- committed, drawn
+	swing:feint()
+	run(pickups, swing, 0.06)
+	local state = Swing.capture(swing)
+	T.check(state.phase == "Recovery" and state.locked == false and state.kind == "Committed", "captured as a feint recovery")
+	local copy = Swing.new()
+	Swing.restore(copy, state)
+	T.check(Swing.recoveryTime(copy) == Settings.FeintRecovery, "restored with the feint's length")
+	local t = state.time
+	local guard = 0
+	while copy.phase == "Recovery" and guard < 400 do
+		Swing.advance(copy, DT, "Sword", true)
+		t += DT
+		guard += 1
+	end
+	T.check(copy.phase == "Idle" and math.abs(t - Settings.FeintRecovery) <= DT * 1.5, string.format("restored feint ends at %.3f s", t))
+	-- The plane roll does not jump when a committed draw is called off.
+	local p2, s2 = drawing(0.3)
+	local rollBefore = s2:roll()
+	s2:feint()
+	T.check(math.abs(s2:roll() - rollBefore) < 1e-9, "the roll is continuous across the feint")
+	local _ = p2
+end)

@@ -408,35 +408,41 @@ T.test("duelcombat: a click with a power set throws once and never swings; a pow
 	T.check(fighter(rig3, 1).swing.swings == 0 and fighter(rig3, 1).swing.phase == "Idle", "no cut from a record that also starts a power")
 end)
 
-T.test("duelcombat: a swing cancel drops a drawn swing; a late release does nothing", function()
-	local rig = faceToFace(3.5)
-	local a = rig.pilots[1]
-	a.pitch = 0.2
-	plan(a, 20, { throw = true })
-	plan(a, 30, { swingCancel = true }) -- still Held
-	plan(a, 40, { primaryUp = true })
-	run(rig, 40)
-	local f = fighter(rig, 1)
-	T.check(f.swing.phase == "Idle" and f.swing.swings == 0 and f.swing.cancels == 1, "cancelled while drawn")
-	T.check(#rig.session.hits == 0, "no contact")
-	-- Cancel in Windup (a tap, then M).
-	local rig2 = faceToFace(3.5)
-	local b = rig2.pilots[1]
-	b.pitch = 0.2
-	tap(b, 20)
-	plan(b, 22, { swingCancel = true })
-	run(rig2, 40)
-	local fb = fighter(rig2, 1)
-	T.check(fb.swing.phase == "Idle" and fb.swing.swings == 0 and #rig2.session.hits == 0, "cancelled in the windup: no cut")
-	-- Cancel after contact is harmless: the cut already happened once.
-	local rig3 = faceToFace(3.5)
-	local c = rig3.pilots[1]
-	c.pitch = 0.2
-	tap(c, 20)
-	plan(c, 55, { swingCancel = true }) -- in the recovery after the contact
-	run(rig3, 40)
-	T.check(#rig3.session.hits == 1, "one hit, cancel or no cancel")
-end)
+T.test(
+	"duelcombat: a swing cancel calls off a swing still Held; after the release the cut is committed and the bit does nothing",
+	function()
+		local rig = faceToFace(3.5)
+		local a = rig.pilots[1]
+		a.pitch = 0.2
+		plan(a, 20, { throw = true })
+		plan(a, 30, { swingCancel = true }) -- still Held
+		plan(a, 40, { primaryUp = true })
+		run(rig, 40)
+		local f = fighter(rig, 1)
+		T.check(f.swing.phase == "Idle" and f.swing.swings == 0 and f.swing.cancels == 1, "cancelled while drawn")
+		T.check(#rig.session.hits == 0, "no contact")
+		-- Phase 7: a cancel bit in the Windup (a tap, then the bit) is ignored: the release was the commitment point.
+		local rig2 = faceToFace(3.5)
+		local b = rig2.pilots[1]
+		b.pitch = 0.2
+		tap(b, 20)
+		plan(b, 22, { swingCancel = true })
+		run(rig2, 40)
+		local fb = fighter(rig2, 1)
+		T.check(
+			fb.swing.swings == 1 and fb.swing.cancels == 0 and #rig2.session.hits == 1,
+			"a cancel in the windup is ignored: the cut goes"
+		)
+		-- Cancel after contact is harmless: the cut already happened once.
+		local rig3 = faceToFace(3.5)
+		local c = rig3.pilots[1]
+		c.pitch = 0.2
+		tap(c, 20)
+		plan(c, 55, { swingCancel = true }) -- in the recovery after the contact
+		run(rig3, 40)
+		T.check(#rig3.session.hits == 1, "one hit, cancel or no cancel")
+	end
+)
 
 -- ---------------------------------------------------------------------------------------------------------
 -- Consistent simulation time, and slot symmetry
@@ -1139,6 +1145,7 @@ type Sim = {
 	pendingUp: boolean,
 	pendingThrow: boolean,
 	pendingPrimaryUp: boolean,
+	pendingFeint: boolean, -- Phase 7: Throw Prep pressed while Held
 	pendingPickup: number,
 	cancelPending: boolean,
 	powerKeyDown: boolean,
@@ -1154,6 +1161,7 @@ local function newSim(): Sim
 		pendingUp = false,
 		pendingThrow = false,
 		pendingPrimaryUp = false,
+		pendingFeint = false,
 		pendingPickup = 0,
 		cancelPending = false,
 		powerKeyDown = false,
@@ -1175,9 +1183,11 @@ local function simStep(sim: Sim, aim: Vector3, pitch: number): DuelNet.Tick
 		handMode = sim.hand.mode,
 		held = sim.hand.held,
 		pendingPrimaryUp = sim.pendingPrimaryUp,
+		pendingFeint = sim.pendingFeint,
 		swingPhase = sim.cut.phase,
 	})
 	sim.pendingDown, sim.pendingUp, sim.pendingThrow, sim.pendingPrimaryUp, sim.pendingPickup = false, false, false, false, 0
+	sim.pendingFeint = false
 	local tick = DuelNet.quantize(NONE, false, aim, pitch, false, actions)
 	local record: DuelEdges.Record = { tick = tick, dt = STEP, onFeet = true, waist = WAIST }
 	table.insert(sim.ticks, tick)
@@ -1261,7 +1271,7 @@ T.test("duelcombat: client edges: the left button is always primary down/up; the
 	local refused = simStep(busy, NORTH, 0.2)
 	T.check(not DuelNet.powerDown(refused) and busy.hand.mode == "Idle", "no power-down record while Held")
 
-	-- Cancelling: M or focus loss while Held or in Windup sends a swing cancel; later phases do not, and it beats a queued release.
+	-- Cancelling: M or focus loss while Held sends a swing cancel (a feint); later phases do not (Phase 7), and it beats a queued release.
 	local drawn = armedSim()
 	drawn.pendingThrow = true
 	simStep(drawn, NORTH, 0.2)
@@ -1269,7 +1279,11 @@ T.test("duelcombat: client edges: the left button is always primary down/up; the
 	drawn.pendingPrimaryUp, drawn.cancelPending = true, true
 	local cancelled = simStep(drawn, NORTH, 0.2)
 	T.check(DuelNet.swingCancel(cancelled) and not DuelNet.primaryUp(cancelled), "a cancel beats a queued release")
-	T.check(drawn.cut.phase == "Idle" and not drawn.cancelPending, "the cut is dropped; the cancel is consumed")
+	T.check(
+		drawn.cut.phase == "Recovery" and not drawn.cut.locked and not drawn.cancelPending,
+		"the preparation is called off (a feint); the cancel is consumed"
+	)
+	T.check(drawn.cut.swings == 0, "no cut was made")
 	local active = armedSim()
 	active.pendingThrow, active.pendingPrimaryUp = true, true
 	simStep(active, NORTH, 0.2)
@@ -1279,6 +1293,14 @@ T.test("duelcombat: client edges: the left button is always primary down/up; the
 	active.cancelPending = true
 	local late = simStep(active, NORTH, 0.2)
 	T.check(not DuelNet.swingCancel(late) and active.cut.phase ~= "Idle", "no cancel for a cut already Active")
+	local windup = armedSim()
+	windup.pendingThrow, windup.pendingPrimaryUp = true, true
+	simStep(windup, NORTH, 0.2)
+	simStep(windup, NORTH, 0.2)
+	T.check(windup.cut.phase == "Windup", "setup: windup")
+	windup.cancelPending = true
+	local committed = simStep(windup, NORTH, 0.2)
+	T.check(not DuelNet.swingCancel(committed) and windup.cut.phase ~= "Idle", "no cancel after the release: the cut is committed")
 end)
 
 -- The client's prediction against the server, record for record: the same records through DuelEdges.stepFighter and the
@@ -1341,6 +1363,81 @@ T.test("duelcombat: the client's predicted hand and cut match the server's after
 				simRun(sim, 20)
 			end,
 		},
+		{
+			name = "tap-length feint, then a fresh tap after it",
+			run = function(sim: Sim)
+				simRun(sim, 5)
+				sim.pendingThrow = true
+				simStep(sim, NORTH, 0.2)
+				simRun(sim, 6)
+				sim.pendingFeint = true
+				simStep(sim, NORTH, 0.2)
+				sim.pendingThrow = true -- dropped: the feint's recovery is under way
+				simStep(sim, NORTH, 0.2)
+				sim.pendingPrimaryUp = true
+				simStep(sim, NORTH, 0.2)
+				simRun(sim, 30)
+				sim.pendingThrow = true
+				simStep(sim, NORTH, 0.2)
+				sim.pendingPrimaryUp = true
+				simStep(sim, NORTH, 0.2)
+				simRun(sim, 20)
+			end,
+		},
+		{
+			name = "committed feint at full draw, power spam in the recovery",
+			run = function(sim: Sim)
+				simRun(sim, 5)
+				sim.pendingThrow = true
+				simStep(sim, NORTH, 0.2)
+				simRun(sim, 60)
+				sim.pendingFeint = true
+				simStep(sim, NORTH, 0.2)
+				for _ = 1, 4 do
+					sim.pendingDown, sim.powerKeyDown = true, true
+					simStep(sim, NORTH, 0.2)
+					sim.pendingUp, sim.powerKeyDown = true, false
+					simStep(sim, NORTH, 0.2)
+				end
+				simRun(sim, 40)
+			end,
+		},
+		{
+			name = "release and feint in one record, feint again in the windup and active",
+			run = function(sim: Sim)
+				simRun(sim, 5)
+				sim.pendingThrow = true
+				simStep(sim, NORTH, 0.2)
+				simRun(sim, 20)
+				sim.pendingPrimaryUp, sim.pendingFeint = true, true
+				simStep(sim, NORTH, 0.2)
+				for _ = 1, 30 do
+					sim.pendingFeint = true -- build() sends none outside Held; even a crafted bit would be ignored
+					simStep(sim, NORTH, 0.2)
+				end
+				simRun(sim, 60)
+			end,
+		},
+		{
+			name = "feint spam at Held then a hold and release",
+			run = function(sim: Sim)
+				simRun(sim, 5)
+				for _ = 1, 3 do
+					sim.pendingThrow = true
+					simStep(sim, NORTH, 0.2)
+					simRun(sim, 2)
+					sim.pendingFeint = true
+					simStep(sim, NORTH, 0.2)
+					simRun(sim, 40)
+				end
+				sim.pendingThrow = true
+				simStep(sim, NORTH, 0.2)
+				simRun(sim, 55)
+				sim.pendingPrimaryUp = true
+				simStep(sim, NORTH, 0.2)
+				simRun(sim, 90)
+			end,
+		},
 	}
 	for _, script in scripts do
 		-- B far away: nothing for the blade to meet (the client sweeps nothing either way).
@@ -1368,6 +1465,7 @@ T.test("duelcombat: the client's predicted hand and cut match the server's after
 			script.name .. ": cut " .. sim.cut.phase .. " vs " .. f.swing.phase
 		)
 		T.check(sim.cut.swings == f.swing.swings and sim.cut.cancels == f.swing.cancels, script.name .. ": counts agree")
+		T.check(sim.cut.locked == f.swing.locked and sim.cut.feints == f.swing.feints, script.name .. ": lock and feints agree")
 		local ca, cw = sim.cut:angleAndWeight()
 		local sa, sw = f.swing:angleAndWeight()
 		T.check(math.abs(ca - sa) < 1e-6 and math.abs(cw - sw) < 1e-6, script.name .. ": angle and weight agree")
@@ -1376,6 +1474,47 @@ T.test("duelcombat: the client's predicted hand and cut match the server's after
 			script.name .. ": throws " .. rig.session.items.thrown .. " vs predicted " .. #sim.throws
 		)
 	end
+end)
+
+-- Phase 7: a crafted or late cancel bit never ends a committed cut, and a feint is the same on the server and the client.
+T.test("duelcombat: the cancel bit is ignored in Active and Recovery; a feint does not touch contact or damage", function()
+	for _, bit in { 36, 40, 44, 52, 60, 70 } do
+		local rig = faceToFace(3.5)
+		local a = rig.pilots[1]
+		a.pitch = 0.2
+		tap(a, 20)
+		plan(a, bit, { swingCancel = true })
+		plan(a, bit + 1, { swingCancel = true }) -- and again: duplicated
+		run(rig, 70)
+		local f = fighter(rig, 1)
+		T.check(
+			#cutsOf(rig, 1) == 1 and f.swing.swings == 1 and f.swing.cancels == 0,
+			"bit at record " .. bit .. ": the cut lands once, no cancel"
+		)
+	end
+	-- A feint while Held, a replayed packet and a late release: no contact, no extra swing, and nothing more afterwards.
+	local rig = faceToFace(3.5)
+	local a = rig.pilots[1]
+	a.pitch = 0.2
+	plan(a, 20, { throw = true })
+	plan(a, 30, { swingCancel = true })
+	plan(a, 31, { primaryUp = true }) -- the release after the feint does nothing
+	plan(a, 90, { throw = true })
+	plan(a, 91, { primaryUp = true }) -- a fresh tap after the recovery
+	run(rig, 100)
+	local f = fighter(rig, 1)
+	T.check(f.swing.feints == 1 and f.swing.cancels == 1 and f.swing.swings == 1, "one feint, then one real cut")
+	T.check(#cutsOf(rig, 1) == 1 and cutsOf(rig, 1)[1].swing == 1, "only the second gesture cut")
+	-- A press right after the feint (inside its recovery) is dropped, not buffered.
+	local rig2 = faceToFace(3.5)
+	local b = rig2.pilots[1]
+	b.pitch = 0.2
+	plan(b, 20, { throw = true })
+	plan(b, 24, { swingCancel = true })
+	plan(b, 30, { throw = true }) -- 6 records into the 26-record feint recovery
+	plan(b, 31, { primaryUp = true })
+	run(rig2, 60)
+	T.check(fighter(rig2, 1).swing.swings == 0 and #rig2.session.hits == 0, "a press inside the feint's recovery is dropped")
 end)
 
 -- Restoring the server's swing at the snapshot's lastSeq and replaying the client's later records reproduces it.

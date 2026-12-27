@@ -36,7 +36,7 @@ export type ThrowView = typeof(setmetatable(
 		heldText: string,
 		injuryLabel: TextLabel, -- Phase 4: the player's injuries, top centre
 		injuryText: string,
-		swingLabel: TextLabel, -- Pass 4 Phase 4: WINDUP / CUTTING / RECOVERING above the crosshair, only while busy
+		swingLabel: TextLabel, -- Pass 4 Phase 4: the cut word (SwingCue) above the crosshair, inside the Phase 6 centre box (260 px wide, -50..-26)
 		swingText: string,
 	},
 	ThrowView
@@ -154,10 +154,10 @@ function ThrowView.new(): ThrowView
 	swingLabel.Name = "SwingState"
 	swingLabel.AnchorPoint = Vector2.new(0.5, 1)
 	swingLabel.Position = UDim2.new(0.5, 0, 0.5, -26)
-	swingLabel.Size = UDim2.fromOffset(240, 24)
+	swingLabel.Size = UDim2.fromOffset(260, 24)
 	swingLabel.BackgroundTransparency = 1
 	swingLabel.Font = Enum.Font.GothamBlack
-	swingLabel.TextSize = 20
+	swingLabel.TextSize = 18
 	swingLabel.TextStrokeTransparency = 0.25
 	swingLabel.Text = ""
 	swingLabel.Visible = false
@@ -218,7 +218,8 @@ function ThrowView.setInjury(self: ThrowView, text: string, alert: boolean)
 	self.injuryLabel.TextColor3 = if alert then Color3.fromRGB(255, 80, 70) else Color3.fromRGB(255, 200, 120)
 end
 
--- Pass 4 Phase 4: the own cut's state word ("" hides it, so nothing shows while free), tinted `color`.
+-- Pass 4 Phase 4/7: the cut word ("" hides it, so nothing shows while free): the own cut's, or the opponent's committed or
+-- opening cue while the own fighter is free (SwingCue), tinted `color`.
 function ThrowView.setSwingState(self: ThrowView, word: string, color: Color3)
 	if word ~= self.swingText then
 		self.swingText = word

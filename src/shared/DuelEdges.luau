@@ -7,7 +7,13 @@
 --
 -- Phase 3: the left button is one PRIMARY edge pair. Down is always sent when the robot can act (the server decides:
 -- a pending power throws, otherwise a held sword starts a cut); up is sent so a tap or hold releases the cut; a cancel
--- that finds a cut still drawing (Held or Windup) sends a swing cancel. The power key is refused while a cut is busy.
+-- that finds a cut still drawing (Held) sends a swing cancel. The power key is refused while a cut is busy.
+--
+-- Phase 7: the release (Held -> Windup) is the commitment point. Before it, the swing cancel (a focus loss or a cursor
+-- freed, or the deliberate `pendingFeint`: Throw Prep pressed while Attack is held) calls the preparation off (Swing.feint,
+-- a short lowering, no contact). After it nothing cancels the cut: build() sends no swing cancel and stepFighter and the
+-- server ignore the bit outside Held. In one record the order is begin, release, cancel, so a release together with a
+-- feint lets the cut go.
 
 local Tuning = require(script.Parent.Tuning)
 local Damage = require(script.Parent.Damage)
@@ -30,6 +36,7 @@ export type Input = {
 	handMode: DuelNet.HandMode,
 	held: number,
 	pendingPrimaryUp: boolean?, -- the left button came up since the last record
+	pendingFeint: boolean?, -- Phase 7: Throw Prep pressed while the predicted swing is Held: call the preparation off
 	swingPhase: string?, -- the predicted swing's phase ("Idle" when nil)
 }
 
@@ -43,7 +50,7 @@ function DuelEdges.build(input: Input): (DuelNet.Actions?, boolean)
 	local cancel = input.cancelPending
 	local mode = input.handMode
 	local phase = input.swingPhase or "Idle"
-	local swingCancel = cancel and (phase == "Held" or phase == "Windup")
+	local swingCancel = (cancel or input.pendingFeint == true) and phase == "Held"
 	local primaryUp = (input.pendingPrimaryUp == true) and not cancel
 	if phase ~= "Idle" then
 		down = false -- a power press is refused while a cut is under way
@@ -103,7 +110,10 @@ function DuelEdges.stepFighter(hand: DuelNet.Hand, cut: Swing.Swing, record: Rec
 		cut:release()
 	end
 	if DuelNet.swingCancel(tick) then
-		cut:cancel("cancelled")
+		-- Only a preparation still Held can be called off; after the release the cut is committed (Phase 7).
+		if cut.phase == "Held" then
+			cut:feint()
+		end
 	end
 	local heldDef = if hand.held ~= 0 then Pickups.defs()[hand.held] else nil
 	cut:stepHeld(record.dt, if heldDef then heldDef.id else nil, record.onFeet, record.waist)
@@ -234,6 +244,7 @@ export type CueInput = {
 	time: number,
 	drawElapsed: number,
 	drawDuration: number,
+	locked: boolean?, -- false in a Recovery marks a feint's (Swing.recoveryLength); nil counts as a cut's
 }
 
 local function share(value: number, total: number): number
@@ -263,7 +274,7 @@ function DuelEdges.swingCue(state: CueInput, out: Cue?): Cue
 	elseif phase == "Active" then
 		cue.progress = share(state.time, Swing.timing((kind or "Quick") :: Swing.Kind).Active)
 	else
-		cue.progress = share(state.time, Swing.timing((kind or "Quick") :: Swing.Kind).Recovery)
+		cue.progress = share(state.time, Swing.recoveryLength(kind :: Swing.Kind?, state.locked))
 	end
 	return cue
 end

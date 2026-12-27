@@ -1080,7 +1080,12 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 		swing:release()
 	end
 	if DuelNet.swingCancel(record) then
-		swing:cancel("cancelled")
+		-- Phase 7: only a preparation still Held can be called off (a feint); after the release the cut is committed and
+		-- a late or crafted bit does nothing. The order is begin, release, then this: a release and a cancel in one record
+		-- let the cut go.
+		if swing.phase == "Held" then
+			swing:feint()
+		end
 	elseif entry.stale and swing.phase == "Held" then
 		swing:cancel("input lost") -- the release may never come: a neutral step stands in for a missing record
 	end

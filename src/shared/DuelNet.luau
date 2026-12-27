@@ -39,7 +39,7 @@ local PICKUP_MASK = 3
 local FLAG_MASK = 127
 -- flags2 (Pass 4 Phase 3): the left button's release, a cancelled swing, and two bits reserved for Phase C.
 local PRIMARY_UP_BIT = 1 -- the left button came up on this step
-local SWING_CANCEL_BIT = 2 -- the cursor was freed or focus lost while a swing is drawn
+local SWING_CANCEL_BIT = 2 -- call off a swing still Held (focus lost, cursor freed, or Throw Prep pressed: a feint); ignored in any other phase
 local SHOVE_BIT = 4 -- reserved (Phase C): F, shove
 local DODGE_BIT = 8 -- reserved (Phase C): Space while upright, dodge
 local FLAG2_MASK = 15
@@ -67,7 +67,7 @@ export type Tick = {
 
 -- The edges one step carries besides movement (all optional): the power key went down or up, the primary (left) button
 -- went down (`throw`: a throw if one is pending, else a sword press) or came up (`primaryUp`), a drawn swing was
--- cancelled (`swingCancel`), and E was pressed aimed at item `pickup` (1..3, the position in Tuning.Pickups.Items; 0 or nil: none).
+-- called off while still Held (`swingCancel`: a feint, ignored in any later phase), and E was pressed aimed at item `pickup` (1..3, the position in Tuning.Pickups.Items; 0 or nil: none).
 export type Actions = {
 	powerDown: boolean?,
 	powerUp: boolean?,

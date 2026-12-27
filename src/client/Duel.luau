@@ -44,6 +44,7 @@ local DuelInjury = require(Shared:WaitForChild("DuelInjury"))
 local PracticeTarget = require(Shared:WaitForChild("PracticeTarget"))
 local Damage = require(Shared:WaitForChild("Damage"))
 local ReleaseSample = require(Shared:WaitForChild("ReleaseSample"))
+local SwingCue = require(Shared:WaitForChild("SwingCue"))
 
 local Input = require(script.Parent:WaitForChild("Input"))
 local CameraRig = require(script.Parent:WaitForChild("CameraRig"))
@@ -188,6 +189,7 @@ function DuelClient.run(script: LuaSourceContainer)
 	-- Edges waiting for the next record (each goes into exactly one), and the power key's level.
 	local pendingDown, pendingUp, pendingThrow = false, false, false
 	local pendingPickup = 0 -- item index of the cue target when E was pressed
+	local pendingFeint = false -- Phase 7: Throw Prep pressed while the cut is still drawn (Held): cancel the preparation
 	local cancelPending = false -- cancel the pending power (cursor freed, focus lost): up if charging, then down if set
 	local powerKeyDown = false
 	local handNotice = ""
@@ -199,6 +201,8 @@ function DuelClient.run(script: LuaSourceContainer)
 	local previewReport: DuelNet.HandReport? = nil
 	-- Phase 3. The own predicted cut (no scene: the server owns contacts) and the left button's release edge.
 	local swing = Swing.new(nil)
+	local swingWas: string = "Idle" -- the own swing's phase last frame (the READY word shows when a cut or cancel has just ended)
+	local readyLeft = 0
 	local pendingPrimaryUp = false
 	local strikeView = StrikeView.new()
 	local oppSwings: { [number]: Swing.Swing } = {} -- per opponent slot: the replicated swing state, restored for drawing
@@ -266,6 +270,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		handDirty = false
 		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
 		pendingPrimaryUp = false
+		pendingFeint = false
 		cancelPending = false
 		injury = DuelInjury.new()
 		injurySkip = nil
@@ -472,6 +477,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			if cameraRig:toggleCursor() then
 				-- Cancellation wins over queued input: drop the queued charge, release and throw edges.
 				pendingDown, pendingUp, pendingThrow, pendingPrimaryUp = false, false, false, false
+				pendingFeint = false
 				powerKeyDown = false
 				cancelPending = true
 			end
@@ -499,8 +505,14 @@ function DuelClient.run(script: LuaSourceContainer)
 				cancelPending = true
 				return
 			end
+			if swing.phase == "Held" then
+				-- Phase 7: before the release the preparation can be taken back. The press only cancels (no charge starts).
+				pendingFeint = true
+				handNotice = "cut cancelled"
+				return
+			end
 			if swing:busy() then
-				handNotice = "throw blocked: swinging"
+				handNotice = "throw blocked: cut committed"
 				return
 			end
 			pendingDown = true
@@ -528,6 +540,7 @@ function DuelClient.run(script: LuaSourceContainer)
 		pendingRecover = false
 		pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
 		pendingPrimaryUp = false
+		pendingFeint = false
 		powerKeyDown = false
 		cancelPending = true
 	end
@@ -799,9 +812,11 @@ function DuelClient.run(script: LuaSourceContainer)
 					held = hand.held,
 					pendingPrimaryUp = pendingPrimaryUp,
 					swingPhase = swing.phase,
+					pendingFeint = pendingFeint,
 				})
 				pendingDown, pendingUp, pendingThrow, pendingPickup = false, false, false, 0
 				pendingPrimaryUp = false
+				pendingFeint = false
 				local tick = DuelNet.quantize(move, sprint, forward, pitch, pendingRecover, actions)
 				pendingRecover = false
 				own:step(tick, dt)
@@ -850,6 +865,7 @@ function DuelClient.run(script: LuaSourceContainer)
 
 		-- Every fighter in a snapshot that is not this client's is drawn from the snapshots; empty slots are hidden.
 		local renderTime = poses:renderTime(os.clock())
+		local oppCue: SwingCue.Word = { word = "", color = { 235, 235, 235 } } -- Phase 7: the first opponent cut worth naming
 		for slot = 1, #Duel.SlotNames do
 			if slot ~= mySlot then
 				local state, latest, aim = poses:sample(slot, renderTime)
@@ -891,12 +907,15 @@ function DuelClient.run(script: LuaSourceContainer)
 						Swing.restore(restored, replicated)
 						oppWaist = Swing.waist(state.position, state.crouch, state.stumbleBlend)
 						oppPose = restored:pose(oppWaist :: Vector3)
-						local oppCue = oppCues[slot]
-						if oppCue == nil then
-							oppCue = strikeView:newCue(true)
-							oppCues[slot] = oppCue
+						local strikeCue = oppCues[slot]
+						if strikeCue == nil then
+							strikeCue = strikeView:newCue(true)
+							oppCues[slot] = strikeCue
 						end
-						StrikeView.updateCue(oppCue :: StrikeView.CutCue, restored, oppPose, oppWaist, frameTime, os.clock())
+						StrikeView.updateCue(strikeCue :: StrikeView.CutCue, restored, oppPose, oppWaist, frameTime, os.clock())
+						if oppCue.word == "" then
+							oppCue = SwingCue.opponent(restored :: any)
+						end
 					elseif oppCues[slot] then
 						StrikeView.clearCue(oppCues[slot])
 					end
@@ -949,9 +968,25 @@ function DuelClient.run(script: LuaSourceContainer)
 			if state ~= nil and standing then
 				ownWaist = Swing.waist(state.position, state.crouch, state.stumbleBlend)
 			end
-			local word = StrikeView.updateCue(ownCue, swing, if standing then swingPose else nil, ownWaist, frameTime, os.clock())
-			local rgb = ownCue.style.color
-			throwView:setSwingState(word, Color3.fromRGB(rgb[1] :: number, rgb[2] :: number, rgb[3] :: number))
+			StrikeView.updateCue(ownCue, swing, if standing then swingPose else nil, ownWaist, frameTime, os.clock())
+			-- Phase 7: the words come from SwingCue (the cancel hint only before the commitment point, the control named for
+			-- the preferred input); an idle own fighter sees the opponent's committed / opening cue instead.
+			local phaseNow: string = swing.phase
+			if swingWas ~= "Idle" and phaseNow == "Idle" then
+				readyLeft = SwingCue.ReadyTime
+			elseif phaseNow ~= "Idle" or not standing then
+				readyLeft = 0
+			else
+				readyLeft = math.max(0, readyLeft - frameTime)
+			end
+			swingWas = phaseNow
+			local touchPreferred = UserInputService.PreferredInput == Enum.PreferredInput.Touch
+			local word = SwingCue.own(swing :: any, touchPreferred, readyLeft > 0)
+			if word.word == "" and standing then
+				word = oppCue
+			end
+			local rgb = word.color
+			throwView:setSwingState(word.word, Color3.fromRGB(rgb[1] :: number, rgb[2] :: number, rgb[3] :: number))
 		end
 		showItemImpacts(poses:latestItems())
 		local sampledItems = poses:sampleItems(renderTime)

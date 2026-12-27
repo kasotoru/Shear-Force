@@ -10,12 +10,21 @@
 -- Phases (`phase`):
 --   Idle      nothing pending.
 --   Held      the button is down. The blade draws back from the guard; past HoldThreshold the gesture is the
---             committed cut (`kind` = "Committed") and it holds at full draw until released.
---   Windup    released: a tap finishes the short quick windup; a committed cut finishes its draw.
+--             committed cut (`kind` = "Committed") and it holds at full draw until released. This is the only phase
+--             that can be called off (Swing.feint).
+--   Windup    released: a tap finishes the short quick windup; a committed cut finishes its draw. The release is the
+--             COMMITMENT POINT (Phase 7): from here the cut always runs its Windup, Active and Recovery windows.
 --   Active    the blade sweeps from the windup angle to the end angle. The aim (yaw and height) is locked here.
---   Recovery  the blade returns to the guard and the arm to the carry pose; then Idle.
--- Any phase but Idle blocks throwing (Swing.powerPress). Swing.cancel (a fall, the item lost, reset, focus lost, the
--- cursor freed) returns to Idle, so the gesture's release does nothing.
+--   Recovery  the blade returns to the guard and the arm to the carry pose; then Idle. A cut's recovery has `locked`
+--             true and lasts Tuning.Swing.<kind>.Recovery; a feint's (below) has `locked` false and lasts
+--             Tuning.Swing.FeintRecovery (Swing.recoveryTime).
+-- Any phase but Idle blocks throwing (Swing.powerPress) and a fresh press (Swing.begin).
+--
+-- Cancelling (Phase 7). Before the release the preparation can be called off on purpose: Swing.feint (the Throw Prep
+-- press while Attack is held, sent as the swingCancel bit) lowers the blade through a short Recovery without contact.
+-- After the release nothing a player does ends the cut: the swingCancel bit is ignored outside Held. Only involuntary
+-- interruptions still use Swing.cancel (straight to Idle): a fall, the item lost, a grip change, an injury, reset,
+-- a rebase or restore, a stale Held with no input.
 
 local Tuning = require(script.Parent.Tuning)
 local Pickups = require(script.Parent.Pickups)
@@ -122,6 +131,7 @@ export type Swing = typeof(setmetatable(
 		quick: number,
 		committed: number,
 		cancels: number,
+		feints: number, -- preparations called off on purpose (Swing.feint); also counted in `cancels`
 		lastEvent: string,
 		-- Phase 2: hits.
 		scene: Strike.Scene?, -- what the blade can hit; nil sweeps nothing
@@ -150,6 +160,30 @@ function Swing.timing(kind: Kind): Timing
 	return if kind == "Committed" then Settings.Committed else Settings.Quick
 end
 
+local function drawAngle(draw: Segment): number
+	return draw.from + (draw.to - draw.from) * smooth(draw.elapsed / draw.duration)
+end
+
+local function startRecovery(self: Swing, from: number)
+	self.phase = "Recovery"
+	self.time = 0
+	self.recoverFrom = from
+end
+
+-- How long a recovery lasts: a cut's (`locked`) by its kind, a feint's (not locked) the short fixed lowering. A state
+-- that does not say whether it is locked counts as a cut.
+function Swing.recoveryLength(kind: Kind?, locked: boolean?): number
+	if locked == false then
+		return Settings.FeintRecovery
+	end
+	return Swing.timing(kind or "Quick").Recovery
+end
+
+-- The length of this swing's Recovery (when it is in one).
+function Swing.recoveryTime(self: Swing): number
+	return Swing.recoveryLength(self.kind, self.locked)
+end
+
 -- `scene` (Strike.scene) is what the blade can hit; without it the swing sweeps nothing (Phase 1 behaviour).
 function Swing.new(scene: Strike.Scene?): Swing
 	return setmetatable({
@@ -167,6 +201,7 @@ function Swing.new(scene: Strike.Scene?): Swing
 		quick = 0,
 		committed = 0,
 		cancels = 0,
+		feints = 0,
 		lastEvent = "",
 		scene = scene,
 		prevAngle = Settings.GuardAngle,
@@ -218,6 +253,26 @@ function Swing.cancel(self: Swing, why: string): boolean
 	self.pressTime, self.engaged, self.time = 0, 0, 0
 	self.locked = false
 	return was
+end
+
+-- Call off the preparation on purpose (Phase 7): only while Held, i.e. before the release (the commitment point). The
+-- blade lowers from where the draw has got to through a short Recovery (Tuning.Swing.FeintRecovery, `locked` stays false
+-- which tells it from a cut's recovery); no swing is counted, nothing is swept, and no new action starts until it ends.
+-- Returns whether it took effect; in any other phase it does nothing.
+function Swing.feint(self: Swing): boolean
+	if self.phase ~= "Held" then
+		return false
+	end
+	self.kind = self.kind or "Quick"
+	startRecovery(self, drawAngle(self.draw))
+	self.locked = false
+	self.hit = nil
+	self.outcome = "feinted"
+	table.clear(self.trail)
+	self.cancels += 1
+	self.feints += 1
+	self.lastEvent = "feinted"
+	return true
 end
 
 -- Reset (R): Idle, nothing pending. Counters are kept for review.
@@ -331,10 +386,6 @@ function Swing.begin(self: Swing, item: Pickups.Item?): boolean
 	return true
 end
 
-local function drawAngle(draw: Segment): number
-	return draw.from + (draw.to - draw.from) * smooth(draw.elapsed / draw.duration)
-end
-
 local function startActive(self: Swing)
 	self.phase = "Active"
 	self.time = 0
@@ -358,12 +409,6 @@ end
 local function activeAngle(self: Swing, time: number): number
 	local timing = Swing.timing(self.kind :: Kind)
 	return self.activeFrom + (timing.EndAngle - self.activeFrom) * smooth(time / timing.Active)
-end
-
-local function startRecovery(self: Swing, from: number)
-	self.phase = "Recovery"
-	self.time = 0
-	self.recoverFrom = from
 end
 
 -- Everything a contact test needs about one swept interval, captured when the sweep happens (Swing.request), so the
@@ -499,7 +544,8 @@ end
 function Swing.settle(self: Swing, hit: Hit, swingNo: number, activeTime: number): boolean
 	self.hits += 1
 	hit.serial = self.hits
-	if self.swings ~= swingNo or (self.phase ~= "Active" and self.phase ~= "Recovery") then
+	-- A feint's recovery (not locked) belongs to no cut: a verdict of an earlier swing must not act on it.
+	if self.swings ~= swingNo or not self.locked or (self.phase ~= "Active" and self.phase ~= "Recovery") then
 		return false
 	end
 	local timing = Swing.timing(self.kind :: Kind)
@@ -510,7 +556,7 @@ function Swing.settle(self: Swing, hit: Hit, swingNo: number, activeTime: number
 	self.lastEvent = string.format("%s cut: %s", hit.cut, self.outcome)
 	startRecovery(self, hit.angle)
 	self.time = elapsed
-	if elapsed >= timing.Recovery - 1e-9 then
+	if elapsed >= Swing.recoveryTime(self) - 1e-9 then
 		self.phase = "Idle"
 		self.kind = nil
 		self.itemId = nil
@@ -603,7 +649,7 @@ function Swing.advance(self: Swing, dt: number, held: string?, onFeet: boolean):
 		return activeAngle(self, self.time)
 	elseif phase == "Recovery" then
 		self.time += dt
-		if self.time >= Swing.timing(self.kind :: Kind).Recovery - 1e-9 then
+		if self.time >= Swing.recoveryTime(self) - 1e-9 then
 			self.phase = "Idle"
 			self.kind = nil
 			self.itemId = nil
@@ -716,8 +762,7 @@ function Swing.angleAndWeight(self: Swing): (number, number)
 	elseif phase == "Active" then
 		return activeAngle(self, self.time), 1
 	elseif phase == "Recovery" then
-		local timing = Swing.timing(self.kind :: Kind)
-		local u = smooth(self.time / timing.Recovery)
+		local u = smooth(self.time / Swing.recoveryTime(self))
 		return self.recoverFrom + (Settings.GuardAngle - self.recoverFrom) * u, 1 - u
 	end
 	return Settings.GuardAngle, 0
@@ -730,7 +775,7 @@ function Swing.roll(self: Swing): number
 	if self.kind ~= "Committed" then
 		return quick
 	end
-	if self.phase == "Held" or self.phase == "Windup" then
+	if self.phase == "Held" or self.phase == "Windup" or (self.phase == "Recovery" and not self.locked) then
 		local span = Settings.Committed.Windup - Settings.HoldThreshold
 		return quick + (committed - quick) * smooth((self.draw.elapsed - Settings.HoldThreshold) / span)
 	end

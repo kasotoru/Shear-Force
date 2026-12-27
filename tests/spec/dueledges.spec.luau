@@ -7,6 +7,7 @@ local DuelNet = require(Shared.DuelNet)
 local DuelItems = require(Shared.DuelItems)
 local DuelEdges = require(Shared.DuelEdges)
 local Pickups = require(Shared.Pickups)
+local Swing = require(Shared.Swing)
 
 local STEP = 1 / Tuning.Simulation.StepRate
 local ROCK = 2
@@ -418,4 +419,167 @@ T.test("dueledges: impact labels and strength", function()
 	T.check(DuelEdges.impactLabel("Rock", 0, nil) == nil and DuelEdges.impactLabel("Rock", 0, "Head") == nil, "the arena has no label")
 	T.check(DuelEdges.impactStrength(0) == 0.3 and DuelEdges.impactStrength(1000) == 1, "strength is clamped 0.3..1")
 	T.check(DuelEdges.impactStrength(15) > DuelEdges.impactStrength(5), "a harder hit is stronger")
+end)
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Phase 7: the release is the commitment point; only a preparation still Held can be called off
+
+local function buildFor(phase: string, extra: { [string]: any }): (DuelNet.Actions?, boolean)
+	local fields: any = {
+		pendingDown = false,
+		pendingUp = false,
+		pendingThrow = false,
+		pendingPickup = 0,
+		cancelPending = false,
+		powerKeyDown = false,
+		handMode = "Idle",
+		held = 1,
+		swingPhase = phase,
+	}
+	for key, value in extra do
+		fields[key] = value
+	end
+	return DuelEdges.build(fields)
+end
+
+T.test("dueledges: build sends swingCancel for a pending feint or cancel only while the swing is Held", function()
+	for _, phase in { "Idle", "Held", "Windup", "Active", "Recovery" } do
+		local feint = buildFor(phase, { pendingFeint = true })
+		local cancel = buildFor(phase, { cancelPending = true })
+		local both = buildFor(phase, { pendingFeint = true, cancelPending = true })
+		local expected = phase == "Held"
+		T.check((feint ~= nil and feint.swingCancel == true) == expected, phase .. ": pendingFeint -> swingCancel " .. tostring(expected))
+		T.check(
+			(cancel ~= nil and cancel.swingCancel == true) == expected,
+			phase .. ": focus loss / cursor free -> swingCancel " .. tostring(expected)
+		)
+		T.check((both ~= nil and both.swingCancel == true) == expected, phase .. ": both -> swingCancel " .. tostring(expected))
+	end
+	local none = buildFor("Held", {})
+	T.check(none == nil, "Held with nothing pending sends nothing")
+	-- A feint is not a cancel of the hand: it does not consume anything or cancel a power.
+	local actions, cancel = buildFor("Held", { pendingFeint = true })
+	T.check(
+		actions ~= nil and not actions.powerDown and not actions.powerUp and not actions.throw and cancel == false,
+		"feint touches only the swing"
+	)
+	-- The release still goes with a feint in one record (it wins on the server).
+	local both, _ = buildFor("Held", { pendingFeint = true, pendingPrimaryUp = true })
+	T.check(both ~= nil and both.primaryUp == true and both.swingCancel == true, "release and feint travel together")
+	-- A cancel (focus) still beats the queued release.
+	local focus, _ = buildFor("Held", { cancelPending = true, pendingPrimaryUp = true })
+	T.check(focus ~= nil and focus.primaryUp == false and focus.swingCancel == true, "focus loss drops the release")
+end)
+
+local SWORD_DEF = Pickups.defs()[1]
+
+local function cutSim(): (DuelNet.Hand, Swing.Swing)
+	local hand = DuelItems.newHand()
+	hand.held = 1
+	return hand, Swing.new(nil)
+end
+
+local function recordOf(actions: DuelNet.Actions?): DuelEdges.Record
+	return {
+		tick = DuelNet.quantize(NONE, false, FORWARD, 0, false, actions),
+		dt = STEP,
+		onFeet = true,
+		waist = Swing.waist(Vector3.new(0, 0, 20), 0, 0),
+	}
+end
+
+local function advance(hand: DuelNet.Hand, cut: Swing.Swing, count: number)
+	for _ = 1, count do
+		DuelEdges.stepFighter(hand, cut, recordOf(nil))
+	end
+end
+
+T.test("dueledges: stepFighter feints only a Held swing; the bit is ignored in Windup, Active and Recovery", function()
+	T.check(SWORD_DEF ~= nil and SWORD_DEF.id == "Sword", "setup: item 1 is the sword")
+	-- Held (tap-length and committed): the bit calls it off into a feint recovery with no cut.
+	for _, drawFor in { 3, 70 } do
+		local hand, cut = cutSim()
+		DuelEdges.stepFighter(hand, cut, recordOf({ throw = true }))
+		advance(hand, cut, drawFor)
+		T.check(cut.phase == "Held", "setup: Held after " .. drawFor)
+		DuelEdges.stepFighter(hand, cut, recordOf({ swingCancel = true }))
+		T.check(cut.phase == "Recovery" and not cut.locked and cut.swings == 0 and cut.feints == 1, "Held " .. drawFor .. ": feinted")
+		-- Another bit in the feint recovery does nothing (no second feint, no cancel to Idle).
+		DuelEdges.stepFighter(hand, cut, recordOf({ swingCancel = true }))
+		T.check(cut.phase == "Recovery" and cut.feints == 1 and cut.cancels == 1, "a second bit in the feint recovery is ignored")
+		advance(hand, cut, math.ceil(Tuning.Swing.FeintRecovery / STEP) + 2)
+		T.check(cut.phase == "Idle", "the feint recovery ends in Idle")
+	end
+	-- After the release: Windup, Active, Recovery ignore the bit and the cut runs once.
+	for _, drawFor in { 3, 70 } do
+		for _, target in { "Windup", "Active", "Recovery" } do
+			if drawFor == 70 and target == "Windup" then
+				continue -- a full draw released goes straight to Active
+			end
+			local hand, cut = cutSim()
+			DuelEdges.stepFighter(hand, cut, recordOf({ throw = true }))
+			advance(hand, cut, drawFor)
+			DuelEdges.stepFighter(hand, cut, recordOf({ primaryUp = true }))
+			local guard = 0
+			while cut.phase ~= target and guard < 300 do
+				advance(hand, cut, 1)
+				guard += 1
+			end
+			T.check(cut.phase == target, "setup: " .. target)
+			local before = { cut.phase, cut.time, cut.locked }
+			DuelEdges.stepFighter(hand, cut, recordOf({ swingCancel = true }))
+			T.check(
+				cut.phase ~= "Idle" and cut.cancels == 0 and cut.feints == 0,
+				target .. " (" .. drawFor .. "): the bit does not end the cut"
+			)
+			T.check(cut.locked == before[3] or target == "Windup", target .. ": lock unchanged")
+			advance(hand, cut, 120)
+			T.check(cut.phase == "Idle" and cut.swings == 1, target .. ": the cut ran once to Idle")
+		end
+	end
+end)
+
+T.test("dueledges: a release and a feint in one record: the release wins and the cut goes; a feint with no cut starts nothing", function()
+	local hand, cut = cutSim()
+	DuelEdges.stepFighter(hand, cut, recordOf({ throw = true }))
+	advance(hand, cut, 4)
+	DuelEdges.stepFighter(hand, cut, recordOf({ primaryUp = true, swingCancel = true }))
+	T.check(cut.phase == "Windup" and cut.kind == "Quick" and cut.feints == 0, "release then bit: windup, no feint")
+	advance(hand, cut, 80)
+	T.check(cut.phase == "Idle" and cut.swings == 1, "the cut went")
+	-- press and feint in the very same record: begin, then the bit calls it off at once.
+	local hand2, cut2 = cutSim()
+	DuelEdges.stepFighter(hand2, cut2, recordOf({ throw = true, swingCancel = true }))
+	T.check(cut2.phase == "Recovery" and not cut2.locked and cut2.swings == 0, "press + bit in one record: begins and is called off")
+	-- a bit with nothing pending changes nothing
+	local hand3, cut3 = cutSim()
+	DuelEdges.stepFighter(hand3, cut3, recordOf({ swingCancel = true }))
+	T.check(cut3.phase == "Idle" and cut3.cancels == 0, "a bit with no swing does nothing")
+end)
+
+T.test("dueledges: swingCue measures a feint's recovery against FeintRecovery", function()
+	local half = Tuning.Swing.FeintRecovery / 2
+	local feint = DuelEdges.swingCue({
+		phase = "Recovery",
+		kind = "Committed",
+		pressTime = 0,
+		time = half,
+		drawElapsed = 0,
+		drawDuration = 0,
+		locked = false,
+	})
+	T.check(math.abs(feint.progress - 0.5) < 1e-9, "a feint half through: " .. feint.progress)
+	local cutRecovery = DuelEdges.swingCue({
+		phase = "Recovery",
+		kind = "Committed",
+		pressTime = 0,
+		time = half,
+		drawElapsed = 0,
+		drawDuration = 0,
+		locked = true,
+	})
+	T.check(math.abs(cutRecovery.progress - half / Tuning.Swing.Committed.Recovery) < 1e-9, "a committed cut's recovery is longer")
+	local unknown =
+		DuelEdges.swingCue({ phase = "Recovery", kind = "Committed", pressTime = 0, time = half, drawElapsed = 0, drawDuration = 0 })
+	T.check(math.abs(unknown.progress - cutRecovery.progress) < 1e-9, "no lock flag counts as a cut")
 end)

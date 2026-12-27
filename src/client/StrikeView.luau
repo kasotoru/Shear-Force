@@ -247,8 +247,7 @@ end
 function StrikeView.update(self: StrikeView, swing: Swing.Swing, dt: number)
 	local fade = 1
 	if swing.phase == "Recovery" then
-		local timing = Swing.timing(swing.kind :: Swing.Kind)
-		fade = 1 - math.clamp(swing.time / timing.Recovery, 0, 1)
+		fade = 1 - math.clamp(swing.time / Swing.recoveryTime(swing), 0, 1)
 	elseif swing.phase ~= "Active" then
 		fade = 0
 	end
@@ -369,7 +368,7 @@ function StrikeView.newCue(self: StrikeView, withTrail: boolean): CutCue
 			previewWidth = 0,
 			pulse = false,
 		},
-		input = { phase = "Idle", kind = nil, pressTime = 0, time = 0, drawElapsed = 0, drawDuration = 0 },
+		input = { phase = "Idle", kind = nil, pressTime = 0, time = 0, drawElapsed = 0, drawDuration = 0, locked = true },
 	}
 end
 
@@ -398,6 +397,7 @@ function StrikeView.updateCue(cue: CutCue, cut: Swing.Swing, pose: Swing.Pose?, 
 	local input = cue.input
 	input.phase, input.kind, input.pressTime, input.time = cut.phase, cut.kind, cut.pressTime, cut.time
 	input.drawElapsed, input.drawDuration = cut.draw.elapsed, cut.draw.duration
+	input.locked = cut.locked -- Phase 7: a Recovery that is not locked is a feint's (its own, shorter length)
 	local shape = DuelEdges.swingCue(input, cue.cue)
 	local style = DuelEdges.cueStyle(shape, cue.style)
 
