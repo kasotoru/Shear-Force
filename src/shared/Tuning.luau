@@ -475,6 +475,11 @@ Tuning.Pickups = {
 			MaxSpeed = 62,
 			ChargeTime = 1.0,
 			ChargeCurve = 1.4,
+			-- Arc: the gravity this item flies under (ItemFlight.gravity; Throw.Gravity is the default for an item
+			-- without one). A future hammer is data only: a longer ChargeTime, lower TossSpeed/MaxSpeed and a higher
+			-- Gravity (say 90 to 110) give it a slow charge and a pronounced, lobbed arc. Matched charge and aim: the
+			-- rock must stay faster and flatter than the sword (tests/spec/throwarc.spec.luau).
+			Gravity = 60,
 			Spin = 13, -- rad/s end over end (about two turns a second)
 			Restitution = 0.2, -- share of the impact speed returned as a bounce
 			Friction = 0.55, -- share of the sliding speed kept through an impact
@@ -506,6 +511,7 @@ Tuning.Pickups = {
 			MaxSpeed = 80,
 			ChargeTime = 0.8,
 			ChargeCurve = 1.0,
+			Gravity = 60, -- a dense little stone: the flat arc comes from its speed (36 to 80) and quick charge
 			Spin = 5,
 			Restitution = 0.35,
 			Friction = 0.7,

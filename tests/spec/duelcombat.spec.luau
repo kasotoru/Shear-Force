@@ -1623,6 +1623,18 @@ T.test("duelcombat: smoke: a clean committed torso cut deals 3 and destroys; the
 	)
 	local damage = (hit :: DuelSession.HitEvent).damage
 	T.check(damage ~= nil and damage.dealt == 3 and damage.after == 3 and damage.broke and damage.down, "it deals 3 and destroys")
+	-- The fixture must meet B along the blade, not at the hilt (a hilt contact deals nothing): report the margin.
+	local contact: any = fighter(rig, 1).swing.hit
+	local along: number = if contact then contact.along else -1
+	T.check(along >= Tuning.Strike.HiltReach, string.format("blade contact: along %.2f >= HiltReach %.2f", along, Tuning.Strike.HiltReach))
+	T.note(
+		string.format(
+			"duelcombat smoke torso: along %.2f (HiltReach %.2f, margin %.2f)",
+			along,
+			Tuning.Strike.HiltReach,
+			along - Tuning.Strike.HiltReach
+		)
+	)
 	local victim = fighter(rig, 2)
 	T.check(victim.injury:destroyed() and victim.controller:getState().destroyed ~= nil, "B is destroyed")
 	T.check(#rig.session.hits == 1 and fighter(rig, 1).damagedSerial == 1, "one contact, one application")

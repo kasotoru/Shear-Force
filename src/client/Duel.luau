@@ -203,9 +203,6 @@ function DuelClient.run(script: LuaSourceContainer)
 	local swing = Swing.new(nil)
 	local swingWas: string = "Idle" -- the own swing's phase last frame (the READY word shows when a cut or cancel has just ended)
 	local readyLeft = 0
-	-- Phase 8: per opponent slot, whether it was in a cut's locked Recovery last frame and how long "FOE READY" still shows.
-	local oppRecovering: { [number]: boolean } = {}
-	local oppReadyLeft: { [number]: number } = {}
 	local pendingPrimaryUp = false
 	local strikeView = StrikeView.new()
 	local oppSwings: { [number]: Swing.Swing } = {} -- per opponent slot: the replicated swing state, restored for drawing
@@ -896,7 +893,6 @@ function DuelClient.run(script: LuaSourceContainer)
 						drawnAssignment[slot] = latest.assignment
 						cueSeen[slot] = nil
 						oppSwings[slot] = nil
-						oppRecovering[slot], oppReadyLeft[slot] = nil, nil
 						if oppCues[slot] then
 							StrikeView.clearCue(oppCues[slot])
 						end
@@ -920,18 +916,9 @@ function DuelClient.run(script: LuaSourceContainer)
 						end
 						StrikeView.updateCue(strikeCue :: StrikeView.CutCue, restored, oppPose, oppWaist, frameTime, os.clock())
 						-- Phase 8: the attacker's cut Recovery names a hilt jam or a cover stop (from its replicated newest hit,
-						-- matched to this swing) and "FOE READY" shows briefly once that Recovery ends.
-						local recovering = restored.phase == "Recovery" and restored.locked
-						if oppRecovering[slot] and restored.phase == "Idle" then
-							oppReadyLeft[slot] = SwingCue.ReadyTime
-						elseif restored.phase ~= "Idle" then
-							oppReadyLeft[slot] = 0
-						else
-							oppReadyLeft[slot] = math.max(0, (oppReadyLeft[slot] or 0) - frameTime)
-						end
-						oppRecovering[slot] = recovering
+						-- matched to this swing).
 						if oppCue.word == "" then
-							oppCue = SwingCue.opponent(restored :: any, (latest :: any).lastHit, (oppReadyLeft[slot] or 0) > 0)
+							oppCue = SwingCue.opponent(restored :: any, (latest :: any).lastHit)
 						end
 					elseif oppCues[slot] then
 						StrikeView.clearCue(oppCues[slot])

@@ -132,11 +132,17 @@ function ItemFlight.power(def: Def, charge: number): (number, number)
 	return def.TossSpeed + (def.MaxSpeed - def.TossSpeed) * fraction, fraction
 end
 
+-- The gravity (studs/s^2) a flying item falls under: its own Gravity (a heavier item arcs more, a flatter one less),
+-- or the shared Throw.Gravity. The launch aim, the flight step and the preview all read it here, so they agree.
+function ItemFlight.gravity(def: Def): number
+	return def.Gravity or Settings.Throw.Gravity
+end
+
 -- Time for a throw at `speed` (plus the constant inherited velocity `inherit`) to pass through `point`, on the fixed
 -- step's own path (the flight adds gravity to the velocity before moving, so after time t it has fallen
 -- g*t*(t+dt)/2, not g*t^2/2). The earliest time is the low, direct arc. nil when the point is out of reach.
-local function interceptTime(from: Vector3, point: Vector3, inherit: Vector3, speed: number): number?
-	local g, dt = Settings.Throw.Gravity, 1 / Tuning.Simulation.StepRate
+local function interceptTime(def: Def, from: Vector3, point: Vector3, inherit: Vector3, speed: number): number?
+	local g, dt = ItemFlight.gravity(def), 1 / Tuning.Simulation.StepRate
 	-- Plain numbers: this runs a few thousand times a frame while a throw is set.
 	local dx, dy, dz = point.X - from.X, point.Y - from.Y, point.Z - from.Z
 	local ux, uz = inherit.X, inherit.Z
@@ -199,16 +205,16 @@ function ItemFlight.launch(
 		through = aimPoint
 	end
 	local ahead = (through - from):Dot(ray) > 0.05
-	local time = if ahead then interceptTime(from, through, inherit, speed) else nil
+	local time = if ahead then interceptTime(def, from, through, inherit, speed) else nil
 	if time == nil and ahead then
 		-- Out of reach: the farthest reachable point along the ray (reach along a ray from near the hand is one span).
 		local lo = math.min(Settings.Throw.MinThrough, length)
-		local loTime = interceptTime(from, rayStart + ray * lo, inherit, speed)
+		local loTime = interceptTime(def, from, rayStart + ray * lo, inherit, speed)
 		if loTime ~= nil then
 			local hi = length
 			for _ = 1, 16 do
 				local mid = (lo + hi) * 0.5
-				local midTime = interceptTime(from, rayStart + ray * mid, inherit, speed)
+				local midTime = interceptTime(def, from, rayStart + ray * mid, inherit, speed)
 				if midTime ~= nil then
 					lo, loTime = mid, midTime
 				else
@@ -223,7 +229,7 @@ function ItemFlight.launch(
 	local direction: Vector3
 	if time ~= nil then
 		local t = time :: number
-		local g, dt = Settings.Throw.Gravity, 1 / Tuning.Simulation.StepRate
+		local g, dt = ItemFlight.gravity(def), 1 / Tuning.Simulation.StepRate
 		local need = (through - from - inherit * t + Vector3.new(0, 0.5 * g * t * (t + dt), 0)) / t
 		direction = if need.Magnitude > 1e-6 then need.Unit else ray
 	else
@@ -374,7 +380,7 @@ function ItemFlight.step(world: World.World, def: Def, body: Body, dt: number, e
 	local contactNormal: Vector3? = nil
 	local throw = Settings.Throw
 	body.flightTime += dt
-	body.velocity += Vector3.new(0, -throw.Gravity * dt, 0)
+	body.velocity += Vector3.new(0, -ItemFlight.gravity(def) * dt, 0)
 
 	-- Rotation for this tick.
 	local oldUp = body.up

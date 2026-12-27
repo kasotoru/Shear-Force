@@ -486,7 +486,24 @@ T.test("duelinjury: a real cut breaks each of the six regions from one hit short
 		T.check(fighter(rig, 2).injury:isBroken(setup.name), setup.name .. ": DuelInjury says broken")
 		T.check(damage.down == (setup.index <= TORSO), setup.name .. ": only head and torso end the fight")
 		T.check(fighter(rig, 2).injury:destroyed() == (setup.index <= TORSO), setup.name .. ": destroyed iff vital")
-		T.note("duelinjury break " .. setup.name .. ": " .. describe(hit) .. " dealt " .. damage.dealt .. " of " .. damage.threshold)
+		-- Each fixture meets B along the blade, not at the hilt (a hilt contact deals no damage): report the margin.
+		local contact: any = fighter(rig, 1).swing.hit
+		local along: number = if contact then contact.along else -1
+		T.check(
+			along >= Tuning.Strike.HiltReach and hit.result ~= "hilt",
+			string.format("%s: along the blade, %.2f >= HiltReach %.2f", setup.name, along, Tuning.Strike.HiltReach)
+		)
+		T.note(
+			"duelinjury break "
+				.. setup.name
+				.. ": "
+				.. describe(hit)
+				.. " dealt "
+				.. damage.dealt
+				.. " of "
+				.. damage.threshold
+				.. string.format(" along %.2f (margin %.2f)", along, along - Tuning.Strike.HiltReach)
+		)
 	end
 end)
 
@@ -898,8 +915,31 @@ T.test(
 		local fb = fighter(rig, 2)
 		T.check(fb.injury:isBroken("LeftLeg") and fb.controller:getState().legMissing[1] == true, "the left leg is gone first")
 		a.pitch = 0.5
-		runCollect(rig, 50, messages)
+		local backedOff = fighter(rig, 1).controller:getState().position
+		-- One frame at a time: the swing's contact record is read the frame the head is hit.
+		local headAlong = -1
+		for _ = 1, 50 do
+			runCollect(rig, 1, messages)
+			local contact: any = fighter(rig, 1).swing.hit
+			if headAlong < 0 and #rig.session.hits >= 2 and contact then
+				headAlong = contact.along
+			end
+		end
 		local headHit = rig.session.hits[2]
+		-- The head cut comes after the back-off and meets the head along the blade, not at the hilt.
+		T.check(headHit ~= nil and headHit.seq > 55 + BACK_OFF_RECORDS, "the head cut is after the back-off")
+		T.check(
+			headAlong >= Tuning.Strike.HiltReach and headHit ~= nil and headHit.result ~= "hilt",
+			string.format("head contact along the blade: %.2f >= HiltReach %.2f", headAlong, Tuning.Strike.HiltReach)
+		)
+		T.note(
+			string.format(
+				"duelinjury head break: along %.2f (margin %.2f), A at z %.2f",
+				headAlong,
+				headAlong - Tuning.Strike.HiltReach,
+				backedOff.Z
+			)
+		)
 		T.check(
 			headHit ~= nil and headHit.region == "Head" and damageOf(headHit).broke and damageOf(headHit).down,
 			"the head breaks and the fight is over: " .. describe(headHit)

@@ -11,7 +11,6 @@ local Pickups = require(Shared.Pickups)
 local Strike = require(Shared.Strike)
 local SwingCue = require(Shared.SwingCue)
 
-local STEP = 1 / Tuning.Simulation.StepRate
 local FRAME = 1 / 60
 local NONE = Vector3.new(0, 0, 0)
 local NORTH, SOUTH = Vector3.new(0, 0, -1), Vector3.new(0, 0, 1)
@@ -142,30 +141,6 @@ local function describe(hit: DuelSession.HitEvent?): string
 		return "no hit"
 	end
 	return string.format("%s/%s %s %s on %d", tostring(hit.region), hit.part, hit.result, hit.cut, hit.target)
-end
-
-local function cutsOf(rig: Rig, attacker: number): { DuelSession.HitEvent }
-	local out = {}
-	for _, hit in rig.session.hits do
-		if hit.attacker == attacker then
-			table.insert(out, hit)
-		end
-	end
-	return out
-end
-
-local function stepRecord(rig: Rig)
-	for _, p in rig.pilots do
-		sendRecords(rig, p, 1)
-	end
-	rig.session:step(STEP)
-	rig.session:drain()
-end
-
-local function stepSendBoth(rig: Rig)
-	for _, p in rig.pilots do
-		sendRecords(rig, p, 1)
-	end
 end
 
 type Cut = { rig: Rig, hit: DuelSession.HitEvent?, along: number?, idleAt: number?, locked: boolean, sawRecovery: boolean }
