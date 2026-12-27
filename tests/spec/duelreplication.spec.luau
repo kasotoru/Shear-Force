@@ -287,7 +287,7 @@ end
 -- B (slot 2) holds the real one. A stands behind-left of B and cuts its right arm.
 
 local function armRig(): Rig
-	local rig = newRig({ at(-9.7, -9.425, Vector3.new(0.5, 0, 0.866).Unit), at(-6.5, -7.0, SOUTH) }, 2)
+	local rig = newRig({ at(-10.49, -10.02, Vector3.new(0.5, 0, 0.866).Unit), at(-6.5, -7.0, SOUTH) }, 2)
 	fighter(rig, 1).hand.held = SWORD
 	rig.observers = { newObserver(), newObserver() }
 	return rig
@@ -329,6 +329,24 @@ local function fetchSword(rig: Rig)
 			pressed = true
 			plan(a, a.seq + 4, { pickup = SWORD })
 		end
+	end
+	a.move = nil
+end
+
+-- A backs away from B until `distance` studs apart (a cut from closer meets B at the hilt, which deals no damage).
+local function standOff(rig: Rig, distance: number)
+	local fa, fb = fighter(rig, 1), fighter(rig, 2)
+	local a = rig.pilots[1]
+	local function away(): Vector3
+		local d = (fa.controller:getState().position - fb.controller:getState().position) * Vector3.new(1, 0, 1)
+		return d
+	end
+	a.move = function(_: number): Vector3
+		local d = away()
+		return if d.Magnitude >= distance or d.Magnitude < 1e-3 then NONE else d.Unit
+	end
+	for _ = 1, 300 do
+		frame(rig)
 	end
 	a.move = nil
 end
@@ -407,6 +425,7 @@ T.test("duelreplication: two observers of one broadcast agree through a cut, a d
 	)
 
 	-- 5. A terminal hit, then the restore.
+	standOff(rig, 4.5)
 	local fatal = breakRegion(rig, { TORSO, HEAD }, { 0.0, 0.2, -0.3, 0.4, -0.1, 0.6 })
 	T.check(fatal ~= nil and fb.injury:destroyed(), "B is destroyed: " .. line(fb.injury:values()))
 	agree(o1, o2, { 1, 2 }, "terminal hit")

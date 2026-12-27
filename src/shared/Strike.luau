@@ -228,6 +228,11 @@ function Strike.edgeAlignment(contact: Contact, pose: BladePose): number
 	return motion.Unit:Dot(pose.edge)
 end
 
+-- Phase 8: where along the blade a contact fell. Near the grip ("hilt") a fighter hit is crowded, not cut.
+function Strike.zone(along: number): string
+	return if along < Settings.HiltReach then "hilt" else "blade"
+end
+
 function Strike.classify(edge: number, bite: number, startedInside: boolean): string
 	if startedInside then
 		return "glance"

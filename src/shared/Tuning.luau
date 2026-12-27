@@ -576,6 +576,8 @@ Tuning.Strike = {
 	BiteDistance = 0.3,
 	CleanBite = 0.45, -- studs of blade inside the region (an arm or leg is 0.6 thick)
 	CleanEdge = 0.7, -- the leading edge within about 45 degrees of the blade's motion
+	-- Phase 8: a fighter contact closer to the grip than this (studs along the blade) is a hilt hit (crowding the swing).
+	HiltReach = 1.6,
 	-- Feedback: the impact marker and label.
 	CueTime = 1.2,
 }
@@ -588,6 +590,7 @@ Tuning.Damage = {
 	Thresholds = { Head = 2, Torso = 3, LeftArm = 3, RightArm = 3, LeftLeg = 4, RightLeg = 4 },
 	Glance = 1,
 	Clean = { Quick = 2, Committed = 3 },
+	Hilt = 0, -- Phase 8: a near-grip fighter hit (Strike.zone "hilt"): it still ends the swing but deals nothing
 	Vital = { Head = true, Torso = true }, -- losing one ends the fight
 	-- Feedback (TargetView): the parts darken and scorch with damage; a break sheds them as debris.
 	DebrisTime = 2.5, -- seconds a broken part tumbles and lies before fading

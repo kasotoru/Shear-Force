@@ -17,6 +17,7 @@ local MAX_SEGMENTS = 80
 local TRAIL_COLOR = Color3.fromRGB(210, 240, 255)
 local CLEAN_COLOR = Color3.fromRGB(255, 120, 40)
 local GLANCE_COLOR = Color3.fromRGB(255, 230, 90)
+local HILT_COLOR = Color3.fromRGB(255, 120, 200) -- Phase 8: the hilt took the contact (no damage), distinct from the rest
 local BLOCKED_COLOR = Color3.fromRGB(170, 170, 170)
 -- Pass 4 Phase 4: the cut cue per fighter (blade overlay, cut-plane arc, ready flash, an opponent's own short trail) and the
 -- item impact cue (a pool of bursts), all made once.
@@ -189,7 +190,7 @@ local function hide(part: Part)
 	part.CFrame = HIDDEN
 end
 
--- The words for a hit: "LEFT ARM · CLEAN", or "BLOCKED · CRATE".
+-- The words for a hit: "LEFT ARM · CLEAN", "TORSO · HILT" (too close to the grip), or "BLOCKED · CRATE" (cover).
 function StrikeView.describe(hit: Swing.Hit): string
 	if hit.region then
 		local spaced = string.gsub(hit.region :: string, "(%l)(%u)", "%1 %2")
@@ -216,7 +217,11 @@ function StrikeView.showHit(self: StrikeView, hit: Swing.Hit, event: Damage.Even
 		return
 	end
 	self.seen = hit.serial
-	local color = if hit.region == nil then BLOCKED_COLOR elseif hit.result == "clean" then CLEAN_COLOR else GLANCE_COLOR
+	local color = if hit.region == nil
+		then BLOCKED_COLOR
+		elseif hit.result == "hilt" then HILT_COLOR
+		elseif hit.result == "clean" then CLEAN_COLOR
+		else GLANCE_COLOR
 	self.marker.Color = color
 	self.marker.Size = if hit.result == "clean" and hit.region then Vector3.new(0.6, 0.6, 0.6) else Vector3.new(0.35, 0.35, 0.35)
 	self.marker.CFrame = CFrame.new(hit.point)

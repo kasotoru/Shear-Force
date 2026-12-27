@@ -1611,9 +1611,9 @@ T.test("duelcombat: the pose codec carries the swing and the last hit", function
 end)
 
 T.test("duelcombat: smoke: a clean committed torso cut deals 3 and destroys; the break is replicated and restored", function()
-	local rig = faceToFace(3.5)
+	local rig = faceToFace(4.0)
 	local a = rig.pilots[1]
-	a.pitch = 0.1
+	a.pitch = 0.06
 	hold(a, 20, 40)
 	run(rig, 80)
 	local hit = rig.session.hits[1]

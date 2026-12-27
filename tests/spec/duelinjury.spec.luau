@@ -230,12 +230,12 @@ local HEAD, TORSO, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG = 1, 2, 3, 4, 5, 6
 
 -- A stands behind-left of B and cuts B's right arm (pitch 0: a glance on the upper arm; -0.3: a clean cut).
 local function rightArmRig(armSlot: number?): Rig
-	return newRig({ at(-9.7, -9.425, Vector3.new(0.5, 0, 0.866).Unit), at(-6.5, -7.0, SOUTH) }, armSlot)
+	return newRig({ at(-10.49, -10.02, Vector3.new(0.5, 0, 0.866).Unit), at(-6.5, -7.0, SOUTH) }, armSlot)
 end
 
 -- A cuts B's left arm from the front-right (pitch 0.05: a glance on the upper arm).
 local function leftArmRig(): Rig
-	local off = Vector3.new(math.cos(math.rad(60)) * 3.5, 0, math.sin(math.rad(60)) * 3.5)
+	local off = Vector3.new(math.cos(math.rad(60)) * 4.4, 0, math.sin(math.rad(60)) * 4.4)
 	return newRig({ at(-6.5 + off.X, -6.5 + off.Z, (-off).Unit), at(-6.5, -6.5, SOUTH) })
 end
 
@@ -315,9 +315,9 @@ end
 -- 1. One application per final contact
 
 T.test("duelinjury: an immediate contact damages the region once, with the right HitEvent damage", function()
-	local rig = faceToFace(3.5)
+	local rig = faceToFace(4.0)
 	local a = rig.pilots[1]
-	a.pitch = 0.1
+	a.pitch = 0.06
 	tap(a, 20)
 	run(rig, 60)
 	local hit = rig.session.hits[1]
@@ -357,9 +357,9 @@ T.test("duelinjury: a deferred contact (late defender burst) damages once; a gla
 end)
 
 T.test("duelinjury: a duplicated or replayed packet cannot damage twice", function()
-	local rig = faceToFace(3.5)
+	local rig = faceToFace(4.0)
 	local a = rig.pilots[1]
-	a.pitch = 0.1
+	a.pitch = 0.06
 	tap(a, 20)
 	a.paused = true
 	local ticks = {}
@@ -386,9 +386,9 @@ T.test("duelinjury: a duplicated or replayed packet cannot damage twice", functi
 end)
 
 T.test("duelinjury: each cut is its own contact: serials rise, the second breaks the torso clamped", function()
-	local rig = faceToFace(3.5)
+	local rig = faceToFace(4.0)
 	local a = rig.pilots[1]
-	a.pitch = 0.1
+	a.pitch = 0.06
 	tap(a, 20)
 	tap(a, 100)
 	run(rig, 160)
@@ -442,7 +442,7 @@ T.test("duelinjury: a real cut breaks each of the six regions from one hit short
 			name = "Head",
 			index = HEAD,
 			rig = function()
-				return faceToFace(3.5)
+				return faceToFace(4.0)
 			end,
 			pitch = 0.2,
 		},
@@ -450,9 +450,9 @@ T.test("duelinjury: a real cut breaks each of the six regions from one hit short
 			name = "Torso",
 			index = TORSO,
 			rig = function()
-				return faceToFace(3.5)
+				return faceToFace(4.0)
 			end,
-			pitch = 0.1,
+			pitch = 0.06,
 		},
 		{ name = "LeftArm", index = LEFT_ARM, rig = leftArmRig, pitch = 0.05 },
 		{
@@ -491,14 +491,14 @@ T.test("duelinjury: a real cut breaks each of the six regions from one hit short
 end)
 
 T.test("duelinjury: a clean committed cut deals 3, a clean quick 2, a quick glance 1 (real cuts)", function()
-	local committed = faceToFace(3.5)
-	committed.pilots[1].pitch = 0.1
+	local committed = faceToFace(4.0)
+	committed.pilots[1].pitch = 0.06
 	hold(committed.pilots[1], 20, 40)
 	run(committed, 80)
 	local hit = committed.session.hits[1]
 	T.check(hit.cut == "Committed" and hit.result == "clean" and damageOf(hit).dealt == 3, "committed clean = 3: " .. describe(hit))
-	local quick = faceToFace(3.5)
-	quick.pilots[1].pitch = 0.1
+	local quick = faceToFace(4.0)
+	quick.pilots[1].pitch = 0.06
 	tap(quick.pilots[1], 20)
 	run(quick, 60)
 	local qhit = quick.session.hits[1]
@@ -604,20 +604,24 @@ local function swordRig(): Rig
 end
 
 -- Break B's right arm while it swings: B presses at 25 and releases at `release`.
-local function swordGripCase(release: number): (Rig, string, DuelSession.HitEvent?)
+local function swordGripCase(release: number, press: number?): (Rig, string, DuelSession.HitEvent?)
 	local rig = swordRig()
 	local a, b = rig.pilots[1], rig.pilots[2]
 	a.pitch = 0.0
 	nearBreak(rig, 2, RIGHT_ARM)
 	tap(a, 20)
-	plan(b, 25, { throw = true })
+	plan(b, press or 25, { throw = true })
 	plan(b, release, { primaryUp = true })
 	local phaseBefore = ""
+	local previous = ""
 	local fb = fighter(rig, 2)
 	for _ = 1, 70 do
 		frame(rig)
 		if #rig.session.hits == 0 then
-			phaseBefore = fb.swing.phase
+			-- The phase one frame before the last one without a hit: a contact in the same frame B changes phase is not
+			-- counted as "met in that phase" (the break would find the next phase).
+			phaseBefore = previous
+			previous = fb.swing.phase
 		end
 	end
 	return rig, phaseBefore, rig.session.hits[1]
@@ -643,21 +647,21 @@ end)
 
 T.test("duelinjury: the grip arm breaks during B's Windup: the swing is cancelled, no cut follows", function()
 	local sawWindup = 0
-	for release = 30, 44 do
-		local rig, phase, hit = swordGripCase(release)
+	for release = 32, 44 do
+		local rig, phase, hit = swordGripCase(release, release - 5)
 		if phase == "Windup" then
 			sawWindup += 1
 			local fb = fighter(rig, 2)
 			T.check(hit ~= nil and damageOf(hit).dropped == "Sword", "release " .. release .. ": the sword drops")
 			T.check(
 				fb.swing.phase == "Idle" and fb.swing.cancels == 1 and fb.swing.swings == 0,
-				"release " .. release .. ": the windup is cancelled"
+				"release " .. release .. ": the windup is cancelled "
 			)
 			T.check(#cutsOf(rig, 2) == 0, "release " .. release .. ": B never cuts")
 		end
 	end
 	T.check(sawWindup >= 1, "at least one timing breaks the arm in Windup, got " .. sawWindup)
-	T.note("duelinjury windup: " .. sawWindup .. " of 15 release timings met the break in Windup")
+	T.note("duelinjury windup: " .. sawWindup .. " of 13 release timings met the break in Windup")
 end)
 
 T.test("duelinjury: with the grip on the left hand B can pick the sword up again and make only quick cuts", function()
@@ -727,7 +731,7 @@ T.test("duelinjury: A picks up the sword B dropped and cuts with it", function()
 	local swungBefore = fa.swing.swings
 	local toB = (fb.controller:getState().position - fa.controller:getState().position) * Vector3.new(1, 0, 1)
 	a.aim = toB.Unit
-	a.pitch = 0.1
+	a.pitch = 0.06
 	tap(a, a.seq + 10)
 	run(rig, 80)
 	T.check(fa.swing.swings == swungBefore + 1, "A cuts with the retrieved sword")
@@ -842,7 +846,7 @@ end)
 -- 7. An ordinary fall still recovers
 
 T.test("duelinjury: an ordinary fall (no damage) still recovers to standing", function()
-	local rig = faceToFace(3.5)
+	local rig = faceToFace(4.0)
 	local b = rig.pilots[2]
 	for seq = 200, 1400, 15 do
 		b.override[seq] = DuelNet.quantize(NONE, false, b.aim, b.pitch, true, nil)
@@ -869,6 +873,8 @@ end)
 -- ---------------------------------------------------------------------------------------------------------
 -- 8. Terminal break and restore
 
+local BACK_OFF_RECORDS = 18
+
 T.test(
 	"duelinjury: a head break destroys B: no more damage, no pickup or swing, the pose says destroyed; restored after DisabledResetTime",
 	function()
@@ -879,6 +885,11 @@ T.test(
 		nearBreak(rig, 2, LEFT_LEG)
 		nearBreak(rig, 2, HEAD)
 		a.pitch = -1.2
+		-- The leg is cut from close; before the head cut A backs off 1.5 studs, so the blade meets the head along its
+		-- length rather than at the hilt (a contact nearer the grip than Tuning.Strike.HiltReach deals no damage).
+		a.move = function(seq: number): Vector3
+			return if seq >= 55 and seq < 55 + BACK_OFF_RECORDS then Vector3.new(0, 0, 1) else Vector3.new(0, 0, 0)
+		end
 		tap(a, 20)
 		tap(a, 100)
 		tap(a, 180)

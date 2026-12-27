@@ -224,7 +224,12 @@ T.test("strike: one region per swing, once, even when the blade starts inside or
 	T.check(startsInside, "the set-up starts the blade inside the target")
 	local result = cut(openScene, at, SOUTH, -math.rad(10), TAP)
 	T.check(result.hit ~= nil and result.hitsDuring == 1, "exactly one contact")
-	T.check((result.hit :: Swing.Hit).normal == nil and (result.hit :: Swing.Hit).result == "glance", "started inside: a glance")
+	T.check(
+		(result.hit :: Swing.Hit).normal == nil and (result.hit :: Swing.Hit).result == "hilt",
+		-- A blade that starts inside the box ties to the sample nearest the grip (along 0.55), which is nearer than
+		-- Tuning.Strike.HiltReach: crowded by definition (Phase 8). It was a glance before the hilt zone existed.
+		"started inside: the contact is at the grip end, a hilt"
+	)
 	-- Many swings at the same spot: one contact each, the serials counting up.
 	local pickups = Pickups.new(world)
 	assert(pickups:pickUp("Sword"))
