@@ -8,7 +8,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ### Phases 9-12 review fixes (branch `claude/pass-04-phases-09-12-combat-finish`, on `75532a0`)
 
-**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA. No held-sword interception or active deflection until the Founder approves and Codex has reviewed.** Candidate: **the commit that adds this section (its full SHA is recorded in the next commit)**. Commits: `a458eb0` (Phase 1, sword geometry), `45967e4` (Phase 2, shoves), then the protocol version and this handoff. Nothing below is Studio-verified. **Client and server must be deployed together (`DuelNet.VERSION` 8).**
+**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA. No held-sword interception or active deflection until the Founder approves and Codex has reviewed.** Candidate: **`5e2d7fb1799451bb46a1a4492511cb5186042fc5`** (the code under review; the commit after it only records this SHA). Commits: `a458eb0` (Phase 1, sword geometry), `45967e4` (Phase 2, shoves), then the protocol version and this handoff. Nothing below is Studio-verified. **Client and server must be deployed together (`DuelNet.VERSION` 8).**
 
 #### Original repros
 
