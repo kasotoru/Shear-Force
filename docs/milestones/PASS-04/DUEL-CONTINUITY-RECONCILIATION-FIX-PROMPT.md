@@ -1,0 +1,29 @@
+Edit on disk and keep Rojo on **34872**. The Opus orchestrator may run a scoped Roblox Studio playtest only when it judges the expected validation benefit moderate to high, even if it costs more tokens. Delegate all other work as described below. If a Studio-only change needs manual Founder action, provide one self-contained Edit-mode Command Bar snippet and exactly three brief manual steps.
+
+# Shear-Force — Close the four remaining duel review findings
+
+You are the **Opus 5.5 orchestrator**. Use **three Sonnet 5.5 agents at medium effort**. Assign one agent the combat shoulder and wrist solver, one the server's sword-contact and shove timeline, and one correction replay and wire validation. Give each edited file one owner, agree on shared interfaces before editing, and delegate independent regression review to an agent who did not implement that change. Opus integrates each phase and verifies its exit criteria.
+
+Work in `kasotoru/Shear-Force` from **`5e2d7fb1799451bb46a1a4492511cb5186042fc5`**. The prompt commit is a child of that candidate. Read `HANDOFF.md`, preserve existing work and imported assets, and keep held-sword interception and active deflection outside this pass.
+
+Run the three phases in order. At the end of Phases 1 and 2, briefly report what changed, which checks passed, and elapsed time, then continue automatically when the exit criteria pass. **Founder approval happens once, at the end of Phase 3.** At **20% of the current prompt's available usage**, report what drove usage, completed and remaining work, and where to resume. Use the actual meter if available and label any estimate. Continue when scope is clear, checks are progressing, and there is enough allowance for a safe handoff. Pause for a Founder decision, a blocker that changes scope, or a risk of running out before a safe checkpoint.
+
+## Phase 1 — Eliminate blade jumps from torso yaw and wrist roll
+
+- Reproduce both geometry jumps before editing. Across the rear aim boundary, compare relative yaw `π - 0.001` to `-π + 0.001` with a stationary fighter, level aim, a left-hand committed pose, and blade angle about **0.40 rad**. The prior review measured a **1.18-stud** tip jump across **0.115°** of aim change. Near pitch **-0.90 rad** and blade angle **-0.726 rad**, scan adjacent active poses **0.002 rad** apart. The wrist repro measured about **160°** of hand rotation and **1.33 studs** of grip movement.
+- Make the combat shoulder continuous across rear aim and the hand frame continuous through the low-cut singularity. Keep one resolved blade and arm geometry for rendering, authoritative contact, and stored sweeps. Any continuity state must be reproducible across client and server, prediction, and deferred verdicts.
+- **Exit checks.** Measure before and after deltas for both repros with explicit continuity tolerances. Cover both hands, quick and committed cuts, stationary and turning bodies, hand clearance, arm reach, and grip/tip parity. Rerun hilt, crate, and deferred-sweep checks.
+
+## Phase 2 — Preserve shove recovery strength when the cut verdict is delayed
+
+- Reproduce the same committed hilt hit on **record 93** and the opposing shove on **record 94** with on-time and delayed delivery. Both runs hit the hilt and land the shove, but the kick changes from **2.70 to 1.80 rad/s** because the shove reads a sample filed before the deferred cut settled.
+- Resolve the recovery bonus from the cut's authoritative state at the shove timestamp. Handle the bounded deadline, terminal damage, and rebases. Preserve contact order, mutual shoves, pickup order, repeat limits, and the decided bonus for released-cut recovery. Feints and rock interruptions still receive no bonus.
+- **Exit checks.** Assert the same shove result and kick for the repro under on-time, delayed, and split delivery. Test shoves immediately before and after the recovery boundary. Rerun range-edge, cover, mutual shove, repeat shove, and pickup checks.
+
+## Phase 3 — Fix correction replay ordering and freeze the review build
+
+- Reverse the message order in the existing refused-shove prediction scenario. The owner predicts a shove at record **2** and moves ahead to **30**. The correction at record **2** arrives before the pose at **20** that confirms no shove. After both messages the owner remains **0.325 studs** off because rescaling the saved records happens after the body has replayed them.
+- Make the correction and its replay use authoritative shove timing. Verify the actual client message-handling order and ensure the replay updates the current controller state. Cover correction-first, pose-first, missing or stale poses, duplicate corrections, and rebase. Include accepted and refused shoves and preserve the existing movement, swing, and throw replay rules. Keep wire version 8 if the layout stays the same. If a packet layout changes, version it and verify clean rejection of older packets.
+- **Exit checks.** Assert matching controller state after both delivery orders and after stepping the next record. Run focused geometry, contact, shove, prediction, protocol, throws, and matchup specs, then `python tools/check.py` and `git diff --check`. Update `HANDOFF.md` with all four repro results, phase timings, any scoped Studio observations, and the exact candidate SHA.
+- **Founder Studio check (12 minutes).** Use two clients on the exact candidate. Spend 5 minutes checking rear turns into cuts and low cuts from both views, with a left-hand grip if available. Spend 5 minutes checking hilt contact into a shove, normal cooldown and recovery, and owner movement after a shove. Use the final 2 minutes to spot-check crate cover and throw release. Codex will independently rerun the delivery-order repros offline on the same SHA.
+- **Stop for Founder approval and Codex offline review.** Wait for both before starting held-sword interception.
