@@ -14,6 +14,7 @@
 local Tuning = require(script.Parent.Tuning)
 local Controller = require(script.Parent.Controller)
 local DuelNet = require(script.Parent.DuelNet)
+local Shove = require(script.Parent.Shove)
 
 local Duel = Tuning.Duel
 local STEP = 1 / Tuning.Simulation.StepRate
@@ -68,6 +69,22 @@ function Prediction.step(self: Prediction, tick: DuelNet.Tick, dt: number?, move
 	self.scales[self.seq - Duel.ReplayTicks] = nil
 	DuelNet.apply(self.controller, tick, dt or STEP, moveScale)
 	return self.seq
+end
+
+-- Correct the movement scale kept for record `seq` (the owner's replay of its Shove timers from the server's state), so a
+-- later replay does not slow records for a shove the server refused (or miss one it started).
+function Prediction.setScale(self: Prediction, seq: number, moveScale: number)
+	self.scales[seq] = nil
+	if moveScale ~= 1 then
+		self.scales[seq] = moveScale
+	end
+end
+
+-- The server's shove cooldown after record `seq`: the scales of the records up to it follow from it.
+function Prediction.rescale(self: Prediction, seq: number, cooldown: number)
+	for at = math.max(1, self.seq - Duel.ReplayTicks + 1), math.min(seq, self.seq) do
+		self:setScale(at, Shove.scaleBefore(cooldown, seq - at))
+	end
 end
 
 -- The server reports it has consumed records up to `seq` (pose snapshots carry it): no need to send them again.

@@ -623,7 +623,7 @@ Tuning.Interrupt = {
 -- (the record's aim against the direction to the target); the cover ray runs CoverHeight above the floor so the low crate
 -- blocks it. The kick goes through the balance physics (a torso rate and a little velocity), so a fall only comes from
 -- the catch failing: Base 1.8 rad/s tips a stable target into a short stumble that recovers in about half a second; across-the-push speed and a stumble in
--- progress raise it (to MaxKick). A repeat within Immunity gets RepeatScale of the kick.
+-- progress raise it, as does the recovery of a released cut (RecoveryGain) (to MaxKick). A repeat within Immunity gets RepeatScale of the kick.
 Tuning.Shove = {
 	Reach = 3.2,
 	MaxDy = 1.5,
@@ -636,6 +636,7 @@ Tuning.Shove = {
 	SidewaysGain = 1.2, -- extra share of Base at SidewaysSpeed across the push
 	SidewaysSpeed = 10, -- studs/s across the push for the full sideways gain
 	StumbleGain = 0.6, -- extra share of Base at full stumbleBlend
+	RecoveryGain = 0.5, -- extra share of Base on a target in the recovery of a released cut (quick or committed)
 	MaxKick = 4.2,
 	Speed = 7.0, -- studs/s: initial slide speed along the push (Controller.shove); it dies at SlideDecay: about Speed / SlideDecay studs
 	SlideDecay = 7, -- 1/s

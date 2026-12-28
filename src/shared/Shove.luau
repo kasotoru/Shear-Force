@@ -59,16 +59,31 @@ function Shove.fromTicks(ticks: number): number
 	return ticks / Tuning.Simulation.StepRate
 end
 
+-- The movement scale a record was stepped with, `back` records before the one after which the timers read `cooldown`
+-- (a shove starts after its record's step, so the recovery slows the records after it).
+function Shove.scaleBefore(cooldown: number, back: number): number
+	if cooldown <= 1e-9 then
+		return 1
+	end
+	local since = Shove.toTicks(Settings.Cooldown) - Shove.toTicks(cooldown) - back -- records from the start to that one
+	return if since >= 1 and since <= Shove.toTicks(Settings.Recovery) then Settings.RecoveryMove else 1
+end
+
 function Shove.restore(self: Shove, cooldown: number, recovery: number)
 	self.cooldown, self.recovery = cooldown, recovery
 end
 
 -- The kick (rad/s) and the velocity (studs/s) a shove gives a target, from its planar velocity along `dir` (the push),
--- its stumble blend, and whether it was shoved within Immunity (a repeat). Stable: Base; sideways movement (up to
--- SidewaysSpeed across the push) and a stumble in progress raise it; never above MaxKick.
-function Shove.kick(across: number, stumbleBlend: number, repeated: boolean): (number, number)
+-- its stumble blend, whether it was shoved within Immunity (a repeat) and whether it is in a released cut's recovery.
+-- Stable: Base; sideways movement (up to SidewaysSpeed across the push), a stumble in progress and a cut's recovery raise
+-- it; never above MaxKick.
+function Shove.kick(across: number, stumbleBlend: number, repeated: boolean, recovering: boolean?): (number, number)
 	local lateral = math.clamp(math.abs(across) / Settings.SidewaysSpeed, 0, 1)
-	local kick = Settings.Base * (1 + Settings.SidewaysGain * lateral + Settings.StumbleGain * math.clamp(stumbleBlend, 0, 1))
+	local raise = Settings.SidewaysGain * lateral + Settings.StumbleGain * math.clamp(stumbleBlend, 0, 1)
+	if recovering then
+		raise += Settings.RecoveryGain
+	end
+	local kick = Settings.Base * (1 + raise)
 	local speed = Settings.Speed
 	if repeated then
 		kick *= Settings.RepeatScale

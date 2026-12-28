@@ -348,11 +348,13 @@ function DuelClient.run(script: LuaSourceContainer)
 		local pose: any = (serverSelf :: any).shove
 		if pose ~= nil then
 			Shove.restore(shove, pose.cooldown, pose.recovery)
+			own:rescale(serverSelf.lastSeq, pose.cooldown) -- a refused (or unpredicted) shove must not stay in the replay
 		end
 		for seq = serverSelf.lastSeq + 1, own.seq do
 			local record = ring[seq]
 			if record ~= nil then
 				record.cap = cap
+				own:setScale(seq, Shove.moveScale(shove)) -- the same order as the live step: before the timers advance
 				stepFighterWith(hand, swing, record)
 			end
 		end
@@ -568,10 +570,11 @@ function DuelClient.run(script: LuaSourceContainer)
 			powerKeyDown = false
 			pendingUp = true
 		end,
-		-- F: shove (a short push). Only on the feet with the cursor locked; the server decides whether it reaches anyone.
+		-- F: shove (a short push). Only Upright (the server's rule: not while stumbling) with the cursor locked; the server
+		-- decides whether it reaches anyone.
 		onShove = function()
 			local own = controller
-			if own ~= nil and onFeetMode(own:getState().mode) and not cameraRig.cursorFree then
+			if own ~= nil and own:getState().mode == "Upright" and not cameraRig.cursorFree then
 				pendingShove = true
 			end
 		end,
@@ -1161,7 +1164,7 @@ function DuelClient.run(script: LuaSourceContainer)
 			state ~= nil and state.mode == "Fallen" and state.destroyed == nil,
 			pickupTarget ~= nil,
 			state ~= nil
-				and onFeetMode(state.mode)
+				and state.mode == "Upright"
 				and shove.cooldown <= 1e-9
 				and swing.phase == "Idle"
 				and hand.mode == "Idle"

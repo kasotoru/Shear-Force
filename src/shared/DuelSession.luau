@@ -74,6 +74,10 @@
 -- queue. Movement, items and throws never wait on a verdict.
 -- Nothing in (c) depends on which fighter was stepped first, so mirroring the inputs across the slots mirrors the
 -- outcome. (Only the pickup race of two presses in one step still uses the alternating order of the Phase 2 rule.)
+-- Shoves follow the same timeline: a shove record's intent waits (queueShove) until every fighter due at its tick has
+-- filed its ShoveSample, and resolves in (b) against the samples of that tick (before the sweeps of (c), whose geometry a
+-- shove never changes). A defender whose records are late is waited for at most `contactDeadline`, then judged on its
+-- newest sample at or before the tick.
 
 local Tuning = require(script.Parent.Tuning)
 local World = require(script.Parent.World)
@@ -152,6 +156,27 @@ export type ImpactLogEvent = {
 	thrower: number,
 }
 
+-- A shove waiting for its verdict: the attacker's side of its tick, and the occupant of each opponent slot then.
+export type ShoveIntent = {
+	seq: number,
+	tick: number,
+	t: number,
+	position: Vector3,
+	aim: Vector3, -- planar
+	targets: { { slot: number, fighter: Fighter } },
+}
+
+-- What a shove reads of a target, filed after each of its steps.
+export type ShoveSample = {
+	tick: number,
+	position: Vector3,
+	velocity: Vector3,
+	mode: string,
+	stumbleBlend: number,
+	recovering: boolean, -- in the recovery of a released cut
+	destroyed: boolean,
+}
+
 -- A sweep waiting for its verdict (see the header): the captured sweep, the swing it belongs to, and the occupant of each
 -- opponent slot when it was made.
 export type Pending = {
@@ -193,7 +218,9 @@ export type Fighter = {
 	shoves: number, -- shove records this fighter made (the pose's counter)
 	shoved: number, -- shoves that took effect on it
 	shoveResult: number, -- its newest shove: 0 none, 1 hit, 2 blocked, 3 out of range or facing, 4 refused (DuelNet.PoseShove)
-	shoveImmuneUntil: number, -- session time until which another shove on it counts at Tuning.Shove.RepeatScale
+	shoveImmuneUntil: number, -- simulation time (tick * STEP) until which another shove on it counts at Tuning.Shove.RepeatScale
+	shoveIntents: { ShoveIntent }, -- shoves awaiting a verdict (bounded: the cooldown outlasts the deadline)
+	shoveHistory: { ShoveSample }, -- as boxHistory: bounded, cleared on a rebase
 	interruptUntil: number, -- Phase 9: session time before which a rock impact cannot interrupt this fighter's swing again
 	lastInterruptKey: string, -- the item impact ("item:serial") that last interrupted it: a repeated delivery does nothing
 	lastCorrection: number,
@@ -383,81 +410,195 @@ local function applyInterrupt(self: Session, event: DuelItems.ImpactEvent)
 	return true
 end
 
--- Phase 10-11: one shove record. The attacker's own rules first (Shove.tryStart through DuelEdges.startsShove: upright, no
--- cut or pending throw, off cooldown; the same call the owner's prediction makes), then the server's alone: the nearest
--- opponent within Reach (planar) and MaxDy, inside the facing cone of the record's aim, with nothing in the arena on a
--- low ray between them (the crate), standing (Upright or Stumble, not destroyed; Fallen and GettingUp are immune so
--- dropped gear stays contestable). The kick goes through Controller.shove: a stable target steps, a sideways or already
--- stumbling one is easier to unbalance, a repeat within Immunity counts at RepeatScale; falls come from the balance
--- physics, never from here. The target's swing and items are untouched (no disarm) and it gets a correction so its
--- prediction adopts the push. Each record is stepped once, so a resent bit cannot shove twice.
-local function resolveShove(self: Session, attacker: Fighter, state: Controller.State, record: DuelNet.Tick)
-	local rule = Tuning.Shove
+-- Phase 10-11: the shove. The attacker's own rules are applied in its record (queueShove: Shove.tryStart through
+-- DuelEdges.startsShove: upright, no cut or pending throw, off cooldown; the same call the owner's prediction makes), so its
+-- timers never wait on anything. Who it reaches is the server's alone and is judged against ONE snapshot: every fighter's
+-- ShoveSample for the shove's tick, filed after all fighters due at that tick stepped, so the stepping order cannot matter
+-- (see the header). The nearest opponent within Reach (planar) and MaxDy, inside the facing cone of the record's aim, with
+-- nothing in the arena on a low ray between them (the crate), standing (Upright or Stumble, not destroyed; Fallen and
+-- GettingUp are immune so dropped gear stays contestable). The kick goes through Controller.shove: a stable target steps; a
+-- sideways, stumbling or committed-recovery one is easier to unbalance; a repeat within Immunity counts at RepeatScale;
+-- falls come from the balance physics, never from here. The target's swing and items are untouched (no disarm) and it
+-- gets a correction so its prediction adopts the push. Each record is stepped once, so a resent bit cannot shove twice.
+local function queueShove(self: Session, attacker: Fighter, state: Controller.State, record: DuelNet.Tick, seq: number, tick: number)
 	local upright = state.mode == "Upright"
 	if not DuelEdges.startsShove(attacker.shove, record, upright, attacker.swing:busy(), attacker.hand.mode) then
 		attacker.shoveResult = 4 -- refused: no timers start and the counter does not move (a mashed bit cannot spam the cue)
 		return
 	end
-	attacker.shoves = (attacker.shoves + 1) % 256 -- a shove that started: the counter clients cue on
-	local aim = DuelNet.aimOf(record)
-	local best: Fighter? = nil
+	local targets: { { slot: number, fighter: Fighter } } = {}
+	for slot = 1, #self.spawns do
+		local other = self.slots[slot]
+		if other and other ~= attacker then
+			table.insert(targets, { slot = slot, fighter = other })
+		end
+	end
+	table.insert(attacker.shoveIntents, {
+		seq = seq,
+		tick = tick,
+		t = tick * STEP,
+		position = state.position,
+		aim = planar(DuelNet.aimOf(record)),
+		targets = targets,
+	})
+end
+
+local function sampleOf(fighter: Fighter, tick: number): ShoveSample
+	local state = fighter.controller:getState()
+	return {
+		tick = tick,
+		position = state.position,
+		velocity = state.velocity,
+		mode = state.mode,
+		stumbleBlend = state.stumbleBlend,
+		-- A released cut's recovery (quick or committed). A feint's and a rock interrupt's are not locked.
+		recovering = fighter.swing.phase == "Recovery" and fighter.swing.locked,
+		destroyed = fighter.destroyedAt ~= nil,
+	}
+end
+
+-- The fighter's sample at `tick`: its latest at or before it, else its oldest, else its state now (as boxesAt does).
+local function sampleAt(fighter: Fighter, tick: number): ShoveSample
+	local best: ShoveSample? = nil
+	local oldest: ShoveSample? = nil
+	for _, sample in fighter.shoveHistory do
+		if sample.tick <= tick and (best == nil or sample.tick >= (best :: ShoveSample).tick) then
+			best = sample
+		end
+		if oldest == nil or sample.tick < (oldest :: ShoveSample).tick then
+			oldest = sample
+		end
+	end
+	return best or oldest or sampleOf(fighter, tick)
+end
+
+type ShoveVerdict = {
+	attacker: Fighter,
+	intent: ShoveIntent,
+	result: number,
+	target: Fighter?,
+	push: Vector3,
+	kick: number,
+	speed: number,
+}
+
+-- Judge one shove against the snapshot of its tick. Changes nothing.
+local function judgeShove(self: Session, attacker: Fighter, intent: ShoveIntent): ShoveVerdict
+	local rule = Tuning.Shove
+	local from = intent.position
+	local verdict: ShoveVerdict =
+		{ attacker = attacker, intent = intent, result = 3, target = nil, push = Vector3.new(0, 0, 0), kick = 0, speed = 0 }
 	local bestDistance = math.huge
-	local result = 3
-	for slot, other in self.slots do
-		if slot == attacker.slot then
-			continue
+	local bestSample: ShoveSample? = nil
+	for _, entry in intent.targets do
+		if self.slots[entry.slot] ~= entry.fighter then
+			continue -- left, or the slot has a new occupant
 		end
-		local theirs = other.controller:getState()
-		local offset = planar(theirs.position - state.position)
+		local theirs = sampleAt(entry.fighter, intent.tick)
+		local offset = planar(theirs.position - from)
 		local distance = offset.Magnitude
-		if distance > rule.Reach or math.abs(theirs.position.Y - state.position.Y) > rule.MaxDy then
+		if distance > rule.Reach or math.abs(theirs.position.Y - from.Y) > rule.MaxDy then
 			continue
 		end
-		if distance > 1e-6 and offset.Unit:Dot(planar(aim).Unit) < rule.ConeCos then
+		if distance > 1e-6 and offset.Unit:Dot(intent.aim.Unit) < rule.ConeCos then
 			continue
 		end
 		-- In reach and facing: cover next, then stance.
-		local floor = self.world:groundAt(state.position.X, state.position.Z, state.position.Y + 0.5) or 0
+		local floor = self.world:groundAt(from.X, from.Z, from.Y + 0.5) or 0
 		local low = Vector3.new(0, floor + rule.CoverHeight, 0)
-		local blocked = self.world:sweep(
-			Vector3.new(state.position.X, 0, state.position.Z) + low,
-			Vector3.new(theirs.position.X, 0, theirs.position.Z) + low,
-			0
-		)
+		local blocked =
+			self.world:sweep(Vector3.new(from.X, 0, from.Z) + low, Vector3.new(theirs.position.X, 0, theirs.position.Z) + low, 0)
 		if blocked ~= nil then
-			result = 2
+			verdict.result = 2
 			continue
 		end
-		if (theirs.mode ~= "Upright" and theirs.mode ~= "Stumble") or other.destroyedAt ~= nil then
-			if result ~= 2 then
-				result = 4
+		if (theirs.mode ~= "Upright" and theirs.mode ~= "Stumble") or theirs.destroyed then
+			if verdict.result ~= 2 then
+				verdict.result = 4
 			end
 			continue
 		end
 		if distance < bestDistance then
-			best, bestDistance = other, distance
+			verdict.target, bestSample, bestDistance = entry.fighter, theirs, distance
 		end
 	end
-	if best == nil then
-		-- 3 (nobody in reach and facing) is the default; cover and stance outrank it only when something was there.
-		attacker.shoveResult = result
-		return
+	-- 3 (nobody in reach and facing) is the default; cover and stance outrank it only when something was there.
+	local target = verdict.target
+	if target == nil then
+		return verdict
 	end
-	local target = best :: Fighter
-	local theirs = target.controller:getState()
-	local push = planar(theirs.position - state.position)
-	push = if push.Magnitude > 1e-6 then push.Unit else planar(aim).Unit
+	local theirs = bestSample :: ShoveSample
+	local push = planar(theirs.position - from)
+	push = if push.Magnitude > 1e-6 then push.Unit else intent.aim.Unit
 	local across = (theirs.velocity - push * theirs.velocity:Dot(push)).Magnitude
-	local repeated = self.time < target.shoveImmuneUntil
-	local kick, speed = Shove.kick(across, theirs.stumbleBlend, repeated)
-	if target.controller:shove(push, kick, speed) then
-		attacker.shoveResult = 1
-		target.shoved = (target.shoved + 1) % 256
-		target.shoveImmuneUntil = self.time + rule.Immunity
-		target.needsCorrection = true
-		target.bodyBoxes = nil
-	else
-		attacker.shoveResult = 4
+	local repeated = intent.t < target.shoveImmuneUntil
+	verdict.push = push
+	verdict.kick, verdict.speed = Shove.kick(across, theirs.stumbleBlend, repeated, theirs.recovering)
+	return verdict
+end
+
+-- Publish one judged shove. The counter and the result move together: a client reads the result when the counter rises.
+-- The kick lands on the target's body as it is now, which may refuse it (down since the shove's tick).
+local function applyShove(verdict: ShoveVerdict)
+	local attacker, target = verdict.attacker, verdict.target
+	local result = verdict.result
+	if target ~= nil then
+		if target.controller:shove(verdict.push, verdict.kick, verdict.speed) then
+			result = 1
+			target.shoved = (target.shoved + 1) % 256
+			target.shoveImmuneUntil = verdict.intent.t + Tuning.Shove.Immunity
+			target.needsCorrection = true
+			target.bodyBoxes = nil
+		else
+			result = 4
+		end
+	end
+	attacker.shoves = (attacker.shoves + 1) % 256 -- a shove that started: the counter clients cue on
+	attacker.shoveResult = result
+end
+
+-- Resolve every ready shove, oldest tick first; all shoves of one tick are judged before any is applied, so a mutual shove
+-- lands both ways. Ready: every recorded opponent is covered at the tick (or departed), or, with `deadlines`, the shove is
+-- contactDeadline old, or `force` aims at it.
+local function resolveShoves(self: Session, deadlines: boolean, force: Fighter?)
+	while true do
+		local tick = math.huge
+		local ready: { { attacker: Fighter, intent: ShoveIntent } } = {}
+		for slot = 1, #self.spawns do
+			local attacker = self.slots[slot]
+			if attacker == nil then
+				continue
+			end
+			for _, intent in attacker.shoveIntents do
+				local present = {}
+				local aimed = false
+				for _, entry in intent.targets do
+					if self.slots[entry.slot] == entry.fighter then
+						table.insert(present, entry)
+						aimed = aimed or entry.fighter == force
+					end
+				end
+				local due = aimed or covered(present, intent.tick) or (deadlines and self.time >= intent.t + self.contactDeadline - 1e-9)
+				if due and intent.tick <= tick then
+					if intent.tick < tick then
+						tick = intent.tick
+						table.clear(ready)
+					end
+					table.insert(ready, { attacker = attacker, intent = intent })
+				end
+			end
+		end
+		if #ready == 0 then
+			return
+		end
+		local verdicts = {}
+		for _, entry in ready do
+			table.remove(entry.attacker.shoveIntents, table.find(entry.attacker.shoveIntents, entry.intent) :: number)
+			table.insert(verdicts, judgeShove(self, entry.attacker, entry.intent))
+		end
+		for _, verdict in verdicts do
+			applyShove(verdict)
+		end
 	end
 end
 
@@ -476,6 +617,11 @@ local function stopAfter(victim: Fighter, time: number, reason: string)
 	for index = #victim.pending, 1, -1 do
 		if victim.pending[index].t > time + 1e-9 then
 			table.remove(victim.pending, index)
+		end
+	end
+	for index = #victim.shoveIntents, 1, -1 do
+		if victim.shoveIntents[index].t > time + 1e-9 then
+			table.remove(victim.shoveIntents, index)
 		end
 	end
 end
@@ -719,6 +865,9 @@ end
 -- A new generation starting after the newest stepped record. `rebase` renumbers the client from there (and holds the
 -- fighter until it answers); otherwise the client keeps its numbering and replays its later records.
 local function newGeneration(self: Session, fighter: Fighter, rebase: boolean)
+	if rebase then
+		resolveShoves(self, false, fighter) -- shoves aimed at it are decided on the samples it had, before they are cleared
+	end
 	fighter.generation += 1
 	fighter.correctionSeq = fighter.nextSeq - 1
 	fighter.rebased = rebase
@@ -735,6 +884,7 @@ local function newGeneration(self: Session, fighter: Fighter, rebase: boolean)
 		clearQueue(fighter)
 		resolveAimedAt(self, fighter) -- sweeps aimed at it are decided on the boxes it had, before they are cleared
 		table.clear(fighter.boxHistory) -- boxes from before the correction are never used after it
+		table.clear(fighter.shoveHistory)
 		fighter.tickOffset = nil -- its next step anchors a new timeline
 		fighter.lastTick = nil
 		fighter.gap = 0
@@ -820,6 +970,8 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		shoved = 0,
 		shoveResult = 0,
 		shoveImmuneUntil = -math.huge,
+		shoveIntents = {},
+		shoveHistory = {},
 		interruptUntil = -math.huge,
 		lastInterruptKey = "",
 		lastCorrection = -math.huge,
@@ -899,6 +1051,7 @@ function DuelSession.leave(self: Session, id: number): number?
 	clearQueue(fighter)
 	table.clear(fighter.pending) -- its unresolved sweeps go with it
 	resolvePending(self, true) -- sweeps aimed at it end now, on the arena only, before a newcomer takes the slot
+	resolveShoves(self, false) -- and shoves aimed only at it
 	-- A held item leaves the hand once, from the last valid hold pose, with the fighter's last velocity.
 	self.items:drop(fighter.hand, fighter.controller:getState(), fighter.hold, fighter.slot)
 	self.generationFloor = math.max(self.generationFloor, fighter.generation + 1)
@@ -1228,7 +1381,7 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 		swing:cancel("input lost") -- the release may never come: a neutral step stands in for a missing record
 	end
 	if DuelNet.shoves(record) then
-		resolveShove(self, fighter, state, record)
+		queueShove(self, fighter, state, record, seq, entry.stamp)
 	end
 	local angle = Swing.advance(swing, STEP, heldId, onFeet)
 	if swing.phase == "Active" and #fighter.pending > 0 and fighter.pending[1].swing ~= swing.swings then
@@ -1284,8 +1437,14 @@ local function contacts(self: Session, due: { Due }, tick: number)
 		if #history > keep then
 			table.remove(history, 1)
 		end
+		local samples = entry.fighter.shoveHistory
+		table.insert(samples, sampleOf(entry.fighter, tick))
+		if #samples > keep then
+			table.remove(samples, 1)
+		end
 	end
 	resolvePending(self, false) -- covered or departed only: a deadline waits until every tick of the update is processed
+	resolveShoves(self, false) -- after the sword verdicts above: an attacker they disabled loses its later shoves
 	-- A swing settled by a verdict resolved just above (a pending sweep with a contact) is already in Recovery: this step's
 	-- sweep lies after its contact, so it is not made.
 	for _, entry in due do
@@ -1394,6 +1553,7 @@ local function restoreIfDue(self: Session, fighter: Fighter)
 	fighter.destroyedAt = nil
 	fighter.swing:cancel("restored")
 	Shove.reset(fighter.shove)
+	table.clear(fighter.shoveIntents)
 	syncLimits(fighter)
 	Posture.reset(fighter.posture)
 	fighter.bodyBoxes = nil
@@ -1439,6 +1599,7 @@ function DuelSession.step(self: Session, dt: number)
 		end
 	end
 	resolvePending(self, true) -- the bounded fallback, after every eligible catch-up step
+	resolveShoves(self, true)
 	for _, fighter in order do
 		table.clear(fighter.plan)
 		correct(self, fighter)
