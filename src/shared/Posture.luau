@@ -49,6 +49,27 @@ local function ease(current: number, goal: number, sharpness: number, maxRate: n
 	return current + math.clamp(delta, -limit, limit)
 end
 
+-- The posture Posture.step eases toward for a steady aim, with no smoothing or history (the combat torso: a pure
+-- function of its arguments, so every machine builds the same shoulder). Arguments as in Posture.step. Aim straight
+-- behind takes the sign of the wrapped yaw (step's WrapHold has no meaning without a current state).
+function Posture.goal(aimYawRelative: number, aimPitch: number, instability: number): State
+	local settings = Tuning.Posture
+	local limitScale = 1 - (1 - settings.UnstableLimitScale) * math.clamp(instability, 0, 1)
+	local relative = Posture.wrap(aimYawRelative)
+	local down = -aimPitch
+	local waistYawMax = settings.WaistYawMax * limitScale
+	local neckYawMax = settings.NeckYawMax * limitScale
+	local waistYaw = math.clamp(relative * settings.WaistYawShare, -waistYawMax, waistYawMax)
+	local waistPitch =
+		math.clamp(down * settings.WaistPitchShare, -settings.WaistPitchBackMax * limitScale, settings.WaistPitchForwardMax * limitScale)
+	return {
+		neckYaw = math.clamp(relative - waistYaw, -neckYawMax, neckYawMax),
+		neckPitch = math.clamp(down - waistPitch, -settings.NeckPitchUpMax * limitScale, settings.NeckPitchDownMax * limitScale),
+		waistYaw = waistYaw,
+		waistPitch = waistPitch,
+	}
+end
+
 -- Advance the posture one frame.
 --   aimYawRelative  aim yaw minus pelvis yaw (any multiple of 2 pi; wrapped here)
 --   aimPitch        camera look elevation, positive up

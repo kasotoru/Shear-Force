@@ -466,7 +466,10 @@ function StrikeView.updateCue(cue: CutCue, cut: Swing.Swing, pose: Swing.Pose?, 
 		local color = colorOf(style.color)
 		for index = 0, ARC_POINTS - 1 do
 			local angle = from + (timing.EndAngle - from) * (index / (ARC_POINTS - 1))
-			local tip = Swing.poseAt(waist, cut.aim, roll, angle, 1).tip
+			local swept = if pose ~= nil and pose.elbow ~= nil
+				then Swing.combatPoseAt(waist, cut.aim, roll, angle, pose.shoulder)
+				else Swing.poseAt(waist, cut.aim, roll, angle, 1)
+			local tip = swept.tip
 			if previous ~= nil then
 				local length = (tip - previous).Magnitude
 				if length > 1e-3 then

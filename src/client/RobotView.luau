@@ -23,6 +23,7 @@ local ArmBalance = require(Shared:WaitForChild("ArmBalance"))
 local RobotR15 = require(Shared:WaitForChild("RobotR15"))
 local Pickups = require(Shared:WaitForChild("Pickups"))
 local Swing = require(Shared:WaitForChild("Swing"))
+local FighterBody = require(Shared:WaitForChild("FighterBody"))
 local Ragdoll = require(script.Parent:WaitForChild("Ragdoll"))
 
 local Rig = Tuning.Rig
@@ -568,11 +569,15 @@ local function uprightPose(
 	state: Controller.State,
 	base: Vector3,
 	feetWorld: { Vector3 }?,
-	options: PoseOptions?
+	options: PoseOptions?,
+	swing: Swing.Pose? -- upright only: the torso blends toward the swing's combat torso by its weight
 ): { [string]: CFrame }
 	local facing = if options and options.facing then options.facing else state.facing
 	local right = Vector3.new(-facing.Z, 0, facing.X)
 	local lean = if options == nil then self.leanView + self.pushOff else state.lean
+	if swing ~= nil then
+		lean = lean:Lerp(FighterBody.leanOf(state), math.clamp(swing.weight, 0, 1))
+	end
 	local leanMagnitude = lean.Magnitude
 	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(lean.Unit) else right
 	local tilt = math.min(leanMagnitude * Tuning.Balance.TorsoPitchPerLean, 1.2)
@@ -612,6 +617,9 @@ local function uprightPose(
 	local posture = if options and options.posture then options.posture else self.posture
 	if options and options.posture == nil then
 		posture = Posture.new() -- the standing pose a get-up blends toward carries no aim posture
+	end
+	if swing ~= nil then
+		posture = FighterBody.blendPosture(posture, FighterBody.combatPosture(state, swing.forward, swing.pitch), swing.weight)
 	end
 	pose.Torso = upper * CFrame.Angles(-posture.waistPitch, twist + posture.waistYaw, 0) * CFrame.new(0, Rig.TorsoSize.Y * 0.5, 0)
 	local headCFrame = pose.Torso
@@ -845,13 +853,12 @@ local function gripOffsetFor(side: string): Vector3
 end
 
 -- Pass 3: put the holding arm (the right, or Phase 4's left when the right is lost) and the held sword on the swing's
--- attack pose (Swing.pose), blended from the carry pose by its weight. The chain is solved once, from the drawn shoulder
--- (Swing.armChain): the elbow, the wrist, the hand frame and the grip are one reachable chain of the rig's arm lengths,
--- the forearm is drawn to the wrist the chain reaches, the hand sits on that wrist (rolled or cocked only as far as it
--- needs to stay clear of the forearm) and the sword stays on the hand. When the grip cannot be reached the whole hand
--- and sword come in with the wrist (armReachShort says by how much). The sword is drawn exactly at the swing pose at
--- weight 1 (the whole active window).
-local function applySwing(self: RobotView, pose: { [string]: CFrame }, swingPose: Swing.Pose)
+-- attack pose, blended from the carry pose by its weight. The swing's end of the blend is the resolved pose
+-- (Swing.solve from FighterBody.combatShoulder): the same hand and sword the sweep sweeps and FighterBody poses, so
+-- at weight 1 (the whole active window) they are drawn exactly there, on a torso whose shoulder is that shoulder.
+-- Part way, the elbow is solved from the drawn shoulder to the blended wrist; a wrist out of reach there brings the
+-- hand and sword in (armReachShort says by how much). The rock recoil (jolt) is presentation on top.
+local function applySwing(self: RobotView, pose: { [string]: CFrame }, state: Controller.State, swingPose: Swing.Pose)
 	local def = Pickups.findDef(Tuning.Swing.Item)
 	if def == nil then
 		return
@@ -863,9 +870,11 @@ local function applySwing(self: RobotView, pose: { [string]: CFrame }, swingPose
 	local carryHandGrip = carryHand * gripOffset
 	local carrySwordGrip = carryHandGrip * CFrame.fromMatrix(Vector3.zero, def.HoldRight, def.HoldUp)
 	local shoulder = pose[side .. "Shoulder"].Position
-	local chain = Swing.armChain(swingPose, shoulder)
-	local swingSwordGrip = CFrame.fromMatrix(chain.grip, swingPose.edge, swingPose.blade)
-	local swingHandGrip = CFrame.fromMatrix(chain.grip, chain.handRight, chain.handUp)
+	local resolved = if swingPose.elbow
+		then swingPose
+		else Swing.solve(swingPose, FighterBody.combatShoulder(state, swingPose, swingPose.side))
+	local swingSwordGrip = CFrame.fromMatrix(resolved.grip, resolved.edge, resolved.blade)
+	local swingHandGrip = CFrame.fromMatrix(resolved.grip, resolved.handRight, resolved.handUp)
 	local swordGrip = carrySwordGrip:Lerp(swingSwordGrip, w)
 	local hand = carryHandGrip:Lerp(swingHandGrip, w) * gripOffset:Inverse()
 	local carryWrist = carryHand.Position + carryHand.UpVector * (Rig.HandSize.Y * 0.5)
@@ -1047,9 +1056,9 @@ function RobotView.update(self: RobotView, source: Source | Controller.Controlle
 			local facingYaw = math.atan2(-state.facing.X, -state.facing.Z)
 			Posture.step(self.posture, aimYaw - facingYaw, aim.pitch, state.stumbleBlend, dt)
 		end
-		pose = uprightPose(self, state, state.position, feetWorld)
+		pose = uprightPose(self, state, state.position, feetWorld, nil, swing)
 		if swing ~= nil then
-			applySwing(self, pose, swing)
+			applySwing(self, pose, state, swing)
 		end
 		if self.pushLeft > 0 and not (swing ~= nil and swing.weight > 0) then -- a posed sword keeps the swing
 			applyPush(self, pose, state.facing)

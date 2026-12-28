@@ -91,6 +91,10 @@ local function heading(facing: Vector3): Frame
 	return frame(Vector3.zero, forward:Cross(UP), UP, -forward)
 end
 
+local function translate(f: Frame, by: Vector3): Frame
+	return frame(f.p + by, f.x, f.y, f.z)
+end
+
 local function boxOf(name: string, center: Vector3, f: Frame, half: Vector3): Box
 	return PracticeTarget.box(name, PracticeTarget.REGION_OF[name], center, f.x, f.y, half)
 end
@@ -103,7 +107,7 @@ end
 
 -- The torso lean RobotView tilts to: the simulation's lean plus the push-off lean (acceleration and the run lean, and
 -- the forward tip of a backpedal).
-local function leanOf(state: Controller.State): Vector3
+function FighterBody.leanOf(state: Controller.State): Vector3
 	local footing = Tuning.Footing
 	local goal = state.accel * footing.PushOffLean + state.velocity * (footing.RunLean / Tuning.Movement.SprintSpeed)
 	local facing = state.facing
@@ -129,11 +133,11 @@ type Pose = {
 	swing: Swing.Pose?,
 }
 
--- RobotView's uprightPose, as oriented boxes, for a body at `base`.
-local function uprightBoxes(state: Controller.State, base: Vector3, pose: Pose): { Box }
+-- The upright body's frames for a body at `base`: the pelvis height and yaw, the torso, and the head's twist.
+local function torsoFrame(state: Controller.State, base: Vector3, pose: Pose): (Vector3, Frame, Frame, number, number)
 	local facing = state.facing
 	local right = Legs.right(facing)
-	local lean = pose.lean or leanOf(state)
+	local lean = pose.lean or FighterBody.leanOf(state)
 	local leanMagnitude = lean.Magnitude
 	local tiltAxis = if leanMagnitude > 1e-4 then UP:Cross(lean.Unit) else right
 	local tilt = math.min(leanMagnitude * Tuning.Balance.TorsoPitchPerLean, 1.2)
@@ -160,6 +164,56 @@ local function uprightBoxes(state: Controller.State, base: Vector3, pose: Pose):
 		multiply(upper, angles(-posture.waistPitch, twist + posture.waistYaw, 0)),
 		translation(Vector3.new(0, Rig.TorsoSize.Y * 0.5, 0))
 	)
+	return pelvisPos, yaw, torso, headTwist, crouch
+end
+
+-- The posture the combat torso takes for a swing aimed along `forward` at `pitch` (the swing's own aim, which every
+-- machine has exactly): Posture.goal, never the time-smoothed state.
+function FighterBody.combatPosture(state: Controller.State, forward: Vector3, pitch: number): Posture.State
+	local aimYaw = math.atan2(-forward.X, -forward.Z)
+	local facingYaw = math.atan2(-state.facing.X, -state.facing.Z)
+	return Posture.goal(aimYaw - facingYaw, pitch, state.stumbleBlend)
+end
+
+-- `posture` with its waist blended toward the combat posture by the swing's weight (the head keeps its own).
+function FighterBody.blendPosture(posture: Posture.State, combat: Posture.State, weight: number): Posture.State
+	local w = math.clamp(weight, 0, 1)
+	return {
+		neckYaw = posture.neckYaw,
+		neckPitch = posture.neckPitch,
+		waistYaw = posture.waistYaw + (combat.waistYaw - posture.waistYaw) * w,
+		waistPitch = posture.waistPitch + (combat.waistPitch - posture.waistPitch) * w,
+	}
+end
+
+-- The posed shoulder of the holding arm (`side` +1 right, -1 left) while a swing aimed by `aim` is up, on the same
+-- torso frame the hit boxes use. A pure function of replicated state and the swing's aim.
+function FighterBody.combatShoulder(state: Controller.State, aim: { forward: Vector3, pitch: number }, side: number): Vector3
+	local _, _, torso = torsoFrame(state, state.position, {
+		lean = nil,
+		tilt = nil,
+		tiltAxis = nil,
+		crouch = nil,
+		posture = FighterBody.combatPosture(state, aim.forward, aim.pitch),
+		feet = nil,
+		banking = true,
+		swing = nil,
+	})
+	return toWorld(torso, ArmChain.shoulderPosition(if side < 0 then -1 else 1))
+end
+
+-- RobotView's uprightPose, as oriented boxes, for a body at `base`.
+local function uprightBoxes(state: Controller.State, base: Vector3, pose: Pose): { Box }
+	local facing = state.facing
+	local posture = pose.posture
+	local swingPose = pose.swing
+	if swingPose ~= nil then
+		-- At full weight the torso is the combat torso, so the holding shoulder is exactly the swept one.
+		posture = FighterBody.blendPosture(posture, FighterBody.combatPosture(state, swingPose.forward, swingPose.pitch), swingPose.weight)
+	end
+	local framed = table.clone(pose)
+	framed.posture = posture
+	local pelvisPos, yaw, torso, headTwist, crouch = torsoFrame(state, base, framed)
 	local head = multiply(
 		multiply(
 			multiply(torso, translation(Vector3.new(0, Rig.TorsoSize.Y * 0.5, 0))),
@@ -183,23 +237,27 @@ local function uprightBoxes(state: Controller.State, base: Vector3, pose: Pose):
 		local hand = multiply(torso, frame(chain.hand.position, chain.hand.rotation.x, chain.hand.rotation.y, chain.hand.rotation.z))
 		local reference = facing
 		if swing ~= nil and (if swing.side < 0 then -1 else 1) == sideSign then
-			-- RobotView.applySwing: the hand is put on the swing's grip (blended from the carry grip by the weight), the
-			-- elbow solved from the drawn shoulder to the wrist.
+			-- RobotView.applySwing: the hand is put on the solved pose (Swing.solve from the combat shoulder; blended
+			-- from the carry grip by the weight), the elbow solved from the torso's shoulder to the wrist.
+			local resolved = if swing.elbow then swing else Swing.solve(swing, FighterBody.combatShoulder(state, swing, sideSign))
 			local w = math.clamp(swing.weight, 0, 1)
 			local offset = Tuning.Arm.GripOffset
 			offset = if sideSign < 0 then Vector3.new(-offset.X, offset.Y, offset.Z) else offset
 			local carryGrip = toWorld(hand, offset)
-			local gx = hand.x:Lerp(swing.handRight, w)
-			local gy = hand.y:Lerp(swing.handUp, w)
+			local gx = hand.x:Lerp(resolved.handRight, w)
+			local gy = hand.y:Lerp(resolved.handUp, w)
 			gy = if gy.Magnitude > 1e-6 then gy.Unit else hand.y
 			gx = gx - gy * gx:Dot(gy)
 			gx = if gx.Magnitude > 1e-6 then gx.Unit else hand.x
 			local gz = gx:Cross(gy)
-			local grip = carryGrip:Lerp(swing.grip, w)
+			local grip = carryGrip:Lerp(resolved.grip, w)
 			local blended = frame(grip - (gx * offset.X + gy * offset.Y + gz * offset.Z), gx, gy, gz)
 			hand = blended
 			wrist = hand.p + hand.y * (Rig.HandSize.Y * 0.5)
-			local ikElbow = ArmChain.reachTo(shoulder, wrist, swing.elbowHint)
+			local ikElbow, _, reachedWrist = ArmChain.reachTo(shoulder, wrist, swing.elbowHint)
+			-- Part way into the carry blend a wrist can lie out of reach: the hand comes in with it.
+			hand = translate(hand, reachedWrist - wrist)
+			wrist = reachedWrist
 			elbow = elbow:Lerp(ikElbow, w)
 			reference = swing.forward
 		end

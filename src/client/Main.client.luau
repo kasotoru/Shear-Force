@@ -24,6 +24,7 @@ local Pickups = require(Shared:WaitForChild("Pickups"))
 local PickupAssets = require(Shared:WaitForChild("PickupAssets"))
 local ItemFlight = require(Shared:WaitForChild("ItemFlight"))
 local Swing = require(Shared:WaitForChild("Swing"))
+local FighterBody = require(Shared:WaitForChild("FighterBody"))
 local Strike = require(Shared:WaitForChild("Strike"))
 local Damage = require(Shared:WaitForChild("Damage"))
 local PracticeTarget = require(Shared:WaitForChild("PracticeTarget"))
@@ -77,6 +78,10 @@ local pickups = Pickups.new(world, pickupView.available)
 local practiceTarget = PracticeTarget.default(world)
 local strikeScene = Strike.scene(world, practiceTarget)
 local swing = Swing.new(strikeScene)
+-- The blade is swept from the posed shoulder of the robot holding it, the one the view draws the arm from.
+swing.shoulderSource = function(aim: Swing.Aim, side: number): Vector3
+	return FighterBody.combatShoulder(controller:getState(), aim, side)
+end
 -- Phase 4: the player's own components, under the same damage rules; F3's debug keys pick one and damage it.
 local injury = PlayerInjury.new(controller, pickups, swing)
 local debugRegion = 1 -- index into PracticeTarget.REGIONS
@@ -424,7 +429,10 @@ RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value +
 
 	local state = controller:getState()
 	local swingPose = if state.mode == "Upright" or state.mode == "Stumble"
-		then swing:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
+		then swing:pose(
+			Swing.waist(state.position, state.crouch, state.stumbleBlend),
+			FighterBody.combatShoulder(state, swing.aim, swing.side)
+		)
 		else nil
 	robot:update(controller, frameTime, { direction = forward, pitch = cameraRig:aimPitch() }, swingPose)
 	local standing = state.mode == "Upright" or state.mode == "Stumble"

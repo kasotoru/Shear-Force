@@ -1138,7 +1138,13 @@ function DuelSession.bodyBoxes(self: Session, slot: number): { Strike.Box }
 		return cached
 	end
 	local state = fighter.controller:getState()
-	local pose = fighter.swing:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
+	local swing = fighter.swing
+	local pose = if swing.phase == "Idle"
+		then nil
+		else swing:pose(
+			Swing.waist(state.position, state.crouch, state.stumbleBlend),
+			FighterBody.combatShoulder(state, swing.aim, swing.side)
+		)
 	local boxes = FighterBody.boxes(state, { posture = fighter.posture, swing = pose, broken = fighter.injury:broken() })
 	fighter.bodyBoxes = boxes
 	return boxes
@@ -1149,6 +1155,7 @@ type Due = {
 	entry: Planned,
 	angle: number?,
 	waist: Vector3,
+	shoulder: Vector3?, -- when sweeping: the holding arm's combat shoulder after this step (FighterBody.combatShoulder)
 	hit: Swing.Hit?,
 	owner: { [Strike.Box]: number }?,
 	poses: { [number]: number }?, -- snapshot time used per opponent slot
@@ -1249,6 +1256,7 @@ local function advance(self: Session, fighter: Fighter, entry: Planned): Due
 		entry = entry,
 		angle = angle,
 		waist = Swing.waist(state.position, state.crouch, state.stumbleBlend),
+		shoulder = if angle ~= nil then FighterBody.combatShoulder(state, swing.aim, swing.side) else nil,
 		hit = nil,
 		owner = nil,
 		poses = nil,
@@ -1314,11 +1322,11 @@ local function contacts(self: Session, due: { Due }, tick: number)
 				entry.owner = owner
 				entry.poses = poses
 				entry.poseSeqs = poseSeqs
-				entry.hit = Swing.sweep(fighter.swing, scene, angle, entry.waist)
+				entry.hit = Swing.sweep(fighter.swing, scene, angle, entry.waist, entry.shoulder)
 			else
 				-- An opponent's pose for this timestamp is not filed yet (or an earlier sweep waits): wait, in order.
 				local swing = fighter.swing
-				local request = Swing.defer(swing, angle, entry.waist)
+				local request = Swing.defer(swing, angle, entry.waist, entry.shoulder)
 				entry.deferred = true
 				enqueue(self, fighter, {
 					seq = entry.entry.seq,

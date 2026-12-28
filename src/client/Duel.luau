@@ -40,6 +40,7 @@ local ItemFlight = require(Shared:WaitForChild("ItemFlight"))
 local DuelItems = require(Shared:WaitForChild("DuelItems"))
 local DuelEdges = require(Shared:WaitForChild("DuelEdges"))
 local Swing = require(Shared:WaitForChild("Swing"))
+local FighterBody = require(Shared:WaitForChild("FighterBody"))
 local DuelInjury = require(Shared:WaitForChild("DuelInjury"))
 local PracticeTarget = require(Shared:WaitForChild("PracticeTarget"))
 local Damage = require(Shared:WaitForChild("Damage"))
@@ -64,7 +65,8 @@ local DuelClient = {}
 
 -- One own record kept for replaying the hand: what was stepped, with the dt and whether the robot was on its feet then.
 -- (with the swing's pivot, `waist`, so a replay sweeps the same trail)
-type HandRecord = DuelEdges.Record
+-- `body` is a copy of the state after the step, for the swing's combat shoulder.
+type HandRecord = DuelEdges.Record & { body: Controller.State }
 
 local function slotName(slot: number): string
 	return Duel.SlotNames[slot] or ("P" .. slot)
@@ -256,6 +258,9 @@ function DuelClient.run(script: LuaSourceContainer)
 	-- One record through the hand AND the cut, in the server's order (DuelEdges.stepFighter, shared with the offline specs).
 	-- A throw leaves the hand empty; the item itself is drawn only when the server confirms it.
 	local function stepFighterWith(target: DuelItems.Hand, cut: Swing.Swing, record: HandRecord): string
+		cut.shoulderSource = function(aim: Swing.Aim, side: number): Vector3
+			return FighterBody.combatShoulder(record.body, aim, side)
+		end
 		return DuelEdges.stepFighter(target, cut, record)
 	end
 
@@ -889,6 +894,7 @@ function DuelClient.run(script: LuaSourceContainer)
 					cap = injury:throwCap(),
 					shove = shove,
 					upright = after.mode == "Upright",
+					body = table.clone(after),
 				}
 				ring[own.seq] = record
 				ring[own.seq - Duel.ReplayTicks] = nil
@@ -978,7 +984,7 @@ function DuelClient.run(script: LuaSourceContainer)
 						local rose = interruptRose(interruptSeen[slot], interrupts)
 						interruptSeen[slot] = interrupts
 						oppWaist = Swing.waist(state.position, state.crouch, state.stumbleBlend)
-						oppPose = restored:pose(oppWaist :: Vector3)
+						oppPose = restored:pose(oppWaist :: Vector3, FighterBody.combatShoulder(state, restored.aim, restored.side))
 						local strikeCue = oppCues[slot]
 						if strikeCue == nil then
 							strikeCue = strikeView:newCue(true)
@@ -1040,7 +1046,10 @@ function DuelClient.run(script: LuaSourceContainer)
 			local ownPose: Swing.Pose? = nil
 			swingPose = nil
 			if standing and swing:busy() then
-				ownPose = swing:pose(Swing.waist(state.position, state.crouch, state.stumbleBlend))
+				ownPose = swing:pose(
+					Swing.waist(state.position, state.crouch, state.stumbleBlend),
+					FighterBody.combatShoulder(state, swing.aim, swing.side)
+				)
 				swingPose = ownPose
 			end
 			if ownInterrupted then

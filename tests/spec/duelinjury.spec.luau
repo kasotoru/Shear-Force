@@ -904,7 +904,7 @@ T.test(
 		local a, b = rig.pilots[1], rig.pilots[2]
 		nearBreak(rig, 2, LEFT_LEG)
 		nearBreak(rig, 2, HEAD)
-		a.pitch = -1.2
+		a.pitch = -1.25 -- at -1.2 the solved arm now brings the cut onto B's hanging left hand first
 		-- The leg is cut from close; before the head cut A backs off 1.5 studs, so the blade meets the head along its
 		-- length rather than at the hilt (a contact nearer the grip than Tuning.Strike.HiltReach deals no damage).
 		a.move = function(seq: number): Vector3

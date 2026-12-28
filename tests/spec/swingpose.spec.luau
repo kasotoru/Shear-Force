@@ -15,6 +15,22 @@ local Settings = Tuning.Swing
 local DT = 1 / 120
 local NORTH = Vector3.new(0, 0, -1)
 local WAIST = Swing.waist(Vector3.new(0, 0, 20), 0, 0)
+local FighterBody = require(Shared.FighterBody)
+-- A fighter standing still at WAIST facing north: the swing is measured from its combat shoulder, as in the game.
+local STANDING: any = {
+	position = Vector3.new(0, 0, 20),
+	facing = NORTH,
+	velocity = Vector3.zero,
+	lean = Vector3.zero,
+	accel = Vector3.zero,
+	turnRate = 0,
+	bank = 0,
+	crouch = 0,
+	stumbleBlend = 0,
+}
+local function shoulderFor(aim: any, side: number): Vector3
+	return FighterBody.combatShoulder(STANDING, aim, side)
+end
 local UPPER, FORE = Tuning.Rig.UpperArmLength, Tuning.Rig.ForeArmLength
 local ARM = UPPER + FORE
 
@@ -27,6 +43,7 @@ local function cut(kind: string, pitch: number, side: number): { Sample }
 	local swing = Swing.new()
 	swing:setLimits(side, true, true)
 	swing:setAim(NORTH, pitch)
+	swing.shoulderSource = shoulderFor
 	assert(Swing.begin(swing, pickups:heldItem()), "the swing starts")
 	local out: { Sample } = {}
 	local hold = if kind == "Quick" then 0.03 else Settings.Committed.Windup + 0.05
@@ -40,7 +57,7 @@ local function cut(kind: string, pitch: number, side: number): { Sample }
 		pickups:step(DT)
 		swing:step(DT, pickups, true, WAIST)
 		t += DT
-		local pose = swing:pose(WAIST)
+		local pose = swing:pose(WAIST, shoulderFor(swing.aim, side))
 		if pose == nil then
 			break
 		end
@@ -49,11 +66,19 @@ local function cut(kind: string, pitch: number, side: number): { Sample }
 	return out
 end
 
+-- The solved chain of a sampled pose (already Swing.solve from the combat shoulder).
 local function chainOf(pose: Swing.Pose): any
-	local armChain = (Swing :: any).armChain
-	local shoulderOf = (Swing :: any).shoulderOf
-	local shoulder = if shoulderOf then shoulderOf(WAIST, pose.forward, pose.side) else pose.shoulder
-	return armChain(pose, shoulder, pose.elbowHint)
+	local elbow = pose.elbow :: Vector3
+	local forearm = pose.wrist - elbow
+	local upper = pose.shoulder - elbow
+	return {
+		shoulder = pose.shoulder,
+		elbow = elbow,
+		wrist = pose.wrist,
+		grip = pose.grip,
+		bend = math.pi - math.acos(math.clamp(upper.Unit:Dot(forearm.Unit), -1, 1)),
+		handClear = math.acos(math.clamp(pose.handUp:Dot(forearm.Unit), -1, 1)),
+	}
 end
 
 local function need(): boolean
@@ -207,9 +232,10 @@ T.test("swingpose: the pose the view draws is the pose the sweep sweeps at the s
 			local angle = swing:advance(DT, "Sword", true)
 			t += DT
 			if angle ~= nil then
-				local request = swing:request(angle, WAIST)
-				local drawn = swing:pose(WAIST) :: Swing.Pose
-				local swept = Swing.poseAt(request.waist, request.aim, request.roll, request.angle, 1)
+				local request = swing:request(angle, WAIST, shoulderFor(swing.aim, 1))
+				local shoulder = shoulderFor(swing.aim, 1)
+				local drawn = swing:pose(WAIST, shoulder) :: Swing.Pose
+				local swept = Swing.combatPoseAt(request.waist, request.aim, request.roll, request.angle, request.waist + request.shoulder)
 				worst = math.max(
 					worst,
 					(drawn.grip - swept.grip).Magnitude,
@@ -277,9 +303,10 @@ T.test("swingpose: the arm keeps the rig's lengths and the hand stays clear of t
 						math.abs((c.wrist - c.elbow).Magnitude - FORE)
 					)
 					worstClear = math.min(worstClear, c.handClear)
-					if c.reached then
-						T.check((c.grip - s.pose.grip).Magnitude < 1e-3, "a reached chain holds the pose's grip")
-					end
+					local offset = Tuning.Arm.GripOffset
+					local p = s.pose
+					local onHilt = p.handCenter + p.handRight * (offset.X * p.side) + p.handUp * offset.Y + p.handBack * offset.Z
+					T.check((onHilt - p.grip).Magnitude < 1e-3, "the hand stays on the hilt")
 				end
 				T.check(worstLength < 1e-3, string.format("%s side %d pitch %.1f: no stretch (%.4f)", kind, side, pitch, worstLength))
 				T.check(
