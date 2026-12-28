@@ -4,11 +4,77 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
-**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues) is committed at `34c2bac` (Phases 1-3 Founder-approved 2026-12-26). A cue-handling follow-up, rock impact cues across fighter reassignment, is committed at `b77b49f` (Founder check pending; see "Phase 4 follow-up" below). Roadmap Phase 5 (Step 1 flash cleanup, Steps 2-3 shoulder framing and boom collision, and the follow-up that makes the reticle, preview and release share one aim sample) was approved by the Founder (2026-12-26): Step 1 at `c899d8b`, Steps 2-3 at `7e7ae03`, the follow-up on top of `7e7ae03`. Roadmap Phase 6 (two-thumb duel controls), on top of `7315f88`, was approved by the Founder (2026-12-26); real-phone testing is still pending. A Phase 6 follow-up, the responsive touch layout (the buttons ran off-screen and into the movement zone on portrait phones), was approved by the Founder (2026-12-27) at `c90fd5f` (real-phone testing is still pending). Roadmap Phase 7 (sword commitment and spacing), on top of `c90fd5f` and committed at `3ce6a50`, and its follow-up "Phase 7 follow-up: feint and release order" (a feint pressed before the Attack release cancels the cut) were approved by the Founder (2026-12-27). Phase 8 (reach, hilt contact and cover) was reviewed at `e6907aa`. **Phases 8 close-out to 12 (throw tuning, swing pose, rock interruption, shove and balance, matchup verification) are implemented as a review candidate on `claude/pass-04-phases-09-12-combat-finish`, awaiting Founder sign-off and Codex review (see "Roadmap Phases 8 close-out to 12" below).** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
+**Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues) is committed at `34c2bac` (Phases 1-3 Founder-approved 2026-12-26). A cue-handling follow-up, rock impact cues across fighter reassignment, is committed at `b77b49f` (Founder check pending; see "Phase 4 follow-up" below). Roadmap Phase 5 (Step 1 flash cleanup, Steps 2-3 shoulder framing and boom collision, and the follow-up that makes the reticle, preview and release share one aim sample) was approved by the Founder (2026-12-26): Step 1 at `c899d8b`, Steps 2-3 at `7e7ae03`, the follow-up on top of `7e7ae03`. Roadmap Phase 6 (two-thumb duel controls), on top of `7315f88`, was approved by the Founder (2026-12-26); real-phone testing is still pending. A Phase 6 follow-up, the responsive touch layout (the buttons ran off-screen and into the movement zone on portrait phones), was approved by the Founder (2026-12-27) at `c90fd5f` (real-phone testing is still pending). Roadmap Phase 7 (sword commitment and spacing), on top of `c90fd5f` and committed at `3ce6a50`, and its follow-up "Phase 7 follow-up: feint and release order" (a feint pressed before the Attack release cancels the cut) were approved by the Founder (2026-12-27). Phase 8 (reach, hilt contact and cover) was reviewed at `e6907aa`. **Phases 8 close-out to 12 (throw tuning, swing pose, rock interruption, shove and balance, matchup verification) are implemented on `claude/pass-04-phases-09-12-combat-finish`; the review fixes to them are the current review candidate, offline-checked, awaiting Founder sign-off and Codex review (see "Phases 9-12 review fixes" below).** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
+
+### Phases 9-12 review fixes (branch `claude/pass-04-phases-09-12-combat-finish`, on `75532a0`)
+
+**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA. No held-sword interception or active deflection until the Founder approves and Codex has reviewed.** Candidate: **the commit that adds this section (its full SHA is recorded in the next commit)**. Commits: `a458eb0` (Phase 1, sword geometry), `45967e4` (Phase 2, shoves), then the protocol version and this handoff. Nothing below is Studio-verified. **Client and server must be deployed together (`DuelNet.VERSION` 8).**
+
+#### Original repros
+
+- **Sword drawn off its sweep:** left-hand committed cut, aim pitch +1.20, about 57% through Active: the drawn grip was 0.385 studs (review; 0.3853 reproduced) from the swept one. The view solved the arm from the pitched torso's shoulder, the sweep used the nominal upright pose. The right hand had the same shift.
+- **Shove outcome depended on server order:** an approaching target starting 3.206 studs away was hit or out of range by the rotating stepping order alone. A defender whose records arrived a few updates late changed the outcome (shove records 22 to 32), and two shoves on the same tick were one-sided.
+- **Committed recovery was no weaker:** kick 1.800 rad/s on a target in recovery, 1.800 on the same target at rest.
+- **Wire:** the layout grew while `DuelNet.VERSION` stayed 7.
+
+#### Fixes
+
+- **One solved arm on the combat shoulder.** `FighterBody.combatShoulder(state, aim, side)` is a pure function of replicated state and the swing's aim (`Posture.goal`, never the smoothed posture). `Swing.solve(pose, shoulder)` moves grip, tip, hand, wrist and elbow as one chain; `swing:pose(waist, shoulder)`, `Swing.combatPoseAt` (the sweep) and `FighterBody.boxes` use it, and `RobotView` draws it. A sweep stores `shoulder` / `fromShoulder` as waist offsets, so a deferred verdict replays identically. The combat torso uses the swing's own **clamped** aim pitch (+35 / -75 degrees), not the camera pitch: every machine has it exactly. The grip's radius, reach cap and floor still come from the nominal shoulder (otherwise low cuts grew past the crate).
+- **Shoves on one per-tick snapshot.** A shove record's intent waits (`queueShove`) until every fighter due at its tick has filed a `ShoveSample`; `resolveShoves` judges all shoves of a tick (`judgeShove`) before applying any (`applyShove`), so order cannot matter and mutual shoves both land. A late defender is waited for at most `contactDeadline` (`StaleTime` + 2 steps), then judged on its newest sample at or before the tick. The repeat limit runs on simulation time. Pickup race order and sword-contact timing are unchanged.
+- **Recovery bonus.** **Founder decision: quick and committed recovery both get `Tuning.Shove.RecoveryGain` 0.5** (`Shove.kick`, a released cut's locked Recovery; a feint's or a rock interrupt's gets none). Still capped at `MaxKick` 4.2 and scaled by `RepeatScale`; no disarm.
+- **Availability and prediction.** F and the touch SHOVE button now need Upright, as the server does. `Prediction.rescale` / `setScale` with `Shove.scaleBefore` correct the replayed movement scales from the server's timers.
+- **Protocol.** `DuelNet.VERSION` 7 to 8 for the swing's 2 bytes and the 5-byte shove section per fighter. Phases 1 and 2 did not change the wire layout (`DuelNet.luau` was untouched since `75532a0` until this bump), and the input layout is as before. Decoders reject another version (`decodeInput`: nil, "version", which the server warns about and drops; `decodePose`: nil, which the client ignores). The reliable correction messages carry no version.
+
+#### Before and after
+
+| | before | after |
+|---|---|---|
+| Drawn vs swept grip and tip, the repro | 0.3853 studs | 0.000000 (packet round trip and 60-cut matrix at most 0.000001) |
+| Hand clearance, smallest | 0.045 rad in the first version of the fix | 1.3963 rad (HandClear) |
+| Wrist reach, greatest | 1.000 of the arm | 0.970 (MaxArmReach) |
+| Level standing mid-Active wrist reach, quick / committed | 0.94 / 0.97 (nominal shoulder) | 0.857 / 0.939 (combat shoulder; exit checks 0.85 / 0.80, the quick margin is thin) |
+| Range-edge shove in either order, late defender | differs | same outcome |
+| Mutual shove at 3.180 | one-sided | both hit |
+| Kick, idle / recovery | 1.80 / 1.80 | 1.80 / 2.70 |
+
+| Balance case (`shoveorder.spec`) | kick rad/s | max tilt | falls |
+|---|---|---|---|
+| idle | 1.80 | 12.2 deg | no |
+| recovery (quick or committed) | 2.70 | 22.1 deg | no |
+| off balance, idle | 2.86 | 25.0 deg | no |
+| sideways + recovery | 3.88 | 29.9 deg | no |
+| off balance + recovery | 3.76 | 44.9 deg | **yes** |
+
+**Re-pins.** `duelinjury` head-and-leg case: pitch -1.2 to -1.25, because the solved arm now brings the cut onto B's hanging left hand first (a real change in low-cut behaviour). `swingpose`: the assertion "a reached chain holds the pose's grip" became "the hand stays on the hilt", and the spec measures from the combat shoulder. The two "wire version 7" assertions now say 8.
+
+#### Checks
+
+- Focused (`swing`, `swingpose`, `swingsync`, `reach`, `injury`, `duelinjury`, `shove`, `shoveorder`, `dueladvance`, `interrupt`, `interrupts`, `throws`, `throwarc`, `matchup`, `duelreplication`, `netversion`): **179 passed, 0 failed.** New: `swingsync`, `shoveorder`, `netversion` (version 8 round-trip including 0 and 255 ticks; every other version byte and every truncation rejected without an error).
+- Full offline suite: **543 passed, 0 failed.**
+- `python tools/check.py`: 7 passed, 1 failed. The failure is the file scan over the untracked `assets/` directory (a checkout artifact, not part of the candidate). StyLua, selene, luau-lsp and the Rojo build pass; `git diff --check` is clean.
+- **Scoped Studio observations** (orchestrator, one desktop client on `45967e4` synced through Rojo 34872, so the code matches the candidate except the `VERSION` bump): the duel boots with no Shear-Force runtime errors; walking and repeated F presses raise none; the debug panel, the hint line ("F shove") and the SHOVE label render. **Not exercised:** sword pickup, swings, throws, interrupts, any shove with a target, two clients.
+- **Elapsed (wall clock, orchestrator estimate):** Phase 1 about 1 h 35 min (implementation 70 min, then an independent spec and a fix round); Phase 2 about 35 min; Phase 3 about 25 min.
+
+#### Remaining issues
+
+- The hand-roll that keeps the hand clear has an edge case where its direction can flip (ill-defined when the forearm runs along the hand's back axis).
+- The combat waist yaw takes the sign of the wrapped aim yaw, so it can flip near +-180 degrees from the facing.
+- The drawn sword (`RobotView`) cannot run offline: unverified in Studio.
+- A late attacker gets the on-time result and kick, but the target's body has moved on, so its final position differs from on-time delivery.
+- The push cue can lag by up to 0.15 s while a shove waits for a late defender.
+- The recovery state sampled while the target's own cut has a deferred verdict is untested.
+- A correction that arrives before its pose can replay stale movement scales.
+- The client wiring in `Duel.luau` is untested.
+
+#### Founder Studio check (12 minutes, two clients on the exact candidate)
+
+1. **4 min:** steep quick and committed cuts, watched from both views, including a left-hand grip, hilt range and crate cover.
+2. **5 min:** shoves at the range edge and against idle, committed-recovery and sideways-moving fighters; try a repeat shove; held gear stays attached unless the normal injury or fall rules drop it.
+3. **3 min:** throw preview and release, rock interruption, HUD, and touch shove if available.
 
 ### Roadmap Phases 8 close-out to 12: sword, rock and shove duel (branch `claude/pass-04-phases-09-12-combat-finish`, from `e6907aa`)
 
-**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review.** Prompt: `docs/milestones/PASS-04/PHASES-09-12-COMBAT-FINISH-PROMPT.md`. Commits: `21d41a1` (Step 1), `aa2c7e0` (Steps 2-4), and the review candidate `75532a0` (full SHA in the handover below). Evidence: offline specs and static checks, plus a scoped single-client Studio smoke test (below). Not Studio-verified: swings, throws, interrupts, two clients, touch.
+**Status: superseded as the review candidate by "Phases 9-12 review fixes" above** (this section records `75532a0`; its Studio check, review handover and "`VERSION` is not bumped" note are replaced there). Prompt: `docs/milestones/PASS-04/PHASES-09-12-COMBAT-FINISH-PROMPT.md`. Commits: `21d41a1` (Step 1), `aa2c7e0` (Steps 2-4), and the review candidate `75532a0` (full SHA in the handover below). Evidence: offline specs and static checks, plus a scoped single-client Studio smoke test (below). Not Studio-verified: swings, throws, interrupts, two clients, touch.
 
 #### Step 1: Phase 8 close-out and throw tuning (`21d41a1`)
 

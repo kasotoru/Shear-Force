@@ -21,7 +21,14 @@ local Duel = Tuning.Duel
 
 local DuelNet = {}
 
-DuelNet.VERSION = 7
+-- The wire layout's number: the first byte of every input packet and pose snapshot. A decoder rejects any other value
+-- (decodeInput returns nil, "version"; decodePose returns nil), and nothing is read past it.
+--   8  the pose layout grew after 7: two swing bytes (u16 interrupts; the interrupted-recovery bit uses a spare bit of
+--      the item byte) and a 5-byte shove section per fighter (shoves, shoved, result, cooldown ticks, recovery ticks).
+--      The input packet's layout is unchanged; SHOVE_BIT uses a spare bit of flags2.
+-- Client and server must be deployed together: across versions the server drops every input and the client every pose.
+-- The reliable correction messages are Lua tables and carry no version.
+DuelNet.VERSION = 8
 DuelNet.MODES = { "Upright", "Stumble", "Fallen", "GettingUp" } :: { Controller.Mode }
 local MODE_CODE: { [string]: number } = {}
 for code, mode in DuelNet.MODES do

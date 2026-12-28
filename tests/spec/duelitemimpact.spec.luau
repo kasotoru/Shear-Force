@@ -999,7 +999,7 @@ T.test("duel item impact: the wire carries the struck fighter's assignment (0 fo
 	T.check(arena.assignment == 0 and arena.target == 0, "the arena impact has assignment 0")
 	T.check(foot.assignment == ASSIGN_A and foot.target == 2, "the fighter impact keeps assignment 0x1234")
 	T.check(round.impact ~= nil and round.impact.assignment == ASSIGN_A, "the newest impact carries it too")
-	T.check(DuelNet.VERSION == 7, "wire version 7")
+	T.check(DuelNet.VERSION == 8, "wire version 8")
 end)
 
 T.test("duel item impact: the real step records the slot's assignment on the fighter impact and 0 on the arena one", function()
