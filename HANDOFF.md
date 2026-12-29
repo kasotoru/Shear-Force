@@ -12,7 +12,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ### Duel review closure: blade continuity, delayed-verdict shove kick, correction order (branch `claude/pass-04-phases-09-12-combat-finish`, from `5e2d7fb`)
 
-****Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA (recorded in the commit after it). No held-sword interception or active deflection until both are in.** Commits: `17da0de` (blade continuity), then the shove and correction fixes and this handoff. Nothing below is Studio-verified. `DuelNet.VERSION` stays **8**: no packet layout changed (the correction's new `shove` timers ride the reliable table message).
+****Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA: **`fe20a9a22235b5e740ce890668379e2537a67626`** (the commit after it only records this SHA). No held-sword interception or active deflection until both are in.** Commits: `17da0de` (blade continuity), then the shove and correction fixes and this handoff. Nothing below is Studio-verified. `DuelNet.VERSION` stays **8**: no packet layout changed (the correction's new `shove` timers ride the reliable table message).
 
 #### Repros, before and after
 
@@ -51,7 +51,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 #### Codex offline review handover
 
-Candidate SHA in the commit after this one. Rerun `python tools/run_tests.py --only shoverecovery,correctionorder,bladecontinuity,shoveorder` (the two timing repros in both delivery orders) and `python tools/check.py` (its only expected failure is the new-file scan over the untracked `assets/` folder). Focus: `recoveringAt` and the sample clearing in `stopAfter` (`DuelSession`), the stored-correction replay in `Prediction`, and the pose-versus-correction staleness rule in `Duel.luau`.
+Candidate **`fe20a9a22235b5e740ce890668379e2537a67626`**. Rerun `python tools/run_tests.py --only shoverecovery,correctionorder,bladecontinuity,shoveorder` (the two timing repros in both delivery orders) and `python tools/check.py` (its only expected failure is the new-file scan over the untracked `assets/` folder). Focus: `recoveringAt` and the sample clearing in `stopAfter` (`DuelSession`), the stored-correction replay in `Prediction`, and the pose-versus-correction staleness rule in `Duel.luau`.
 
 ### Phases 9-12 review fixes (branch `claude/pass-04-phases-09-12-combat-finish`, on `75532a0`)
 
