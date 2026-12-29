@@ -10,6 +10,45 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 **Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues) is committed at `34c2bac` (Phases 1-3 Founder-approved 2026-12-26). A cue-handling follow-up, rock impact cues across fighter reassignment, is committed at `b77b49f` (Founder check pending; see "Phase 4 follow-up" below). Roadmap Phase 5 (Step 1 flash cleanup, Steps 2-3 shoulder framing and boom collision, and the follow-up that makes the reticle, preview and release share one aim sample) was approved by the Founder (2026-12-26): Step 1 at `c899d8b`, Steps 2-3 at `7e7ae03`, the follow-up on top of `7e7ae03`. Roadmap Phase 6 (two-thumb duel controls), on top of `7315f88`, was approved by the Founder (2026-12-26); real-phone testing is still pending. A Phase 6 follow-up, the responsive touch layout (the buttons ran off-screen and into the movement zone on portrait phones), was approved by the Founder (2026-12-27) at `c90fd5f` (real-phone testing is still pending). Roadmap Phase 7 (sword commitment and spacing), on top of `c90fd5f` and committed at `3ce6a50`, and its follow-up "Phase 7 follow-up: feint and release order" (a feint pressed before the Attack release cancels the cut) were approved by the Founder (2026-12-27). Phase 8 (reach, hilt contact and cover) was reviewed at `e6907aa`. **Phases 8 close-out to 12 (throw tuning, swing pose, rock interruption, shove and balance, matchup verification) are implemented on `claude/pass-04-phases-09-12-combat-finish`; the review fixes to them are the current review candidate, offline-checked, awaiting Founder sign-off and Codex review (see "Phases 9-12 review fixes" below).** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
 
+### Shove replay fixes: confirmed recovery scales and pre-rebase poses (branch `claude/pass-04-phases-09-12-combat-finish`, from `fe20a9a`)
+
+**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA: CANDIDATE_SHA (the commit after it only records this SHA). No held-sword interception until both and the full offline result are in.** `DuelNet.VERSION` stays **8** (no packet layout change). Under the OVERCLOCK PROTOCOL: started 13:46 UTC, candidate committed at about 14:04 UTC (about 18 minutes).
+
+#### Repros, before and after
+
+| Repro | before | after |
+|---|---|---|
+| Shove accepted at 2, correction at 35 in recovery, moving owner and server to 146; the pose at 146 (cooldown 0) rewrote record 36 from scale 0.60 to 1.00 | owner 0.450 studs off | 0.000 (position and velocity at expiry and on the next record) |
+| Pose at 30 with 0.117 s recovery, rebase correction at 30 with zero timers, then the old pose | recovery restored to 0.117 s | 0.000, timers and movement checked after the next step |
+| Regression: refused shove at 2, both arrival orders | converged | still converges |
+| Regression: hilt at 93, shove at 94 | 2.70 on time and delayed | 2.70 on time and delayed |
+
+#### Fixes
+
+- **Scale history (`Prediction.luau`, Agent A).** A timer snapshot rewrites only the records it can determine: from `seq - (144 - cooldownTicks) - 101` onward (`seq - 101` at zero cooldown, the ticks being Cooldown 1.2 s and Recovery at 120 Hz). Older replayable records keep their confirmed scales, so an expired cooldown no longer erases a confirmed slowdown. A wrongly predicted slowdown after a refused shove is still replaced.
+- **Freshness (`Prediction.acceptsPose`, used by `Duel.luau`, Agent B).** Agreed identity: a record is its `seq` inside the current correction generation (poses carry no generation). A pose whose `lastSeq` is at or before the latest applied correction's record never overrides that correction's shove timers or scales, rebase or not, in either arrival order. Such a pose only seeds the replay of records behind the correction; the correction's timers take over at its next record. A rebase discards stored pose authority. Before any correction (the assignment's seq does not count) poses are accepted.
+
+#### Checks
+
+- Focused (integrated tree): `scalehistory, rebasefresh, correctionorder, shoverecovery, netversion, shoveorder` **40 passed, 0 failed**; `git diff --check` clean.
+- One full `python tools/check.py`: **7 passed, 1 failed**. Rojo build, sourcemap, StyLua, selene, strict luau-lsp and the full offline suite (**571 passed, 0 failed**) pass; the only failure is the new-file scan over the untracked `assets/` folder (checkout-only, left in place).
+- Not run: Studio. `Duel.luau` cannot run offline, so `rebasefresh.spec` mirrors its shove logic through `Prediction` and `Shove`.
+
+#### Remaining issues
+
+- Freshness assumes a correction at seq S is at least as new as any pose at S. A server that steps a stale fighter neutrally after sending a correction could send a newer pose at the same S, which the client now ignores until its next record (timers then come from the correction).
+- Carried over: deadline-forced verdicts, a late arm-loss verdict dropping a queued shove, a foldable wrist, and the client wiring untested offline (see the section below).
+
+#### Founder Studio check (10 minutes, two clients on the exact candidate)
+
+1. **4 min:** land a shove and keep moving through its recovery and until its cooldown ends: no second slowdown and no position snap when the cooldown ends.
+2. **3 min:** press F while moving when the shove is refused (on cooldown or mid-cut): no hitch or drift. Then a round reset or reconnect: no leftover shove slowdown.
+3. **3 min:** a normal sword cut and a throw release.
+
+#### Codex offline review handover
+
+Candidate CANDIDATE_SHA. Rerun `python tools/run_tests.py --only scalehistory,rebasefresh,correctionorder,shoverecovery,netversion` (both repros and both arrival orders) and `python tools/check.py` (its only expected failure is the new-file scan over the untracked `assets/` folder). Focus: the determinable-record window in `Prediction` (retime), `acceptsPose` at equality and across a rebase, and the rejected-pose seeding in `Duel.luau` `reconcileHand`.
+
 ### Duel review closure: blade continuity, delayed-verdict shove kick, correction order (branch `claude/pass-04-phases-09-12-combat-finish`, from `5e2d7fb`)
 
 ****Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA: **`fe20a9a22235b5e740ce890668379e2537a67626`** (the commit after it only records this SHA). No held-sword interception or active deflection until both are in.** Commits: `17da0de` (blade continuity), then the shove and correction fixes and this handoff. Nothing below is Studio-verified. `DuelNet.VERSION` stays **8**: no packet layout changed (the correction's new `shove` timers ride the reliable table message).

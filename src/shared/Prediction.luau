@@ -13,7 +13,8 @@
 --
 -- Shove recovery slows records, so their movement scales come from the newest authoritative shove timers (a correction's
 -- or a pose's, whichever is after the later record; either may arrive first). When those change the scale of a record
--- already replayed on a correction, the records are replayed from that correction again.
+-- already replayed on a correction, the records are replayed from that correction again. Timers only describe the
+-- records near the shove they count: once a cooldown expires, the older scales are kept as confirmed before.
 
 local Tuning = require(script.Parent.Tuning)
 local Controller = require(script.Parent.Controller)
@@ -117,8 +118,17 @@ local function setAuthority(self: Prediction, seq: number, cooldown: number, rec
 	self.authority = { seq = seq, cooldown = cooldown, recovery = left :: number }
 end
 
--- Recompute the kept records' scales from `authority`: up to its record from the timers there, later ones by stepping
--- them with the predicted shoves. Returns whether a record after correctionSeq (one that can be replayed) changed.
+-- The oldest record whose scale timers reading `cooldown` after record `seq` determine. No shove started later than the
+-- one they count (or, at zero, within the last cooldown), and the one before it started a whole cooldown earlier, so its
+-- recovery had ended before this record. Older records may have been slowed by a shove the timers no longer show.
+local function describedFrom(seq: number, cooldown: number): number
+	local whole = Shove.toTicks(Tuning.Shove.Cooldown)
+	local since = if cooldown <= 1e-9 then 0 else whole - Shove.toTicks(cooldown)
+	return seq - since - (whole - Shove.toTicks(Tuning.Shove.Recovery) - 1)
+end
+
+-- Recompute the kept records' scales from `authority`: up to its record from the timers there (as far back as they
+-- describe), later ones by stepping them with the predicted shoves. Returns whether a record after correctionSeq (one that can be replayed) changed.
 local function retime(self: Prediction): boolean
 	local authority = self.authority
 	if authority == nil then
@@ -132,7 +142,8 @@ local function retime(self: Prediction): boolean
 		self:setScale(at, scale)
 	end
 	local oldest = math.max(1, self.seq - Duel.ReplayTicks + 1)
-	for at = oldest, math.min(authority.seq, self.seq) do
+	local from = math.max(oldest, describedFrom(authority.seq, authority.cooldown))
+	for at = from, math.min(authority.seq, self.seq) do
 		set(at, Shove.scaleBefore(authority.cooldown, authority.seq - at))
 	end
 	local timers = { cooldown = authority.cooldown, recovery = authority.recovery }
@@ -169,9 +180,19 @@ local function replay(self: Prediction, from: number, dt: number?): number
 	return last - from
 end
 
--- The server's shove timers after record `seq` (a pose snapshot's). The scales follow, and when a record already
+-- Whether a pose taken after record `poseSeq` can be newer than what is held: not at or before the record of the latest
+-- correction applied (that correction's state is at least as new; after a rebase such a pose is of the old numbering).
+-- True before any correction.
+function Prediction.acceptsPose(self: Prediction, poseSeq: number): boolean
+	return self.base == nil or poseSeq > self.correctionSeq
+end
+
+-- The server's shove timers after record `seq` (a pose snapshot's; ignored unless acceptsPose). The scales follow, and when a record already
 -- replayed on the last correction changes, the controller is replayed from that correction again.
 function Prediction.rescale(self: Prediction, seq: number, cooldown: number, recovery: number?, dt: number?)
+	if not self:acceptsPose(seq) then
+		return
+	end
 	setAuthority(self, seq, cooldown, recovery)
 	if not retime(self) then
 		return

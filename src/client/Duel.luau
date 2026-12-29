@@ -346,7 +346,10 @@ function DuelClient.run(script: LuaSourceContainer)
 		swing:setLimits(injury:gripSide() or 1, injury:canCommit(), injury:canSwing())
 		-- The shove timers at lastSeq (the server's), then the same records on top.
 		local pose: any = (serverSelf :: any).shove
-		if pose ~= nil then
+		-- A pose no newer than the last correction never overrides its timers (poses carry no generation: one from
+		-- before a rebase can arrive after it). Behind a correction its timers only start the replay below.
+		local fresh = pose ~= nil and own:acceptsPose(serverSelf.lastSeq)
+		if pose ~= nil and (fresh or own.authority ~= nil) then
 			Shove.restore(shove, pose.cooldown, pose.recovery)
 		end
 		for seq = serverSelf.lastSeq + 1, own.seq do
@@ -363,12 +366,14 @@ function DuelClient.run(script: LuaSourceContainer)
 			end
 		end
 		-- After the records noted their shoves: scales (and, if a replayed one changed, the body) from the server's timers.
-		if pose ~= nil then
+		if fresh then
 			own:rescale(serverSelf.lastSeq, pose.cooldown, pose.recovery)
-			local timers = own.timers
-			if timers ~= nil then
-				Shove.restore(shove, timers.cooldown, timers.recovery)
-			end
+		end
+		-- A rejected pose with nothing to replay past the correction leaves its own timers standing.
+		local timers = own.timers
+		local authority = own.authority
+		if timers ~= nil and (fresh or (authority ~= nil and own.seq <= authority.seq)) then
+			Shove.restore(shove, timers.cooldown, timers.recovery)
 		end
 	end
 
