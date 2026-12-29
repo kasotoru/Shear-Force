@@ -1,14 +1,61 @@
 # Shear-Force — Claude handoff
 
+## OVERCLOCK PROTOCOL (Founder's note, top priority)
+
+> "TRY TO BE ATLEAST UNDER 45 MINUTES FROM NOW ON FOR THE ENTIRE PASS. YOU HAVE A MAXIMUM TIME OF 60 MINUTES. EFFICIENCY IS KEY. IF TESTING, CHECKING, ETC. ISN'T EXPLICITLY NEEDED AND IS EITHER DONE FOR REDUNDANCY OR HAS BEEN DONE ON MINOR TASKS, THEN DON'T TEST OR CHECK THE TASK, JUST COMPLETE IT TO THE BEST ABILITY."
+
 Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.md) at session start. Inspect the current checkout before editing.
 
 ## Pass 4 — two-player duel (branch `claude/pass-04-two-player-duel`, from `68dbcba`)
 
 **Status. The Founder approved the opponent reconnect fix in Studio.** The current movement baseline also includes hitch recovery (`3c47b91`), opponent aim (`d43a664`), and the offline regression checks recorded at `37649dd`. The standalone Studio scenarios for those earlier fixes remain documented separately. **Pass 4 Phase 2 (shared sword and rock, reviewed at `0a17170`), its throw ordering and cancellation follow-up (`283d499`) and the batched-throw launch-sample follow-up below are checked offline. **The Founder approved the two-client Phase 2 check in Studio (2026-12-25).** Phase 3 (duel sword hits, shoves and dodges) is split into Phases A-C. **Phase A (authoritative sword contact): Task 1 Phase 1 (the verified contact timeline) was approved by the Founder (2026-12-25). Task 1 Phase 2 (authoritative limb damage) was approved by the Founder (2026-12-25). Task 1 Phase 3 (replicated injury and equipment state) was approved by the Founder (2026-12-25). Task 2 Phase 4 (distinguish cuts and rock impacts) is committed at `2a15f6a`. The Phase 4 closure (deferred damage after terminal hits, consecutive impact cues) is committed at `34c2bac` (Phases 1-3 Founder-approved 2026-12-26). A cue-handling follow-up, rock impact cues across fighter reassignment, is committed at `b77b49f` (Founder check pending; see "Phase 4 follow-up" below). Roadmap Phase 5 (Step 1 flash cleanup, Steps 2-3 shoulder framing and boom collision, and the follow-up that makes the reticle, preview and release share one aim sample) was approved by the Founder (2026-12-26): Step 1 at `c899d8b`, Steps 2-3 at `7e7ae03`, the follow-up on top of `7e7ae03`. Roadmap Phase 6 (two-thumb duel controls), on top of `7315f88`, was approved by the Founder (2026-12-26); real-phone testing is still pending. A Phase 6 follow-up, the responsive touch layout (the buttons ran off-screen and into the movement zone on portrait phones), was approved by the Founder (2026-12-27) at `c90fd5f` (real-phone testing is still pending). Roadmap Phase 7 (sword commitment and spacing), on top of `c90fd5f` and committed at `3ce6a50`, and its follow-up "Phase 7 follow-up: feint and release order" (a feint pressed before the Attack release cancels the cut) were approved by the Founder (2026-12-27). Phase 8 (reach, hilt contact and cover) was reviewed at `e6907aa`. **Phases 8 close-out to 12 (throw tuning, swing pose, rock interruption, shove and balance, matchup verification) are implemented on `claude/pass-04-phases-09-12-combat-finish`; the review fixes to them are the current review candidate, offline-checked, awaiting Founder sign-off and Codex review (see "Phases 9-12 review fixes" below).** The development order now follows the new milestone: Task 1 Phases 1-3 (sword contact, limb damage), then readability, commitment, shove and balance. It supersedes the earlier shove-and-dodge Phase C sequence.
 
+### Duel review closure: blade continuity, delayed-verdict shove kick, correction order (branch `claude/pass-04-phases-09-12-combat-finish`, from `5e2d7fb`)
+
+****Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA (recorded in the commit after it). No held-sword interception or active deflection until both are in.** Commits: `17da0de` (blade continuity), then the shove and correction fixes and this handoff. Nothing below is Studio-verified. `DuelNet.VERSION` stays **8**: no packet layout changed (the correction's new `shove` timers ride the reliable table message).
+
+#### Repros, before and after
+
+| Repro | before | after |
+|---|---|---|
+| Rear aim: rel yaw pi-0.001 vs -pi+0.001, left hand, committed, angle 0.40 | tip 1.18 studs | tip 0.012, grip 0.004 |
+| Low cut: pitch -0.90, angle -0.726, poses 0.002 rad apart | hand 160 deg, grip 1.33 studs | hand 0.39 deg standing / 3.49 turning, grip 0.005 |
+| Hilt hit at record 93, shove at 94, on time vs delayed | kick 2.70 vs 1.80 rad/s | 2.70 under on-time, delayed, split, bunched and cutter-late delivery |
+| Refused shove predicted at 2, owner at 30, correction at 2 before the pose at 20 | owner 0.325 studs off | 0.000000, in both orders and after the next record |
+
+#### Fixes
+
+- **Blade (`17da0de`).** The combat waist eases to square from 2.0 rad off the facing to straight behind (`FighterBody.combatPosture`). The hand stays on the blade (handBack is -blade plus the cock) and rolls about it with a continuous side rule (`Tuning.Swing` HandRollRate / HandRollFrom); the elbow bends toward a stateless pole (`Swing.elbowPole`, `ElbowHint` plus `ElbowHintNear` near the hint line). All stateless, so view, sweep and deferred replay agree. **Founder decision: continuity over the hard 80-degree HandClear**, so the wrist can fold (real-pose minimum 0.7 deg, about 13-16% of frames under 80). Reach <= 0.970, elbow torso penetration 0%, crate, hilt and deferred specs pass. Re-pins: swingpose clearance 1.35 to 0.80, swingsync clearance 1.3963 to 0.15, swingsync quick level reach 0.85 to 0.84.
+- **Shove kick (`DuelSession`).** Every cut stop is recorded by the cutter's record `seq` (`Fighter.cutStops`, `CutStop`); a shove's recovery bonus comes from `recoveringAt`, the cutter's authoritative state at the shove's record, not the sample filed before a deferred verdict settled. `ShoveSample` gains `seq`, `swing`, `cutting`. A late disabling verdict clears stale samples and marks a dropped shove refused (4). Bonus window: committed records 94-155 and quick 45-70 after a contact (102-163 / 49-74 after a miss); records on either side match across deliveries. Feints and rock interrupts get none.
+- **Correction order (`Prediction`, `Duel.luau`).** The reliable correction and the unreliable pose have no guaranteed order. The state message now carries the server's shove timers (`shove = { cooldown, recovery }`); `Prediction` keeps the newest server timers, derives the record scales from them, and replays from the stored correction state when a later pose changes a replayed record (`noteShove`; `correct` takes an optional `shove`). `Duel.luau` passes them, records predicted shove starts, sets the live timers, and ignores a stale pose older than a newer correction.
+
+#### Checks
+
+- Focused: `shoverecovery` 7/7, `shove, shoveorder, dueladvance, interrupt, duelinjury` 75/0, `correctionorder, shoveorder, shove, duel, dueladvance, netversion, throws` 86/86; blade: `bladecontinuity` 8/8, full suite 551/551 at `17da0de` with an independent review (223k real 120 Hz frames, no true discontinuity).
+- Integrated `python tools/check.py` (one run): rojo build, sourcemap, StyLua, selene and the full offline suite pass; luau-lsp flagged one optional-boolean assignment in `Prediction.noteShove`, fixed afterwards (no behaviour change; the file re-analyzes clean, the suite was not rerun under the OVERCLOCK PROTOCOL); the only other failure is the new-file scan over the untracked `assets/` folder (checkout-only). `git diff --check` clean.
+- `tools/run_tests.py` honours `SHEAR_TEST_OUT` so parallel agents do not share one bundle.
+- **Elapsed (wall clock):** blade phase about 6 h 50 min (three solver revisions after independent review, about 2 h of it waiting on the wrist decision); under the OVERCLOCK PROTOCOL the shove and correction fixes ran in parallel from 02:35 UTC, integrated and committed at about 02:55 UTC (about 20 minutes).
+- No Studio run this pass (offline evidence covers the repros; the remaining risks are visual and need the Founder's two-client check).
+
+#### Remaining issues
+
+- The wrist can fold sharply in some low and draw poses (Founder decision); the elbow still moves up to about 2.4 studs in one frame in some fast turning poses (continuous, as before).
+- A deadline-forced verdict judges an older pose: the bonus is right, exact equality with on-time is not guaranteed. A late arm-loss verdict still drops an already-queued shove (pre-existing). The rebase case asserts the shove lands, the kick only noted.
+- `Duel.luau`'s correction wiring is not run offline; the drawn sword (`RobotView`) is not run offline.
+
+#### Founder Studio check (10 minutes, two clients on the exact candidate)
+
+1. **4 min:** a committed hilt hit into a shove; shove an idle defender, then one recovering from a released cut (it should tip noticeably further).
+2. **3 min:** press F when the shove is refused (cooldown or mid-cut) while moving: the owner must not hitch or drift afterwards; repeat shove inside 2 s is weaker.
+3. **3 min:** rear turns into cuts and low cuts (any hand jump?), then a normal pickup and throw release.
+
+#### Codex offline review handover
+
+Candidate SHA in the commit after this one. Rerun `python tools/run_tests.py --only shoverecovery,correctionorder,bladecontinuity,shoveorder` (the two timing repros in both delivery orders) and `python tools/check.py` (its only expected failure is the new-file scan over the untracked `assets/` folder). Focus: `recoveringAt` and the sample clearing in `stopAfter` (`DuelSession`), the stored-correction replay in `Prediction`, and the pose-versus-correction staleness rule in `Duel.luau`.
+
 ### Phases 9-12 review fixes (branch `claude/pass-04-phases-09-12-combat-finish`, on `75532a0`)
 
-**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA. No held-sword interception or active deflection until the Founder approves and Codex has reviewed.** Candidate: **`5e2d7fb1799451bb46a1a4492511cb5186042fc5`** (the code under review; the commit after it only records this SHA). Commits: `a458eb0` (Phase 1, sword geometry), `45967e4` (Phase 2, shoves), then the protocol version and this handoff. Nothing below is Studio-verified. **Client and server must be deployed together (`DuelNet.VERSION` 8).**
+****Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA. No held-sword interception or active deflection until the Founder approves and Codex has reviewed.** Candidate: **`5e2d7fb1799451bb46a1a4492511cb5186042fc5`** (the code under review; the commit after it only records this SHA). Commits: `a458eb0` (Phase 1, sword geometry), `45967e4` (Phase 2, shoves), then the protocol version and this handoff. Nothing below is Studio-verified. **Client and server must be deployed together (`DuelNet.VERSION` 8).**
 
 #### Original repros
 

@@ -25,7 +25,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHARED = os.path.join(REPO, "src", "shared")
 SPECS = os.path.join(REPO, "tests", "spec")
 SUPPORT = os.path.join(REPO, "tests", "support")
-OUT_DIR = os.path.join(REPO, "tmp", "tests")
+OUT_DIR = os.environ.get("SHEAR_TEST_OUT") or os.path.join(REPO, "tmp", "tests")
 
 
 def find_luau():

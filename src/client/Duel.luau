@@ -348,14 +348,26 @@ function DuelClient.run(script: LuaSourceContainer)
 		local pose: any = (serverSelf :: any).shove
 		if pose ~= nil then
 			Shove.restore(shove, pose.cooldown, pose.recovery)
-			own:rescale(serverSelf.lastSeq, pose.cooldown) -- a refused (or unpredicted) shove must not stay in the replay
 		end
 		for seq = serverSelf.lastSeq + 1, own.seq do
 			local record = ring[seq]
 			if record ~= nil then
 				record.cap = cap
-				own:setScale(seq, Shove.moveScale(shove)) -- the same order as the live step: before the timers advance
+				local authority = own.authority
+				if authority ~= nil and seq == authority.seq + 1 then
+					Shove.restore(shove, authority.cooldown, authority.recovery) -- newer than this (stale) pose
+				end
+				local cooldownBefore = shove.cooldown
 				stepFighterWith(hand, swing, record)
+				own:noteShove(seq, shove.cooldown > cooldownBefore + 1e-6)
+			end
+		end
+		-- After the records noted their shoves: scales (and, if a replayed one changed, the body) from the server's timers.
+		if pose ~= nil then
+			own:rescale(serverSelf.lastSeq, pose.cooldown, pose.recovery)
+			local timers = own.timers
+			if timers ~= nil then
+				Shove.restore(shove, timers.cooldown, timers.recovery)
 			end
 		end
 	end
@@ -440,8 +452,19 @@ function DuelClient.run(script: LuaSourceContainer)
 				if own ~= nil then
 					local applied = own.corrections
 					local rebasedBefore = own.rebases
-					local moved = own:correct(message.seq :: number, message.state, message.generation :: number, message.rebase == true)
+					local moved = own:correct(
+						message.seq :: number,
+						message.state,
+						message.generation :: number,
+						message.rebase == true,
+						nil,
+						message.shove
+					)
 					if own.corrections > applied then
+						local timers = own.timers
+						if timers ~= nil then
+							Shove.restore(shove, timers.cooldown, timers.recovery) -- the next live step's, before the next pose
+						end
 						-- The correction renumbered or dropped records: keep the ring in step with Prediction.ticks (a rebase drops
 						-- every unconfirmed record; a replay keeps those up to own.seq).
 						if own.rebases > rebasedBefore then
@@ -910,6 +933,7 @@ function DuelClient.run(script: LuaSourceContainer)
 				end
 				local cooldownBefore = shove.cooldown
 				stepFighterWith(hand, swing, record)
+				own:noteShove(own.seq, shove.cooldown > cooldownBefore + 1e-6)
 				if shove.cooldown > cooldownBefore + 1e-6 then
 					ownShoveStarted = true -- a shove began in this record: the push pose plays now, not a round trip later
 				end

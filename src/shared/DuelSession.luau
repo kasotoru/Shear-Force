@@ -78,6 +78,10 @@
 -- filed its ShoveSample, and resolves in (b) against the samples of that tick (before the sweeps of (c), whose geometry a
 -- shove never changes). A defender whose records are late is waited for at most `contactDeadline`, then judged on its
 -- newest sample at or before the tick.
+-- A sample is filed before a deferred verdict on the target's own cut can be known, so the recovery bonus is not read from
+-- it alone: every contact is kept by the record it was made on (Fighter.cutStops), and a shove counts the target's records
+-- since then (recoveringAt), exactly as if the verdict had been immediate. A sweep before the shove's tick is always
+-- decided by then (its opponent, the shover, covers that tick; a deadline forces sweeps before later shoves).
 
 local Tuning = require(script.Parent.Tuning)
 local World = require(script.Parent.World)
@@ -98,6 +102,9 @@ local STEP = 1 / RATE
 
 local DuelSession = {}
 DuelSession.__index = DuelSession
+
+-- Contacts kept per fighter (Fighter.cutStops): more than the cuts that fit in the shove sample ring.
+local CUT_STOPS = 8
 
 -- Most unresolved sweeps one attacker may queue; the oldest is forced out past this.
 DuelSession.MaxPending = 32
@@ -173,9 +180,16 @@ export type ShoveSample = {
 	velocity: Vector3,
 	mode: string,
 	stumbleBlend: number,
-	recovering: boolean, -- in the recovery of a released cut
+	seq: number, -- the record it was filed after
+	swing: number, -- Swing.swings then
+	cutting: boolean, -- that released cut was still under way: Active or its Recovery
+	recovering: boolean, -- in its Recovery, as far as was known when filed
 	destroyed: boolean,
 }
+
+-- A contact that ended a cut: from the record after `seq` it is in Recovery for `steps` - 1 records, whenever the verdict
+-- was made. Record numbers, not ticks: the swing advances once per record, and they run on through a rebase.
+export type CutStop = { swing: number, seq: number, steps: number }
 
 -- A sweep waiting for its verdict (see the header): the captured sweep, the swing it belongs to, and the occupant of each
 -- opponent slot when it was made.
@@ -221,6 +235,7 @@ export type Fighter = {
 	shoveImmuneUntil: number, -- simulation time (tick * STEP) until which another shove on it counts at Tuning.Shove.RepeatScale
 	shoveIntents: { ShoveIntent }, -- shoves awaiting a verdict (bounded: the cooldown outlasts the deadline)
 	shoveHistory: { ShoveSample }, -- as boxHistory: bounded, cleared on a rebase
+	cutStops: { CutStop }, -- its newest cuts' contacts (bounded)
 	interruptUntil: number, -- Phase 9: session time before which a rock impact cannot interrupt this fighter's swing again
 	lastInterruptKey: string, -- the item impact ("item:serial") that last interrupted it: a repeated delivery does nothing
 	lastCorrection: number,
@@ -268,6 +283,7 @@ export type Message = {
 	spawn: Vector3?,
 	facing: Vector3?,
 	state: { [string]: any }?,
+	shove: { cooldown: number, recovery: number }?, -- seconds left on the fighter's shove timers after record `seq`
 }
 
 export type Session = typeof(setmetatable(
@@ -443,16 +459,21 @@ local function queueShove(self: Session, attacker: Fighter, state: Controller.St
 	})
 end
 
-local function sampleOf(fighter: Fighter, tick: number): ShoveSample
+local function sampleOf(fighter: Fighter, tick: number, seq: number): ShoveSample
 	local state = fighter.controller:getState()
+	local swing = fighter.swing
+	-- A released cut (quick or committed). A feint's and a rock interrupt's recovery are not locked.
+	local cutting = swing.locked and (swing.phase == "Active" or swing.phase == "Recovery")
 	return {
 		tick = tick,
 		position = state.position,
 		velocity = state.velocity,
 		mode = state.mode,
 		stumbleBlend = state.stumbleBlend,
-		-- A released cut's recovery (quick or committed). A feint's and a rock interrupt's are not locked.
-		recovering = fighter.swing.phase == "Recovery" and fighter.swing.locked,
+		seq = seq,
+		swing = swing.swings,
+		cutting = cutting,
+		recovering = cutting and swing.phase == "Recovery",
 		destroyed = fighter.destroyedAt ~= nil,
 	}
 end
@@ -469,7 +490,20 @@ local function sampleAt(fighter: Fighter, tick: number): ShoveSample
 			oldest = sample
 		end
 	end
-	return best or oldest or sampleOf(fighter, tick)
+	return best or oldest or sampleOf(fighter, tick, fighter.nextSeq - 1)
+end
+
+-- Whether the sampled fighter was in a released cut's recovery, by its cut's verdict: where a contact ended that swing
+-- before the sample, the records since the contact decide (the swing may not have heard of it when the sample was filed,
+-- and would then still be Active, or in a recovery that ends later). Otherwise the swing ran its own course.
+local function recoveringAt(fighter: Fighter, sample: ShoveSample): boolean
+	for _, stop in fighter.cutStops do
+		local since = sample.seq - stop.seq
+		if stop.swing == sample.swing and since > 0 then
+			return sample.cutting and since < stop.steps
+		end
+	end
+	return sample.recovering
 end
 
 type ShoveVerdict = {
@@ -490,6 +524,7 @@ local function judgeShove(self: Session, attacker: Fighter, intent: ShoveIntent)
 		{ attacker = attacker, intent = intent, result = 3, target = nil, push = Vector3.new(0, 0, 0), kick = 0, speed = 0 }
 	local bestDistance = math.huge
 	local bestSample: ShoveSample? = nil
+	local recovering = false
 	for _, entry in intent.targets do
 		if self.slots[entry.slot] ~= entry.fighter then
 			continue -- left, or the slot has a new occupant
@@ -520,6 +555,7 @@ local function judgeShove(self: Session, attacker: Fighter, intent: ShoveIntent)
 		end
 		if distance < bestDistance then
 			verdict.target, bestSample, bestDistance = entry.fighter, theirs, distance
+			recovering = recoveringAt(entry.fighter, theirs)
 		end
 	end
 	-- 3 (nobody in reach and facing) is the default; cover and stance outrank it only when something was there.
@@ -533,7 +569,7 @@ local function judgeShove(self: Session, attacker: Fighter, intent: ShoveIntent)
 	local across = (theirs.velocity - push * theirs.velocity:Dot(push)).Magnitude
 	local repeated = intent.t < target.shoveImmuneUntil
 	verdict.push = push
-	verdict.kick, verdict.speed = Shove.kick(across, theirs.stumbleBlend, repeated, theirs.recovering)
+	verdict.kick, verdict.speed = Shove.kick(across, theirs.stumbleBlend, repeated, recovering)
 	return verdict
 end
 
@@ -614,6 +650,12 @@ end
 -- each take an entry off a queue before resolving it and re-read #queue afterwards, and an attacker never hits itself.
 local function stopAfter(victim: Fighter, time: number, reason: string)
 	victim.swing:cancel(reason)
+	-- Samples it filed after `time` while the verdict was still unknown: that swing was already over.
+	for _, sample in victim.shoveHistory do
+		if sample.tick * STEP > time + 1e-9 then
+			sample.cutting, sample.recovering = false, false
+		end
+	end
 	for index = #victim.pending, 1, -1 do
 		if victim.pending[index].t > time + 1e-9 then
 			table.remove(victim.pending, index)
@@ -622,6 +664,7 @@ local function stopAfter(victim: Fighter, time: number, reason: string)
 	for index = #victim.shoveIntents, 1, -1 do
 		if victim.shoveIntents[index].t > time + 1e-9 then
 			table.remove(victim.shoveIntents, index)
+			victim.shoveResult = 4 -- refused, as an on-time verdict would have refused the record
 		end
 	end
 end
@@ -694,6 +737,12 @@ local function publishHit(
 	poseSeq: number?,
 	victim: Fighter?
 )
+	-- Every contact ends its cut here, whatever the verdict's delay: the shove reads it (recoveringAt).
+	local steps = math.ceil(Swing.recoveryLength(hit.cut :: Swing.Kind, true) * RATE - 1e-6)
+	table.insert(attacker.cutStops, { swing = hit.swing, seq = seq, steps = steps })
+	if #attacker.cutStops > CUT_STOPS then
+		table.remove(attacker.cutStops, 1)
+	end
 	local damage = applyDamage(self, attacker, hit, target, victim, time)
 	local cue: DuelNet.HitCue = {
 		serial = hit.serial,
@@ -902,6 +951,7 @@ local function stateMessage(fighter: Fighter, kind: string): Message
 		seq = fighter.correctionSeq,
 		generation = fighter.generation,
 		rebase = fighter.rebased,
+		shove = { cooldown = fighter.shove.cooldown, recovery = fighter.shove.recovery },
 		state = DuelNet.capture(fighter.controller:getState()),
 	}
 end
@@ -972,6 +1022,7 @@ function DuelSession.join(self: Session, id: number, name: string?): number?
 		shoveImmuneUntil = -math.huge,
 		shoveIntents = {},
 		shoveHistory = {},
+		cutStops = {},
 		interruptUntil = -math.huge,
 		lastInterruptKey = "",
 		lastCorrection = -math.huge,
@@ -1438,7 +1489,7 @@ local function contacts(self: Session, due: { Due }, tick: number)
 			table.remove(history, 1)
 		end
 		local samples = entry.fighter.shoveHistory
-		table.insert(samples, sampleOf(entry.fighter, tick))
+		table.insert(samples, sampleOf(entry.fighter, tick, entry.entry.seq))
 		if #samples > keep then
 			table.remove(samples, 1)
 		end
