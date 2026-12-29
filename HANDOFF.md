@@ -12,7 +12,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 ### Shove replay fixes: confirmed recovery scales and pre-rebase poses (branch `claude/pass-04-phases-09-12-combat-finish`, from `fe20a9a`)
 
-**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA: CANDIDATE_SHA (the commit after it only records this SHA). No held-sword interception until both and the full offline result are in.** `DuelNet.VERSION` stays **8** (no packet layout change). Under the OVERCLOCK PROTOCOL: started 13:46 UTC, candidate committed at about 14:04 UTC (about 18 minutes).
+**Status: review candidate, offline-checked, awaiting the Founder's Studio check and Codex's offline review of the same SHA: `8b3c4b483bcb033e83662ebe0b745b6a2b49b496` (the commit after it only records this SHA). No held-sword interception until both and the full offline result are in.** `DuelNet.VERSION` stays **8** (no packet layout change). Under the OVERCLOCK PROTOCOL: started 13:46 UTC, candidate committed at about 14:04 UTC (about 18 minutes).
 
 #### Repros, before and after
 
@@ -47,7 +47,7 @@ Read this file and the [active milestone prompt](docs/milestones/PASS-04/PROMPT.
 
 #### Codex offline review handover
 
-Candidate CANDIDATE_SHA. Rerun `python tools/run_tests.py --only scalehistory,rebasefresh,correctionorder,shoverecovery,netversion` (both repros and both arrival orders) and `python tools/check.py` (its only expected failure is the new-file scan over the untracked `assets/` folder). Focus: the determinable-record window in `Prediction` (retime), `acceptsPose` at equality and across a rebase, and the rejected-pose seeding in `Duel.luau` `reconcileHand`.
+Candidate `8b3c4b483bcb033e83662ebe0b745b6a2b49b496`. Rerun `python tools/run_tests.py --only scalehistory,rebasefresh,correctionorder,shoverecovery,netversion` (both repros and both arrival orders) and `python tools/check.py` (its only expected failure is the new-file scan over the untracked `assets/` folder). Focus: the determinable-record window in `Prediction` (retime), `acceptsPose` at equality and across a rebase, and the rejected-pose seeding in `Duel.luau` `reconcileHand`.
 
 ### Duel review closure: blade continuity, delayed-verdict shove kick, correction order (branch `claude/pass-04-phases-09-12-combat-finish`, from `5e2d7fb`)
 
