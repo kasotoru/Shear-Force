@@ -167,12 +167,21 @@ local function torsoFrame(state: Controller.State, base: Vector3, pose: Pose): (
 	return pelvisPos, yaw, torso, headTwist, crouch
 end
 
+-- The combat waist stops following the aim past this many radians off the facing and is square again straight behind.
+local WAIST_UNWIND_FROM = 2.0
+
 -- The posture the combat torso takes for a swing aimed along `forward` at `pitch` (the swing's own aim, which every
--- machine has exactly): Posture.goal, never the time-smoothed state.
+-- machine has exactly): Posture.goal, never the time-smoothed state. Posture.goal turns the waist to the side the aim
+-- is on, which alone would swing it from one limit to the other (and the holding shoulder and sword with it) as the aim
+-- crosses straight behind, so the waist eases back to square there.
 function FighterBody.combatPosture(state: Controller.State, forward: Vector3, pitch: number): Posture.State
 	local aimYaw = math.atan2(-forward.X, -forward.Z)
 	local facingYaw = math.atan2(-state.facing.X, -state.facing.Z)
-	return Posture.goal(aimYaw - facingYaw, pitch, state.stumbleBlend)
+	local relative = Posture.wrap(aimYaw - facingYaw)
+	local posture = Posture.goal(relative, pitch, state.stumbleBlend)
+	local u = math.clamp((math.abs(relative) - WAIST_UNWIND_FROM) / (math.pi - WAIST_UNWIND_FROM), 0, 1)
+	posture.waistYaw *= 1 - u * u * (3 - 2 * u)
+	return posture
 end
 
 -- `posture` with its waist blended toward the combat posture by the swing's weight (the head keeps its own).
@@ -254,7 +263,8 @@ local function uprightBoxes(state: Controller.State, base: Vector3, pose: Pose):
 			local blended = frame(grip - (gx * offset.X + gy * offset.Y + gz * offset.Z), gx, gy, gz)
 			hand = blended
 			wrist = hand.p + hand.y * (Rig.HandSize.Y * 0.5)
-			local ikElbow, _, reachedWrist = ArmChain.reachTo(shoulder, wrist, swing.elbowHint)
+			local pole = Swing.elbowPole(swing.forward, swing.side, shoulder, wrist)
+			local ikElbow, _, reachedWrist = ArmChain.reachTo(shoulder, wrist, pole)
 			-- Part way into the carry blend a wrist can lie out of reach: the hand comes in with it.
 			hand = translate(hand, reachedWrist - wrist)
 			wrist = reachedWrist

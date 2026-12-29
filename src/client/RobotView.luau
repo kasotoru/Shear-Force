@@ -881,11 +881,6 @@ local function applySwing(self: RobotView, pose: { [string]: CFrame }, state: Co
 	local wrist = hand.Position + hand.UpVector * (Rig.HandSize.Y * 0.5)
 	-- Between the carry pose and the swing the blended wrist is solved again, so the segments keep their lengths all the
 	-- way; the elbow bends from the carry side toward the swing's hint with the weight.
-	local carryBend = pose[side .. "Elbow"].Position - (shoulder + carryWrist) * 0.5
-	local hint = swingPose.elbowHint
-	if w < 1 and carryBend.Magnitude > 1e-4 then
-		hint = carryBend.Unit:Lerp(swingPose.elbowHint.Unit, w)
-	end
 	-- The recoil of a rock hit: the hand is knocked back and up, shaking as it fades; the arm solves to the moved wrist.
 	if self.joltLeft > 0 then
 		local u = self.joltLeft / self.joltTotal
@@ -894,6 +889,12 @@ local function applySwing(self: RobotView, pose: { [string]: CFrame }, state: Co
 		wrist += kick
 		hand += kick
 		swordGrip += kick
+	end
+	local carryBend = pose[side .. "Elbow"].Position - (shoulder + carryWrist) * 0.5
+	local pole = Swing.elbowPole(swingPose.forward, swingPose.side, shoulder, wrist)
+	local hint = pole
+	if w < 1 and carryBend.Magnitude > 1e-4 then
+		hint = carryBend.Unit:Lerp(pole.Unit, w)
 	end
 	local elbow, _, reachedWrist = ArmChain.reachTo(shoulder, wrist, hint)
 	local shift = reachedWrist - wrist

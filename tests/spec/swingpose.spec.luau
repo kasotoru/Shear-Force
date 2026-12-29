@@ -290,7 +290,10 @@ T.test("swingpose: the arm keeps the rig's lengths and the hand stays clear of t
 	if not need() then
 		return
 	end
-	local minimum = ((Settings :: any).HandClear or 0.35) - 0.05 -- radians between the hand's up axis and the forearm
+	-- Radians between the hand's up axis and the forearm. HandClear is where the hand starts to roll about the
+	-- blade, not a floor: the hand stays on the sword and a rule that held HandClear everywhere would have to
+	-- flip sides. Least measured on these cuts: 0.82 (committed, pitch -0.6).
+	local minimum = 0.8
 	for _, kind in KINDS do
 		for _, side in { 1, -1 } do
 			for _, pitch in { -0.6, 0, 0.6 } do

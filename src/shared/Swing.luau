@@ -35,7 +35,9 @@ local ArmChain = require(script.Parent.ArmChain)
 local Settings = Tuning.Swing
 local Rig = Tuning.Rig
 local UP = Vector3.new(0, 1, 0)
-local HAND_UP_GUESS = 0.15 -- wristSide: the share of the first guess that steadies the hand's up axis
+-- wristSide: the weight of the first guess against the forearm's part across the blade. Both are at most 1 long, so
+-- above 1 their difference is never zero and the hand's up axis never flips.
+local HAND_UP_GUESS = 3
 
 export type Phase = "Idle" | "Held" | "Windup" | "Active" | "Recovery"
 export type Kind = "Quick" | "Committed"
@@ -896,6 +898,34 @@ function Swing.elbowHint(forward: Vector3, side: number?): Vector3
 	return right * h.X + UP * h.Y + f * h.Z
 end
 
+-- The elbow hint for an arm from `shoulder` to `wrist`. The elbow is undefined where the wrist lies along the hint from
+-- the shoulder (ArmChain.reachTo projects the hint off that line, and nothing is left), and the combat wrist crosses
+-- there. So as the wrist comes within ElbowBlendNone of the hint, a share of ElbowHintNear (square to the hint) is added,
+-- ElbowNearShare of it from ElbowBlendFull inward. The sum then lies along the wrist only about 55 degrees from the
+-- hint toward ElbowHintNear (out to the side and back, level with the shoulder), where the low cuts do not take the
+-- wrist, instead of on the hint itself. (It cannot be removed altogether: a direction square to the wrist that varies
+-- with it must vanish somewhere.) A function of the two points and the attack frame alone (no state); ElbowBlendNone
+-- or more from the hint it is Swing.elbowHint exactly. The hint's other side is left alone: the wrist stays clear of it.
+function Swing.elbowPole(forward: Vector3, side: number, shoulder: Vector3, wrist: Vector3): Vector3
+	local hint = Swing.elbowHint(forward, side)
+	local reach = wrist - shoulder
+	if reach.Magnitude < 1e-6 then
+		return hint
+	end
+	local along = hint.Unit
+	local none, full = math.cos(Settings.ElbowBlendNone), math.cos(Settings.ElbowBlendFull)
+	local u = math.clamp((reach.Unit:Dot(along) - none) / (full - none), 0, 1)
+	if u == 0 then
+		return hint
+	end
+	local f, right = frame(forward)
+	right *= side
+	local n = Settings.ElbowHintNear
+	local near = right * n.X + UP * n.Y + f * n.Z
+	near = (near - along * near:Dot(along)).Unit
+	return along + near * (Settings.ElbowNearShare * u * u * (3 - 2 * u))
+end
+
 -- The nominal shoulder of the holding arm for a waist and attack frame (an upright torso turned to the aim).
 function Swing.shoulder(waist: Vector3, forward: Vector3, side: number?): Vector3
 	local _, right = frame(forward)
@@ -915,17 +945,16 @@ function Swing.extension(angle: number): number
 	return math.max(0, 1 - u * u)
 end
 
--- The hand's up axis (across the blade, toward the wrist) for a grip held from `shoulder`: opposite the part of the
--- forearm that lies across the blade, so the angle between them is at least a right angle wherever the elbow is. A
--- small share of `guess` keeps it defined where the forearm runs along the blade (there any roll clears). The wrist
--- moves only a little with the hand's roll, so a few fixed passes settle it (no search: continuous in the pose).
-local function wristSide(grip: Vector3, blade: Vector3, guess: Vector3, shoulder: Vector3, hint: Vector3, side: number): Vector3
+-- The hand's up axis (across the blade, toward the wrist) for a grip held from `shoulder`: `guess`, turned away from the
+-- part of the forearm that lies across the blade. One fixed pass (no search), continuous in the pose; a hand it leaves
+-- too near the forearm is cocked and rolled clear by Swing.armChain.
+local function wristSide(grip: Vector3, blade: Vector3, guess: Vector3, shoulder: Vector3, forward: Vector3, side: number): Vector3
 	local offset = Tuning.Arm.GripOffset
 	local handBack = -blade
 	local handUp = guess
 	local target = grip
 	for _ = 1, 1 do
-		local elbow, _, wrist = ArmChain.reachTo(shoulder, target, hint)
+		local elbow, _, wrist = ArmChain.reachTo(shoulder, target, Swing.elbowPole(forward, side, shoulder, target))
 		local forearm = (wrist - elbow).Unit
 		local up = guess * HAND_UP_GUESS - (forearm - blade * forearm:Dot(blade))
 		if up.Magnitude > 1e-4 then
@@ -985,7 +1014,7 @@ local function buildPose(
 	end
 	handUp = handUp.Unit
 	if at then
-		handUp = wristSide(grip, blade, handUp, shoulder, Swing.elbowHint(forward, side), side)
+		handUp = wristSide(grip, blade, handUp, shoulder, forward, side)
 	end
 	local handRight = handUp:Cross(handBack)
 	-- The wrist is cocked back along the blade (the hand turns about its own right axis) the way a fist wraps a hilt,
@@ -1103,6 +1132,7 @@ end
 export type ArmChain = {
 	shoulder: Vector3,
 	elbow: Vector3,
+	pole: Vector3, -- the elbow hint the arm was solved with (Swing.elbowPole)
 	wrist: Vector3,
 	handCenter: Vector3,
 	handUp: Vector3, -- the hand's frame as drawn (the pose's, rolled about the blade only to keep clear of the forearm)
@@ -1115,20 +1145,20 @@ export type ArmChain = {
 }
 
 -- Resolve shoulder, elbow, wrist, hand and grip as one chain of the rig's arm lengths for `pose` from `shoulder`. The
--- elbow bends toward `elbowHint` (default the pose's). When the pose's own hand frame would fold the hand back on the
--- forearm (below Settings.HandClear), the hand cocks further back about the grip until it clears (`handUp`, `handRight`
--- and the wrist follow; if the cock is not enough it rolls, and the grip moves with the hand). The wrist is never
--- further than MaxArmReach of the arm from the shoulder: out of reach, the wrist is drawn in along the line
--- to the shoulder and the hand and grip move with it (the sword stays in the hand); `shortBy` says how far.
+-- elbow bends toward `elbowHint` (default: the continuous Swing.elbowPole for the pose). When the pose's own hand frame
+-- would fold the hand back on the forearm (below Settings.HandClear), the hand cocks further back about the grip and
+-- then rolls about the blade through the grip toward clear (`handUp`, `handRight` and the wrist follow). Continuity
+-- comes first: a nearly folded wrist can stay below HandClear rather than flip sides (Founder decision). The wrist is never further than MaxArmReach of the arm from the shoulder: out of reach, the wrist is drawn in
+-- along the line to the shoulder and the hand and grip move with it (the sword stays in the hand); `shortBy` says how
+-- far.
 function Swing.armChain(pose: Pose, shoulder: Vector3, elbowHint: Vector3?): ArmChain
-	local hint = elbowHint or pose.elbowHint
 	local offset = Tuning.Arm.GripOffset
 	-- A hand frame for a roll about the blade's axis (the grip is the pivot) and a further turn about the hand's own right
-	-- axis (the wrist cocked more or less), and the arm chain that reaches it. (Only the cock is used now: roll stays 0.)
+	-- axis (the wrist cocked more or less), and the arm chain that reaches it.
 	local function attempt(roll: number, cock: number)
 		local c, s = math.cos(roll), math.sin(roll)
 		local up = pose.handUp * c + pose.blade:Cross(pose.handUp) * s
-		local back = pose.handBack * c + pose.blade:Cross(pose.handBack) * s
+		local back = pose.handBack * c + pose.blade:Cross(pose.handBack) * s + pose.blade * (pose.blade:Dot(pose.handBack) * (1 - c))
 		local cc, sc = math.cos(cock), math.sin(cock)
 		local handUp, handBack = up * cc + back * sc, back * cc - up * sc
 		local handRight = handUp:Cross(handBack)
@@ -1138,7 +1168,9 @@ function Swing.armChain(pose: Pose, shoulder: Vector3, elbowHint: Vector3?): Arm
 		local cap = (Rig.UpperArmLength + Rig.ForeArmLength) * Settings.MaxArmReach
 		local out = target - shoulder
 		local within = out.Magnitude <= cap + 1e-3
-		local elbow, _, wrist = ArmChain.reachTo(shoulder, if within then target else shoulder + out.Unit * cap, hint)
+		local aimed = if within then target else shoulder + out.Unit * cap
+		local pole = elbowHint or Swing.elbowPole(pose.forward, pose.side, shoulder, aimed)
+		local elbow, _, wrist = ArmChain.reachTo(shoulder, aimed, pole)
 		local reached = within
 		local forearm = wrist - elbow
 		local dir = if forearm.Magnitude > 1e-6 then forearm.Unit else Vector3.new(0, -1, 0)
@@ -1150,50 +1182,58 @@ function Swing.armChain(pose: Pose, shoulder: Vector3, elbowHint: Vector3?): Arm
 			handCenter = handCenter,
 			target = target,
 			elbow = elbow,
+			pole = pole,
 			reached = reached,
 			wrist = wrist,
 			forearm = forearm,
 			clear = clear,
 		}
 	end
-	-- Only a deficit moves the hand: it cocks back about its own right axis by a share of the shortfall (one step, no
-	-- search, so the result is a continuous function of the pose and never jumps), at most MaxCock.
+	-- Only a deficit cocks the hand: back about its own right axis by a share of the shortfall (one step, no search), at
+	-- most MaxCock.
 	local best = attempt(0, 0)
+	local cock = 0
 	if best.clear < Settings.HandClear then
-		best = attempt(0, math.clamp((Settings.HandClear - best.clear) * Settings.CockGain, 0, Settings.MaxCock))
+		cock = math.clamp((Settings.HandClear - best.clear) * Settings.CockGain, 0, Settings.MaxCock)
+		best = attempt(0, cock)
+	end
+	-- Where the up axis still lies toward the forearm, the hand rolls about the blade (the grip is the pivot, so the sword
+	-- stays where it is and in the hand) and the arm is solved again to the new wrist. The up axis's roll `turn` is
+	-- measured from the direction away from the forearm across the blade; about `open` radians of it either way clear the
+	-- forearm. The roll is a continuous one-to-one map of the circle: unchanged to HandRollFrom inside `open`, then
+	-- pressed up to `open`, and only within (pi - open) / HandRollRate of straight toward the forearm let out again at
+	-- HandRollRate, through to it. It must pass there: a roll that leaves clear hands alone cannot also be continuous and
+	-- clear every hand (rolling to whichever side was nearer flipped from one side to the other). So the hand is not
+	-- clear in that narrow band, nor where the solved arm's forearm has moved from the one the roll was measured on.
+	-- Where the forearm has less than cos(HandClear) across the blade, every roll is clear and nothing turns.
+	local forearm = best.forearm
+	if forearm.Magnitude > 1e-6 then
+		local blade, along = pose.blade, forearm.Unit
+		local across = along - blade * along:Dot(blade)
+		local size = across.Magnitude
+		local limit = math.cos(Settings.HandClear)
+		if size > limit then
+			local away = -across / size
+			local turn = math.atan2(pose.handUp:Dot(blade:Cross(away)), pose.handUp:Dot(away))
+			local open = math.acos(-limit / size)
+			local band = (math.pi - open) / Settings.HandRollRate
+			local from = math.max(open - Settings.HandRollFrom, 0)
+			local at = math.abs(turn)
+			if at > from and band > 1e-9 then
+				local rolled = if at <= math.pi - band
+					then from + (open - from) * (at - from) / (math.pi - band - from)
+					else open + (math.pi - open) * (at - (math.pi - band)) / band
+				best = attempt((rolled - at) * math.sign(turn), cock)
+			end
+		end
 	end
 	local elbow, wrist = best.elbow, best.wrist
 	local shift = wrist - best.target -- the hand follows the wrist when the target was out of reach
-	local forearm = best.forearm
+	forearm = best.forearm
 	local clear = best.clear
 	local handUp, handRight = best.handUp, best.handRight
 	local handCenter = best.handCenter + shift
 	local grip = pose.grip + shift
-	-- Still folded (a grip drawn in close to the posed shoulder, where the cock cannot reach): with the arm where it is,
-	-- the hand rolls about its own back axis, just far enough, toward the side away from the forearm (at least a right
-	-- angle there), and the grip goes with the hand.
-	if clear < Settings.HandClear and forearm.Magnitude > 1e-6 then
-		local axis, along = best.handBack, forearm.Unit
-		local away = axis * along:Dot(axis) - along
-		if away.Magnitude > 1e-4 then
-			away = away.Unit
-			local limit = math.cos(Settings.HandClear)
-			local low, high = 0, 1
-			for _ = 1, 24 do
-				local mid = (low + high) * 0.5
-				if handUp:Lerp(away, mid).Unit:Dot(along) > limit then
-					low = mid
-				else
-					high = mid
-				end
-			end
-			handUp = handUp:Lerp(away, high).Unit
-			handRight = handUp:Cross(axis)
-			handCenter = wrist - handUp * (Rig.HandSize.Y * 0.5)
-			grip = handCenter + handRight * (offset.X * pose.side) + handUp * offset.Y + axis * offset.Z
-			clear = math.acos(math.clamp(handUp:Dot(along), -1, 1))
-		end
-	end
 	local upperDir = (shoulder - elbow)
 	local bend = math.pi
 	if upperDir.Magnitude > 1e-6 and forearm.Magnitude > 1e-6 then
@@ -1202,6 +1242,7 @@ function Swing.armChain(pose: Pose, shoulder: Vector3, elbowHint: Vector3?): Arm
 	return {
 		shoulder = shoulder,
 		elbow = elbow,
+		pole = best.pole,
 		wrist = wrist,
 		handCenter = handCenter,
 		handUp = handUp,
@@ -1230,6 +1271,7 @@ function Swing.solve(pose: Pose, shoulder: Vector3): Pose
 	resolved.wrist = chain.wrist
 	resolved.shoulder = shoulder
 	resolved.elbow = chain.elbow
+	resolved.elbowHint = chain.pole
 	return resolved
 end
 

@@ -576,12 +576,24 @@ Tuning.Swing = {
 	DeepPlaneTilt = 0.26,
 	DeepCenterForward = 0.6, -- studs: the centre also moves forward so the lowest cut still reaches a leg 4 studs out
 	ElbowHint = Vector3.new(0.5, -0.8, -0.3), -- where the elbow points while swinging (right, up, forward)
+	-- The elbow is undefined with the wrist along ElbowHint from the shoulder. A wrist within ElbowBlendNone of that line
+	-- adds a share of ElbowHintNear (the part of it square to the hint) to the hint, ElbowNearShare of it from
+	-- ElbowBlendFull inward (Swing.elbowPole).
+	ElbowHintNear = Vector3.new(0.4, 0.7, -0.6), -- right, up, forward
+	ElbowNearShare = 1.9,
+	ElbowBlendNone = math.rad(80),
+	ElbowBlendFull = math.rad(40),
 	HandUpShoulder = 0.5, -- the hand's up axis (toward the wrist) is this much of the unit direction to the shoulder across the blade...
 	HandUpFade = 2.5, -- studs: nearer the shoulder than this the shoulder direction counts for less (the normal takes over)
 	HandUpNormal = -1.0, -- ...and this much of the plane's normal (negative: the wrist hangs below the grip), so the hand frame never flips
 	WristCock = math.rad(0), -- the hand rests this far cocked back along the blade (armChain adds more only when the forearm needs clearing)
 	CockGain = 1.0, -- radians of extra cock per radian the hand falls short of HandClear
 	MaxCock = math.rad(50), -- the most the hand cocks further back to stay clear of the forearm
+	-- A hand still within HandClear after the cock rolls about the blade (Swing.armChain): rolls from HandRollFrom inside
+	-- the clear range are pressed into it, and it is let out to straight toward the forearm (which it cannot avoid and
+	-- stay continuous) at HandRollRate, so larger is a narrower unclear band and a faster turn through it.
+	HandRollRate = 3,
+	HandRollFrom = math.rad(40),
 	HandClear = math.rad(80), -- least angle between the hand's up axis and the forearm (Swing.armChain): never folded back
 	Quick = {
 		Windup = 0.10, -- from the release (the draw already started at the press)
